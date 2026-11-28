@@ -64,27 +64,33 @@ const GREP_LONG_WITH_VALUE = /^--(?:include|exclude|exclude-dir|exclude-from|max
 const parseGrep = (
   args: readonly string[],
 ): {
-  /** Short-option letters, one per entry: `-oE` gives `o`, `E`. */
-  letters: string[];
-  long: string[];
+  /** Short-option letters: `-oE` gives `o`, `E`. */
+  letters: ReadonlySet<string>;
+  /** Long options other than `--regexp` and `--file`. */
+  long: ReadonlySet<string>;
   operands: string[];
   /** How many operands came before `--` (all of them when there is none). */
   beforeDash: number;
   patternGiven: boolean;
   /** Inline patterns given with -e / --regexp (a -f file holds no inline text). */
-  patterns: string[];
+  patterns: ReadonlySet<string>;
 } => {
-  const letters: string[] = [];
-  const long: string[] = [];
+  const letters = new Set<string>();
+  const long = new Set<string>();
   const operands: string[] = [];
-  const patterns: string[] = [];
+  const patterns = new Set<string>();
   let doubleDash = false;
   let beforeDash = -1;
   let patternGiven = false;
-  for (let index = 0; index < args.length; index += 1) {
-    const word = args[index] as string;
+  // The word after an option that takes a value is that value, not a word of its own.
+  let isValue = false;
+  for (const [index, word] of args.entries()) {
+    if (isValue) {
+      isValue = false;
+      continue;
+    }
     // An option's value is the word after it: none past the last word.
-    const nextWord = args.slice(index + 1, index + 2);
+    const next = args[index + 1];
     const longPattern = /^--(regexp|file)(?:=([\s\S]*))?$/.exec(word);
     if (doubleDash) {
       operands.push(word);
@@ -93,29 +99,31 @@ const parseGrep = (
       beforeDash = operands.length;
     } else if (longPattern !== null) {
       // `--regexp X`, `--regexp=X`, `--file F`, `--file=F`.
-      long.push(word);
       patternGiven = true;
       const attached = longPattern[2];
-      if (longPattern[1] === 'regexp') patterns.push(...(attached === undefined ? nextWord : [attached]));
-      if (attached === undefined) index += 1;
+      const pattern = attached ?? next;
+      if (longPattern[1] === 'regexp' && pattern !== undefined) patterns.add(pattern);
+      isValue = attached === undefined;
     } else if (word.startsWith('--')) {
-      long.push(word);
+      long.add(word);
       // `--include '*.sh'`: the next word is the option's value.
-      if (GREP_LONG_WITH_VALUE.test(word)) index += 1;
+      isValue = GREP_LONG_WITH_VALUE.test(word);
     } else if (/^-[A-Za-z]/.test(word)) {
       for (const [at, letter] of [...word.slice(1)].entries()) {
-        letters.push(letter);
+        letters.add(letter);
         if ('efmABCD'.includes(letter)) {
           // What follows the letter in `word`, past its leading `-`.
           const attached = word.slice(at + 2);
           if (letter === 'e' || letter === 'f') patternGiven = true;
-          if (letter === 'e') patterns.push(...(attached === '' ? nextWord : [attached]));
-          if (attached === '') index += 1;
+          const pattern = attached === '' ? next : attached;
+          if (letter === 'e' && pattern !== undefined) patterns.add(pattern);
+          isValue = attached === '';
           break;
         }
       }
-    } else if (/^[<>]|^\d?[<>]/.test(word)) {
-      if (/^\d?[<>]{1,2}$/.test(word)) index += 1;
+    } else if (/^\d?[<>]/.test(word)) {
+      // A redirection names no operand; a bare operator takes the next word as its target.
+      isValue = /^\d?[<>]{1,2}$/.test(word);
     } else {
       operands.push(word);
     }
@@ -126,8 +134,9 @@ const parseGrep = (
 /**
  * The value the shell passes for a word: single-quoted text as is, double
  * quotes (and locale `$"…"`) dropping only the backslash before `$`, backtick,
- * `"`, `\`, and an unquoted backslash dropped before any character. (A lone
- * trailing backslash is dropped too; it cannot start a `\s` class.)
+ * `"`, `\`, and an unquoted backslash dropped before any character. (One
+ * before a line break, or a lone trailing one, is kept: a backslash followed
+ * by no character or a line break cannot start a `\s` class.)
  *
  * ANSI-C `$'…'` text decodes only `\\` to `\`. That is exact for the class
  * this value is judged by: bash keeps an unknown escape (`\s`, `\d`) as
@@ -138,7 +147,7 @@ const parseGrep = (
  */
 const shellValue = (word: string): string =>
   word.replace(
-    /\$'((?:\\[\s\S]|[^'\\])*)'?|'([^']*)'?|\$?"((?:\\[\s\S]|[^"\\])*)"?|\\([\s\S]?)/g,
+    /\$'((?:\\[\s\S]|[^'\\])*)'?|'([^']*)'?|\$?"((?:\\[\s\S]|[^"\\])*)"?|\\(.)/g,
     (_whole: string, ansiC?: string, single?: string, double?: string, escaped?: string) => (ansiC ?? '').replace(/\\\\/g, '\\') + (single ?? '') + (double ?? '').replace(/\\([$`"\\])/g, '$1') + (escaped ?? ''),
   );
 
@@ -146,11 +155,11 @@ const grepEre: Rule = (line) => {
   for (const command of ['grep', 'egrep']) {
     for (const at of commandPositions(line.code, command)) {
       const grep = parseGrep(words(line.code.slice(at)));
-      const extended = command === 'egrep' || grep.letters.includes('E') || grep.long.includes('--extended-regexp');
-      if (!extended || grep.letters.includes('F') || grep.letters.includes('P')) continue;
+      const extended = command === 'egrep' || grep.letters.has('E') || grep.long.has('--extended-regexp');
+      if (!extended || grep.letters.has('F') || grep.letters.has('P')) continue;
       // Only pattern text: with -e/-f every operand is a file, never a regex.
       // Each -e pattern is its own regex.
-      const patterns = grep.patternGiven ? grep.patterns : grep.operands.slice(0, 1);
+      const patterns = grep.patternGiven ? [...grep.patterns] : grep.operands.slice(0, 1);
       // On the regex grep receives, after the shell removes quoting: an odd
       // run of backslashes before s/d is a class; `'\\s'` is a literal `\s`.
       if (patterns.some((pattern) => /(?:^|[^\\])(?:\\\\)*\\[sSdD]/.test(shellValue(pattern)))) {
@@ -169,32 +178,44 @@ const XARGS_WITH_VALUE = 'nILPsEJdR';
  * replacement string `-I`/`-J` names, if any. A cluster (`-0n 1`) takes its
  * value from the next word when the value letter ends it.
  */
-const parseXargs = (args: readonly string[]): { options: string[]; command: number; replace: string | undefined } => {
-  const options: string[] = [];
+const parseXargs = (args: readonly string[]): { options: ReadonlySet<string>; command: number; replace: string | undefined } => {
+  const options = new Set<string>();
   let replace: string | undefined;
-  let index = 0;
-  while (index < args.length && (args[index] as string).startsWith('-')) {
-    const word = args[index] as string;
-    options.push(word);
-    index += 1;
-    if (word === '--') break;
+  // No command word: every word is an option or its value.
+  let command = args.length;
+  // The word after an option that takes a value is that value, not a word of its own.
+  let isValue = false;
+  for (const [index, word] of args.entries()) {
+    if (isValue) {
+      isValue = false;
+      continue;
+    }
+    if (!word.startsWith('-')) {
+      command = index;
+      break;
+    }
+    options.add(word);
+    if (word === '--') {
+      command = index + 1;
+      break;
+    }
     if (word.startsWith('--')) continue;
-    const cluster = word.slice(1);
-    const at = [...cluster].findIndex((letter) => XARGS_WITH_VALUE.includes(letter));
-    if (at === -1) continue;
-    const attached = cluster.slice(at + 1);
-    const value = attached === '' ? args[index] : attached;
-    if (attached === '') index += 1;
-    if ((cluster[at] === 'I' || cluster[at] === 'J') && value !== undefined) replace = unquote(value);
+    // The leading `-` is no value letter, so `at` indexes the letter in `word` itself.
+    const at = [...word].findIndex((letter) => XARGS_WITH_VALUE.includes(letter));
+    const attached = word.slice(at + 1);
+    isValue = attached === '';
+    const value = isValue ? args[index + 1] : attached;
+    if ((word[at] === 'I' || word[at] === 'J') && value !== undefined) replace = unquote(value);
   }
-  return { options, command: index, replace };
+  return { options, command, replace };
 };
 
-const xargsGnuFlags = (options: readonly string[]): boolean =>
-  options.some((word) => {
+const xargsGnuFlags = (options: ReadonlySet<string>): boolean =>
+  [...options].some((word) => {
     if (/^--(?:delimiter|no-run-if-empty)\b/.test(word)) return true;
     if (!/^-[A-Za-z0-9]/.test(word)) return false;
-    for (const letter of word.slice(1)) {
+    // The leading `-` is neither a GNU letter nor a value letter.
+    for (const letter of word) {
       if (letter === 'd' || letter === 'r') return true;
       if (XARGS_WITH_VALUE.includes(letter)) return false;
     }
@@ -216,7 +237,7 @@ const xargsNoNull: Rule = (line) => {
     const args = words(line.code.slice(at));
     const { options, command } = parseXargs(args);
     if (command >= args.length) continue; // bare `| xargs` trims whitespace
-    const nul = options.some((word) => word === '--null' || /^-[A-Za-z]*0/.test(word));
+    const nul = [...options].some((word) => word === '--null' || /^-[A-Za-z]*0/.test(word));
     if (nul) continue;
     if (FILE_LIST_SOURCE.test(line.code.slice(0, at))) return 'xargs splits a file list on blanks and quotes; feed it NUL-delimited paths (tr "\\n" "\\0" | xargs -0)';
   }
@@ -237,7 +258,8 @@ const missingDoubleDash: Rule = (line) => {
     const args = words(line.code.slice(at));
     const { command, replace } = parseXargs(args);
     if (command >= args.length) continue; // xargs runs echo: no path operands
-    const name = (args[command] as string).replace(/^.*\//, '');
+    // Through the last `/`: the command's own name.
+    const name = (args[command] as string).replace(/.*\//, '');
     if (!OPERAND_TAKERS.has(name)) continue;
     const operands = args.slice(command + 1);
     const dash = operands.indexOf('--');
@@ -281,7 +303,8 @@ const operatorThen = (code: string, operator: RegExp, value: RegExp): boolean =>
   return false;
 };
 
-const ASSIGNED = /(?:^|[\s;&(])(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=/g;
+/** `NAME=` where a word starts; `export NAME=` too, at the blank before NAME. */
+const ASSIGNED = /(?:^|[\s;&(])[A-Za-z_][A-Za-z0-9_]*=/g;
 
 /**
  * Only where the literal is used as a file: a redirection, an assignment, or
@@ -292,7 +315,8 @@ const fixedTmp: Rule = (line) => {
   const code = literalView(line.code);
   const tmpValue = new RegExp(String.raw`^\s*${TMP_LITERAL}`);
   const used =
-    operatorThen(code, /[0-9&]?>>?|</g, tmpValue) ||
+    // Every `<` and `>`: the last one of `>>`, `2>` or `&>` is followed by the target.
+    operatorThen(code, /[<>]/g, tmpValue) ||
     operatorThen(code, ASSIGNED, new RegExp(`^${TMP_LITERAL}`)) ||
     TMP_WRITERS.some((command) => commandPositions(code, command).some((at) => words(code.slice(at)).some((word) => new RegExp(`^${TMP_LITERAL}["']?$`).test(word))));
   return used ? 'fixed /tmp path: concurrent runs collide and another user can pre-create it; use mktemp' : null;
@@ -322,23 +346,28 @@ const machineLocal: Rule = (line, context) => {
 const nvmDir: Rule = (line) => {
   // A help message quoting the fix is text, not an assignment.
   const code = literalView(line.code);
-  if (operatorThen(code, /(?:^|[\s;&])(?:export\s+)?NVM_DIR=/g, /^(?!"?\$\{NVM_DIR:-)/)) return 'NVM_DIR overwritten; keep an existing value with ${NVM_DIR:-$HOME/.nvm}';
+  // `export NVM_DIR=` matches at the blank before NVM_DIR.
+  if (operatorThen(code, /(?:^|[\s;&])NVM_DIR=/g, /^(?!"?\$\{NVM_DIR:-)/)) return 'NVM_DIR overwritten; keep an existing value with ${NVM_DIR:-$HOME/.nvm}';
   if (/(?:\$HOME|\$\{HOME\}|~)\/\.nvm\b/.test(code) && !/\$\{?NVM_DIR\b/.test(code)) return '$HOME/.nvm assumed; honour a custom install with ${NVM_DIR:-$HOME/.nvm}';
   return null;
 };
 
+/** Whether lockf's options, the words before the lock file, give -k. */
+const lockfKeeps = (args: readonly string[]): boolean => {
+  // `-t seconds` (alone or ending a cluster) takes the next word.
+  let isValue = false;
+  for (const word of args) {
+    if (isValue) isValue = false;
+    else if (!word.startsWith('-')) return false;
+    else if (/^-[A-Za-z]*k/.test(word)) return true;
+    else isValue = /^-[A-Za-z]*t$/.test(word);
+  }
+  return false;
+};
+
 const lockf: Rule = (line) => {
   for (const at of commandPositions(line.code, 'lockf')) {
-    const args = words(line.code.slice(at));
-    const options: string[] = [];
-    for (let index = 0; index < args.length; index += 1) {
-      const word = args[index] as string;
-      if (!word.startsWith('-')) break;
-      options.push(word);
-      // `-t seconds` (alone or ending a cluster) takes the next word.
-      if (/^-[A-Za-z]*t$/.test(word)) index += 1;
-    }
-    if (!options.some((word) => /^-[A-Za-z]*k/.test(word))) return 'lockf without -k removes the lock file on exit, so concurrent runs can lock different inodes';
+    if (!lockfKeeps(words(line.code.slice(at)))) return 'lockf without -k removes the lock file on exit, so concurrent runs can lock different inodes';
   }
   return null;
 };
@@ -355,8 +384,9 @@ const octalSources = (lines: readonly CodeLine[]): Set<string> => {
         else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) names.add(word);
       }
     }
-    // A shell assignment `NAME="$(date …%d…)"`.
-    const dated = /(?:^|[\s;&])([A-Za-z_][A-Za-z0-9_]*)="?(?:\$\(|`)\s*date\s+[^)`]*%[dHIjmMSUVWyCeklu]/.exec(entry.code);
+    // A shell assignment `NAME="$(date …%d…)"`. One blank after `date`: the
+    // run before `%` takes any more.
+    const dated = /(?:^|[\s;&])([A-Za-z_][A-Za-z0-9_]*)="?(?:\$\(|`)\s*date\s[^)`]*%[dHIjmMSUVWyCeklu]/.exec(entry.code);
     if (dated !== null) names.add(dated[1] as string);
   }
   return names;
@@ -374,11 +404,14 @@ const evaluatedText = (code: string): string =>
   // Two passes, each a plain rewrite: the first drops the printed quotes and
   // keeps the rest whole; the second rewrites what is left inside "…".
   code
-    .replace(/(\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"?)|\$'(?:\\[\s\S]|[^'\\])*'?|'[^']*'?/g, '$1')
-    .replace(/(\\[\s\S])|"(?:\\[\s\S]|[^"\\])*"?/g, (double: string, escaped?: string) => escaped ?? double.replace(/\\[\s\S]|(\$\(\()|\(\(/g, '$1'));
+    // An escape outside quotes is kept as written and matters only before a
+    // quote, so `\\.` (no line break) reads every one that does. Inside "…"
+    // an escape is dropped with its character, joining the text around it,
+    // so there it takes any character.
+    .replace(/(\\.|"(?:\\[\s\S]|[^"\\])*"?)|\$'(?:\\[\s\S]|[^'\\])*'?|'[^']*'?/g, '$1')
+    .replace(/(\\.)|"(?:\\[\s\S]|[^"\\])*"?/g, (double: string, escaped?: string) => escaped ?? double.replace(/\\[\s\S]|(\$\(\()|\(\(/g, '$1'));
 
 const octalArithmetic: Rule = (line, context) => {
-  if (context.octalVariables.size === 0) return null;
   for (const match of evaluatedText(line.code).matchAll(/\$?\(\(([^()]*(?:\([^()]*\)[^()]*)*)\)\)/g)) {
     const body = match[1] as string;
     for (const name of context.octalVariables) {
@@ -412,7 +445,7 @@ const grepJson: Rule = (line) => {
   for (const at of commandPositions(line.code, 'grep')) {
     const args = words(line.code.slice(at));
     const grep = parseGrep(args);
-    if (!grep.letters.includes('o')) continue;
+    if (!grep.letters.has('o')) continue;
     const jsonKey = /\\?"[A-Za-z_][A-Za-z0-9_]*\\?"(?:\s|\\s\*?|\[\[:space:\]\]\*?)*:/;
     if (args.some((word) => jsonKey.test(unquote(word)))) return 'grep -o over JSON keys breaks on reformatted or nested JSON; parse it with node or jq';
   }

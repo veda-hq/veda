@@ -38,15 +38,18 @@ export interface SourcesConfig {
   readonly gateInputs: readonly string[];
 }
 
-export const DEFAULT_SOURCES: SourcesConfig = { hooksDir: '.husky/', exclude: ['node_modules/', '.husky/_/'], gateInputs: [] };
+/** No paths: no gate inputs by default, and no index entries for no paths. */
+const NO_PATHS: readonly string[] = [];
 
-/** Path segments never judged, wherever they sit. */
-const EXCLUDED_SEGMENTS = ['/node_modules/'];
+export const DEFAULT_SOURCES: SourcesConfig = { hooksDir: '.husky/', exclude: ['node_modules/', '.husky/_/'], gateInputs: NO_PATHS };
+
+/** A path segment never judged, wherever it sits. */
+const EXCLUDED_SEGMENT = '/node_modules/';
 
 /** Shebangs that ShellCheck understands. zsh and fish are out of its scope. */
 const SHELL_SHEBANG = /^#!\s*(?:\/usr\/bin\/env\s+(?:-\S+\s+)*)?(?:\/\S*\/)?(?:sh|bash|dash|ksh)(?:\s|$)/;
 
-const excluded = (path: string, config: SourcesConfig): boolean => config.exclude.some((prefix) => path.startsWith(prefix)) || EXCLUDED_SEGMENTS.some((segment) => path.includes(segment));
+const excluded = (path: string, config: SourcesConfig): boolean => config.exclude.some((prefix) => path.startsWith(prefix)) || path.includes(EXCLUDED_SEGMENT);
 
 /** A git hook: a direct child of the hooks directory whose name has no extension. */
 export const isHook = (path: string, hooksDir: string): boolean => {
@@ -74,19 +77,21 @@ export const isShellTarget = (path: string, text: string, config: SourcesConfig)
   return byName === 'shebang' ? hasShellShebang(text) : byName;
 };
 
-const git = (root: string, args: readonly string[], input?: string): Buffer => execFileSync('git', args, { cwd: root, ...(input === undefined ? {} : { input }), maxBuffer: 256 * 1024 * 1024 });
+// No `input` is the same as `input: undefined`: git's stdin closes empty.
+const git = (root: string, args: readonly string[], input?: string): Buffer => execFileSync('git', args, { cwd: root, input, maxBuffer: 256 * 1024 * 1024 });
 
 const splitZ = (raw: Buffer): string[] => raw.toString('utf8').split('\0').filter(Boolean);
 
 /** Regular-file index entries (mode 100644/100755) among `paths`. */
-const regularIndexEntries = (root: string, paths: readonly string[]): string[] => {
-  if (paths.length === 0) return [];
+const regularIndexEntries = (root: string, paths: readonly string[]): readonly string[] => {
+  // No pathspec would list the whole index.
+  if (paths.length === 0) return NO_PATHS;
   // Literal pathspecs: a selected `task*.sh` names that file, not a glob.
   const listed = splitZ(git(root, ['--literal-pathspecs', 'ls-files', '-s', '-z', '--', ...paths]));
   const regular: string[] = [];
   for (const entry of listed) {
     // Symlinks (120000) and submodules (160000) have no shell text to judge.
-    const match = /^(100644|100755) [0-9a-f]+ 0\t([\s\S]*)$/.exec(entry);
+    const match = /^(100644|100755) [0-9a-f]+ 0\t([\s\S]*)/.exec(entry);
     if (match !== null) regular.push(match[2] as string);
   }
   return regular;
@@ -161,7 +166,7 @@ export const selectStaged = (root: string, config: SourcesConfig): StagedSelecti
 };
 
 /** Tracked regular-file shell candidates among `paths` (no symlinks, no gitlinks). */
-const trackedCandidates = (root: string, paths: readonly string[], config: SourcesConfig): string[] =>
+const trackedCandidates = (root: string, paths: readonly string[], config: SourcesConfig): readonly string[] =>
   regularIndexEntries(
     root,
     paths.filter((path) => shellByName(path, config) !== false),

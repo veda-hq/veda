@@ -144,10 +144,8 @@ export const readVitestJsonReports = (stdout: string): { reports: VitestJsonRepo
     try {
       reports.push(parseVitestJsonReport(raw));
     } catch (error) {
-      // fail-open: a JSON value can make parseVitestJsonReport throw only its
-      // HarnessReportError; whatever it throws is kept as this claim's error,
-      // which leaves the run untrusted, never a pass.
-      errors.push((error as Error).message);
+      if (!(error instanceof HarnessReportError)) throw error;
+      errors.push(error.message);
     }
   }
   return { reports, errors };

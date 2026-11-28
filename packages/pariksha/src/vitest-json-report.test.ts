@@ -126,6 +126,15 @@ describe('a failed run that says so', () => {
   });
 });
 
+describe('a claim whose parse fails for another reason', () => {
+  it('rethrows it rather than reading it as a broken report', () => {
+    // A file status nested deeper than JSON.stringify can recurse: JSON.parse reads it, the rejection message cannot be built.
+    const status = `${'['.repeat(100_000)}${']'.repeat(100_000)}`;
+    const line = `{"numTotalTests":0,"numPassedTests":0,"numFailedTests":0,"numFailedTestSuites":0,"success":true,"testResults":[{"name":"a","status":${status},"message":"","assertionResults":[]}]}`;
+    assert.throws(() => readVitestJsonReports(line), { name: 'RangeError', message: 'Maximum call stack size exceeded' });
+  });
+});
+
 describe('jsonBox', () => {
   it('boxes a JSON value, null included, and is null for a line that is not JSON', () => {
     assert.deepEqual(jsonBox('{"a":1}'), { value: { a: 1 } });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { HarnessReportError, parseVitestJsonReport, readVitestJsonReports } from './vitest-json-report.ts';
+import { HarnessReportError, jsonBox, parseVitestJsonReport, readVitestJsonReports } from './vitest-json-report.ts';
 
 const report = (statuses: string[], totals: Record<string, unknown> = {}): Record<string, unknown> => {
   const failed = statuses.filter((s) => s === 'failed').length;
@@ -81,6 +81,13 @@ describe('parseVitestJsonReport', () => {
     ['a total that disagrees with the results', report(['passed'], { numTotalTests: 2 }), 'numTotalTests 2 but 1 test results'],
     ['passed/failed totals swapped', report(['passed', 'failed'], { numPassedTests: 0, numFailedTests: 2 }), 'passed/failed totals 0/2 but results say 1/1'],
     ['a passed total alone that disagrees', report(['passed', 'failed'], { numPassedTests: 2 }), 'passed/failed totals 2/1 but results say 1/1'],
+    ['a failed total alone that disagrees', report(['passed', 'failed'], { numFailedTests: 2 }), 'passed/failed totals 1/2 but results say 1/1'],
+    ['success over a failed test in a file with no status', withFile(['failed'], { status: undefined }, { success: true }), 'success is true over a failed run'],
+    [
+      'success over a second file that did not load',
+      { ...report(['passed']), testResults: [...(report(['passed'])['testResults'] as unknown[]), { name: '/repo/src/b.test.ts', message: 'boom', assertionResults: [] }] },
+      'success is true over a failed run',
+    ],
     ['success over a failed test', report(['failed'], { success: true }), 'success is true over a failed run'],
     ['success over a failed suite', report(['passed'], { numFailedTestSuites: 1 }), 'success is true over a failed run'],
     ['success over a file marked failed', withFile(['passed'], { status: 'failed' }), 'success is true over a failed run'],
@@ -110,6 +117,21 @@ describe('parseVitestJsonReport', () => {
       rejects(raw, problem);
     });
   }
+});
+
+describe('a failed run that says so', () => {
+  it('near miss: failure over a failed test in a file with no status, or over a failed suite alone', () => {
+    assert.equal(parseVitestJsonReport(withFile(['failed'], { status: undefined })).success, false);
+    assert.equal(parseVitestJsonReport(report(['passed'], { success: false, numFailedTestSuites: 1 })).success, false);
+  });
+});
+
+describe('jsonBox', () => {
+  it('boxes a JSON value, null included, and is null for a line that is not JSON', () => {
+    assert.deepEqual(jsonBox('{"a":1}'), { value: { a: 1 } });
+    assert.deepEqual(jsonBox('null'), { value: null });
+    assert.equal(jsonBox('FAIL src/a.test.ts'), null);
+  });
 });
 
 describe('readVitestJsonReports', () => {

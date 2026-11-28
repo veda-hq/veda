@@ -43,9 +43,12 @@ export class HarnessReportError extends Error {
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** A safe integer is a number, so no separate type check is needed. */
+const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+
 const count = (raw: Record<string, unknown>, key: string): number => {
   const value = raw[key];
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new HarnessReportError(`${key} is not a non-negative integer`);
+  if (!isCount(value)) throw new HarnessReportError(`${key} is not a non-negative integer`);
   return value;
 };
 
@@ -111,15 +114,19 @@ export const parseVitestJsonReport = (raw: unknown): VitestJsonReport => {
   return report;
 };
 
-/** A line that claims to be a report: a JSON object with its own `testResults` key. */
-const claim = (line: string): Record<string, unknown> | undefined => {
-  let value: unknown;
+/** A line's JSON value, boxed; `null` for a line that is not JSON. */
+export const jsonBox = (line: string): { readonly value: unknown } | null => {
   try {
-    value = JSON.parse(line);
+    return { value: JSON.parse(line) };
   } catch {
     // fail-open: a stdout line that is not JSON is runner noise, not a report.
-    return undefined;
+    return null;
   }
+};
+
+/** A line that claims to be a report: a JSON object with its own `testResults` key. */
+const claim = (line: string): Record<string, unknown> | undefined => {
+  const value = jsonBox(line)?.value;
   return isRecord(value) && Object.hasOwn(value, 'testResults') ? value : undefined;
 };
 
@@ -137,8 +144,10 @@ export const readVitestJsonReports = (stdout: string): { reports: VitestJsonRepo
     try {
       reports.push(parseVitestJsonReport(raw));
     } catch (error) {
-      if (!(error instanceof HarnessReportError)) throw error;
-      errors.push(error.message);
+      // fail-open: a JSON value can make parseVitestJsonReport throw only its
+      // HarnessReportError; whatever it throws is kept as this claim's error,
+      // which leaves the run untrusted, never a pass.
+      errors.push((error as Error).message);
     }
   }
   return { reports, errors };

@@ -341,8 +341,11 @@ export const resolveStageReach = (root: string, config: StageConfig): StageReach
 
   const visitFile = (path: string, cwd: string): void => {
     const key = `${path}\t${cwd}`;
-    if (path === config.dispatcher || seen.has(key)) return;
-    seen.add(key);
+    if (path === config.dispatcher) return;
+    // One step marks the file seen and says whether it was: a Set that does
+    // not grow already held it, so a file reached again is read once.
+    const before = seen.size;
+    if (seen.add(key).size === before) return;
     const full = posix.join(root, path);
     if (!existsSync(full) || !statSync(full).isFile()) return;
     reach.files.add(path);

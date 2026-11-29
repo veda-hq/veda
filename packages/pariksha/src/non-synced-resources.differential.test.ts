@@ -22,6 +22,22 @@ import { after, describe, it } from 'node:test';
 import { parseDocConfig } from './doc-files.ts';
 import { checkNonSyncedResources } from './non-synced-resources.ts';
 
+// git here reads no user or system config, and writes no trace2 events. A
+// config can start a process on every git command (a trace2 event target, as
+// git-ai's daemon is), and one that writes into a fixture's .git after git
+// returns races the removal in after(): under load it failed this file with
+// ENOTEMPTY (veda#743). It is set on process.env, not passed per call,
+// because pariksha's own git (topOf) runs in this process too. Each suite
+// runs in its own process, so this reaches no other suite.
+Object.assign(process.env, {
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_SYSTEM: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TRACE2: '0',
+  GIT_TRACE2_EVENT: '0',
+  GIT_TRACE2_PERF: '0',
+});
+
 const temps: string[] = [];
 /** A fresh temporary directory, removed when this file's tests end. */
 const temp = (prefix: string): string => {

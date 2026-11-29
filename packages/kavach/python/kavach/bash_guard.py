@@ -4,7 +4,7 @@
 # on stdin, so Python keeps its compiled cache instead of recompiling it on
 # every call. Any error it raises also blocks: the entry turns it into exit 2.
 
-import json, os, re, sys
+import itertools, json, os, re, sys
 
 # The consumer's settings (config.py). command_guard.py has already loaded
 # them once and refused on a ConfigError; should this second reading fail
@@ -473,12 +473,12 @@ GitCall = namedtuple("GitCall", "sub args cwd git_dir work_tree env overrides po
 # Variables that move git to another repository or index without any flag.
 GIT_REPO_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}
 # Tracked through exports too: CDPATH decides where a relative `cd` lands.
-TRACKED_ENV = GIT_REPO_ENV | {"CDPATH"}
+TRACKED_ENV = {*GIT_REPO_ENV, "CDPATH"}
 ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z_0-9]*)=(.*)$", re.S)
 # Words after which the next token is again a command name. `builtin cd` and
 # `command cd` are still the shell's own cd.
-COMMAND_LEADERS = SEPARATORS | {
-    "if", "then", "else", "elif", "do", "while", "until", "{", "!", "time",
+COMMAND_LEADERS = {
+    *SEPARATORS, "if", "then", "else", "elif", "do", "while", "until", "{", "!", "time",
     "builtin", "command",
 }
 CD_OPTS = {"-L", "-P", "-e", "-@"}
@@ -534,10 +534,10 @@ class Branches:
 def command_head(tokens, i):
     """Index just before the command at `i`, skipping `CDPATH= cd`-style
     assignments and `builtin`/`command` wrappers."""
-    k = i - 1
-    while k >= 0 and (tokens[k] in ("builtin", "command") or ENV_ASSIGN.match(tokens[k])):
-        k -= 1
-    return k
+    for k in reversed(range(i)):
+        if tokens[k] not in ("builtin", "command") and not ENV_ASSIGN.match(tokens[k]):
+            return k
+    return -1
 
 
 def at_command_start(tokens, i):
@@ -547,28 +547,25 @@ def at_command_start(tokens, i):
 
 def assignment_only(tokens, i):
     """True for `NAME=value` with no command after it: a shell assignment."""
-    j = i
-    while j < len(tokens) and ENV_ASSIGN.match(tokens[j]):
-        j += 1
-    return j > i and (j == len(tokens) or tokens[j] in SEPARATORS)
+    j = next(
+        (j for j in range(i, len(tokens)) if not ENV_ASSIGN.match(tokens[j])), len(tokens)
+    )
+    return bool(tokens[i:j]) and all(word in SEPARATORS for word in tokens[j:j + 1])
 
 
 # Commands that print or search their arguments: a `git` among them is a word,
 # not a command (`echo git commit`). Anything else that takes `git` as an
 # argument (env, nohup, xargs, sudo…) may run it, so it is still checked.
 INERT_COMMANDS = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "man", "type", "which"}
-WORD_STARTS = (COMMAND_LEADERS | {"if", "while", "until"}) - {"builtin", "command", "time", "!"}
+WORD_STARTS = {word for word in COMMAND_LEADERS if word not in ("builtin", "command", "time", "!")}
 
 
 def is_argument(tokens, i):
     """True if tokens[i] is an argument of an INERT_COMMANDS command."""
-    k = i - 1
-    while k >= 0 and tokens[k] not in WORD_STARTS:
-        k -= 1
-    k += 1
-    while k < i and ENV_ASSIGN.match(tokens[k]):
-        k += 1
-    return k < i and tokens[k] in INERT_COMMANDS
+    start = next((k + 1 for k in reversed(range(i)) if tokens[k] in WORD_STARTS), 0)
+    # The command's words before tokens[i], past its own assignments.
+    words = list(itertools.dropwhile(ENV_ASSIGN.match, tokens[start:i]))
+    return bool(words) and words[0] in INERT_COMMANDS
 
 
 PIPES = {"|", "|&"}
@@ -581,22 +578,22 @@ def in_pipeline(tokens, i, j):
     k = command_head(tokens, i)
     if k >= 0 and tokens[k] in PIPES:
         return True
-    while j < len(tokens) and tokens[j] not in SEPARATORS:
-        j += 1
-    return j < len(tokens) and tokens[j] in PIPES
+    # The separator ending the command, if any.
+    after = next((tok for tok in tokens[j:] if tok in SEPARATORS), None)
+    return after in PIPES
 
 
-LIST_ENDS = TERMINATORS | {"&", "(", ")"}
+LIST_ENDS = {*TERMINATORS, "&", "(", ")"}
 
 
 def runs_conditionally(tokens, i):
     """True if the command at tokens[i] follows `&&` or `||` in its list, so
     the shell may skip it (`false && cd x`)."""
-    k = command_head(tokens, i)
-    while k >= 0 and tokens[k] not in LIST_ENDS:
+    for k in range(command_head(tokens, i), -1, -1):
+        if tokens[k] in LIST_ENDS:
+            return False
         if tokens[k] in ("&&", "||"):
             return True
-        k -= 1
     return False
 
 
@@ -604,7 +601,7 @@ def list_end(tokens, j):
     """Index of the `;`/newline/`)` ending the list containing tokens[j], or
     None when nothing follows it."""
     depth = 0
-    while j < len(tokens):
+    for j in range(j, len(tokens)):
         if tokens[j] == "(":
             depth += 1
         elif tokens[j] == ")":
@@ -613,21 +610,19 @@ def list_end(tokens, j):
             depth -= 1
         elif depth == 0 and tokens[j] in TERMINATORS:
             return j
-        j += 1
     return None
 
 
 def first_or(tokens, j, end):
     """Index of the first top-level `||` in tokens[j:end], or None."""
-    depth, end = 0, len(tokens) if end is None else end
-    while j < end:
+    depth = 0
+    for j in range(j, len(tokens) if end is None else end):
         if tokens[j] == "(":
             depth += 1
         elif tokens[j] == ")":
             depth -= 1
         elif depth == 0 and tokens[j] == "||":
             return j
-        j += 1
     return None
 
 
@@ -637,7 +632,7 @@ def background_end(tokens, j):
     holds until that `&` and is gone after it.
     """
     depth = 0
-    while j < len(tokens):
+    for j in range(j, len(tokens)):
         tok = tokens[j]
         if tok == "(":
             depth += 1
@@ -649,7 +644,6 @@ def background_end(tokens, j):
             return None
         elif depth == 0 and tok == "&":
             return j
-        j += 1
     return None
 
 
@@ -664,10 +658,9 @@ def command_env(tokens, i, exported):
     an export (the last assignment wins); `env -u GIT_DIR` and `env -i` drop
     exported values, so the guard must not inspect the repo those name.
     """
-    s = i
     # `GIT_DIR=x command git` still passes x: wrappers do not end the scan.
-    while s > 0 and tokens[s - 1] not in COMMAND_LEADERS - {"builtin", "command", "time"}:
-        s -= 1
+    leaders = [k for k in range(i) if tokens[k] in COMMAND_LEADERS and tokens[k] not in ("builtin", "command", "time")]
+    s = leaders[-1] + 1 if leaders else 0
     env, in_env, k = dict(exported), False, s
     while k < i:
         tok = tokens[k]

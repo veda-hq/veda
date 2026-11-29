@@ -243,8 +243,8 @@ const braceHandlerPropagates = (list: string): boolean => {
 
 /**
  * Whether `command` is invoked here, at a command position (line start, or
- * after `$(`, `(`, `{`, a pipe, `&&`, `;`, `then`, `do` or `if`, optionally
- * negated with `!`), not merely named in an argument: `grep -n "eslint ."`
+ * after `$(`, `(`, `{`, a pipe, `&&`, a lone `&`, `;`, `then`, `do` or `if`,
+ * optionally negated with `!`), not merely named in an argument: `grep -n "eslint ."`
  * searches for the string. Runners that forward to the
  * real command count (`npx`, `pnpm exec`, `bash script.sh`), as do
  * `NAME=value` prefixes and any relative directory before the command.
@@ -257,7 +257,9 @@ const invokedAt = (line: string, command: string): boolean => {
   const RUNNER = String.raw`(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*` + String.raw`(?:(?:npx|pnpm|npm|yarn|bunx|exec|run|--yes|-y|dlx|bash|sh|zsh)\s+)*` + String.raw`(?:[\w.-]+/)*`;
   // `!` is a command position only directly after a real separator: alone it
   // also matched a `!` used as an argument (`grep ! file eslint`).
-  const pattern = new RegExp(`(^|\\$\\(|\\(|\\{|\\||&&|;|\\bthen\\b|\\bdo\\b|\\bif\\b)\\s*!?\\s*${RUNNER}${escaped}(\\s|$)`);
+  // A `&` after `<` or `>`, or before `>`, is part of a redirection (`2>&1`, `&>log`), not a separator;
+  // after `|` it is bash's `|&`, a pipe.
+  const pattern = new RegExp(`(^|\\$\\(|\\(|\\{|\\||&&|(?<![<>])&(?!>)|;|\\bthen\\b|\\bdo\\b|\\bif\\b)\\s*!?\\s*${RUNNER}${escaped}(\\s|$)`);
   // A quoted occurrence is an argument, not an invocation.
   return pattern.test(withoutQuotedText(line));
 };
@@ -727,12 +729,11 @@ export const findMaskedExits = (root: string, files: readonly string[], read: So
 
     const maskOn = (line: string, lineNumber: number, index: number): boolean => {
       // Every gate on the line is judged: `eslint . || exit 1; tsc || true`
-      // still masks tsc.
-      const gates = config.gateCommands.filter((command) => invokedAt(line, command));
+      // still masks tsc. maskedGate keeps only the lists that invoke the gate.
       const later = logical.slice(index + 1).map((entry) => entry.text);
       // The verdict survives in a variable the script goes on to test.
       if (isCaptureThenBranch(line, later)) return false;
-      return gates.some((gate) => maskedGate(line, lineNumber, gate, later));
+      return config.gateCommands.some((gate) => maskedGate(line, lineNumber, gate, later));
     };
 
     logical.forEach(({ text: whole, line: lineNumber }, index) => {

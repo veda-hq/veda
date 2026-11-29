@@ -961,10 +961,21 @@ describe('the whole problem each shape reports', () => {
     });
   }
 
-  // Each gate the line names is judged on the line itself: a gate run in the
-  // background list after a lone `&` is not seen there, so nothing reports it.
-  it('judges only the gates the line itself is seen to run', () => {
-    assert.deepEqual(scan('true & eslint . || true'), []);
+  // A lone `&` ends the list before it, so the gate after it is at a command
+  // position; the `&` of a redirection (`2>&1`, `&>`) opens none.
+  it('judges a gate run after a lone `&`, but not one named after a redirection’s `&`', () => {
+    assert.deepEqual(scan('true & eslint . || true'), [discards(1, 'true & eslint . || true')]);
+    assert.deepEqual(scan('true&eslint . || true'), [discards(1, 'true&eslint . || true')]);
+    assert.deepEqual(scan('grep x 2>&eslint . || true'), []);
+    assert.deepEqual(scan('grep x &>eslint . || true'), []);
+    // `|&` pipes stdout and stderr: the gate after it runs, as after `|`.
+    assert.deepEqual(scan('true |& eslint . || true'), [discards(1, 'true |& eslint . || true')]);
+  });
+
+  it('reads an `exit 0` right after a gate run after a lone `&`', () => {
+    assert.deepEqual(scan('true & eslint .\nexit 0'), [
+      { file: 'gate.sh', line: 2, snippet: 'true & eslint .  →  exit 0', reason: 'unconditional `exit 0` right after `eslint` — the script always succeeds, whatever the gate decided' },
+    ]);
   });
 });
 

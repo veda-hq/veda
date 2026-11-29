@@ -96,7 +96,8 @@ export const falsyTernaryExpression: Rule = {
     for (const file of repo.files.filter((p) => isWorkflow(p) || isAction(p))) {
       const text = repo.read(file);
       if (text === undefined) continue;
-      text.split('\n').forEach((line, i) => {
+      // YAML ends a line at CRLF as at LF, so a comment's `#` runs to either.
+      text.split(/\r?\n/).forEach((line, i) => {
         // The text before a comment that runs to the end of the line.
         const code = line.split(/(?:^|\s)#.*$/)[0] as string;
         const match = FALSY_TERNARY.exec(code);

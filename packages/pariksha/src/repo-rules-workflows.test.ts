@@ -160,9 +160,9 @@ describe('falsy-ternary-expression', () => {
     assert.deepEqual(falsyTernaryExpression.run(repo, {}), [{ file: W, line: 4, detail: '`&& 0 ||` always takes the right-hand side' }]);
   });
 
-  it('strips a comment only where it runs to the end of the line: a carriage return keeps it', () => {
-    const repo = memoryRepo({ [W]: 'a: 1 # x && 0 || 1\r\nb: 2 # x && 0 || 1\n' });
-    assert.deepEqual(falsyTernaryExpression.run(repo, {}), [{ file: W, line: 1, detail: '`&& 0 ||` always takes the right-hand side' }]);
+  it('strips a comment on a line that ends in CRLF, and judges the code before it', () => {
+    const repo = memoryRepo({ [W]: 'a: 1 # x && 0 || 1\r\nb: ${{ x && 0 || 1 }}\r\nc: 2 # x && 0 || 1\n' });
+    assert.deepEqual(falsyTernaryExpression.run(repo, {}), [{ file: W, line: 2, detail: '`&& 0 ||` always takes the right-hand side' }]);
   });
 });
 

@@ -127,8 +127,11 @@ const firstAt = (lines: readonly CodeLine[], find: (code: string) => readonly nu
 
 const NAME = String.raw`[A-Za-z_][\w-]*`;
 
-/** `f() {`, `function f {` or `function f() {`, capturing the name and the rest. */
-const FUNCTION_HEADER = new RegExp(String.raw`^\s*(?:function\s+(${NAME})\s*(?:\(\s*\))?|(${NAME})\s*\(\s*\))\s*\{(.*)$`);
+/**
+ * `f() {`, `function f {` or `function f() {`, capturing the name and the
+ * rest, which may hold a quoted string's newline.
+ */
+const FUNCTION_HEADER = new RegExp(String.raw`^\s*(?:function\s+(${NAME})\s*(?:\(\s*\))?|(${NAME})\s*\(\s*\))\s*\{([\s\S]*)`);
 
 /** `f()`, `function f` or `function f()` alone: the `{` opens the next line. */
 const BARE_HEADER = new RegExp(String.raw`^\s*(?:function\s+(${NAME})\s*(?:\(\s*\))?|(${NAME})\s*\(\s*\))\s*$`);
@@ -169,7 +172,7 @@ const headerAt = (lines: readonly CodeLine[], index: number): { name: string; br
   const bare = BARE_HEADER.exec(code);
   const next = lines.at(index + 1);
   if (bare === null || next === undefined) return undefined;
-  const brace = /^\s*\{(.*)$/.exec(next.code);
+  const brace = /^\s*\{([\s\S]*)/.exec(next.code);
   if (brace === null) return undefined;
   return { name: (bare[1] ?? bare[2]) as string, braceLine: index + 1, rest: brace[1] as string };
 };
@@ -248,11 +251,15 @@ const unquote = (word: string): string => /^(['"])([\s\S]*)\1$/.exec(word)?.[2] 
 /** Leading redirections (`2>&1`, `>/dev/null`) of a command's remainder. */
 const REDIRECTIONS = /^(?:\s*[0-9]*[<>]{1,2}&?\s*[^\s;&|]+)+/;
 
+/** One redirection: `>&2`, `2>/dev/null`, `> log`. */
+const REDIRECTION = String.raw`\s*[0-9]*[<>]{1,2}&?\s*[^\s;&|<>]+`;
+
 /**
- * `exit` or `exit N`, plus any redirections (`exit 130 >&2` still exits the
- * hook); `exit 130 &` or `exit 130 | cat` exits a child shell instead.
+ * `exit` or `exit N`, plus any redirections before or after the status
+ * (`exit 130 >&2` and `exit >&2 130` still exit the hook); `exit 130 &` or
+ * `exit 130 | cat` exits a child shell instead.
  */
-const EXIT = String.raw`exit(?:\s+[^\s&|;<>]+)?(?:\s*[0-9]*[<>]{1,2}&?\s*[^\s;&|<>]+)*`;
+const EXIT = String.raw`exit(?:${REDIRECTION})*(?:\s+[^\s&|;<>]+)?(?:${REDIRECTION})*`;
 const EXIT_STATEMENT = new RegExp(String.raw`^${EXIT}\s*$`);
 
 /** Whether the last statement of a handler string, or of a named function's body, exits. */

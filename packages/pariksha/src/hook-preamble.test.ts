@@ -1017,8 +1017,14 @@ describe('SHELL-06 edges the mutation gate found unpinned', () => {
     for (const call of ['select_node>/dev/null || exit 1', 'select_node >/dev/null || exit 1', 'select_node > /dev/null || exit 1', 'select_node >> log || exit 1', 'select_node >a 2>&1 || exit 1']) {
       assert.deepEqual(rulesHit(hook('. scripts/lib/select-node.sh', call, 'node x')), [], call);
     }
-    // Only before the `||`: a redirection after it is read with its exit.
-    assert.deepEqual(rulesHit(hook('. scripts/lib/select-node.sh', 'select_node || exit >x 1', 'node x')), ['runtime-before-select-node']);
+    // After the `||`, a redirection is read with its exit, before its status or after it.
+    for (const call of ['select_node || exit >x 1', 'select_node || exit 1 >x', 'select_node || exit>x 1 2>&1']) {
+      assert.deepEqual(rulesHit(hook('. scripts/lib/select-node.sh', call, 'node x')), [], call);
+    }
+    // Near miss: a redirection after the `||` that bash cannot parse ends no exit.
+    assert.deepEqual(rulesHit(hook('. scripts/lib/select-node.sh', 'select_node || exit 1 >>>x', 'node x')), ['runtime-before-select-node']);
+    // Near miss: piped on, that exit leaves a pipeline child, not the hook.
+    assert.deepEqual(rulesHit(hook('. scripts/lib/select-node.sh', 'select_node || exit >x 1 | cat', 'node x')), ['runtime-before-select-node']);
   });
 
   it('reads a selection guarded by an if two blanks wide, or by `!` two blanks wide, but not by an earlier if or an elif', () => {
@@ -1039,9 +1045,9 @@ describe('SHELL-06 edges the mutation gate found unpinned', () => {
 
   it('reads a brace on the line after a bare header, indented or not', () => {
     assert.deepEqual(rulesHit(hook('cleanup()', '  {', '  exit 130', '}', 'trap cleanup INT')), []);
-    // A multi-line string on the brace line opens no definition, as on a header line.
-    assert.deepEqual(rulesHit(hook('cleanup()', '{ echo "a', 'b"; exit 130; }', 'trap cleanup INT')), ['signal-trap-continues']);
-    assert.deepEqual(rulesHit(hook('cleanup() { echo "a', 'b"; exit 130; }', 'trap cleanup INT')), ['signal-trap-continues']);
+    // A multi-line string on the brace line still opens the definition, as on a header line.
+    assert.deepEqual(rulesHit(hook('cleanup()', '{ echo "a', 'b"; exit 130; }', 'trap cleanup INT')), []);
+    assert.deepEqual(rulesHit(hook('cleanup() { echo "a', 'b"; exit 130; }', 'trap cleanup INT')), []);
   });
 
   it('reads a function body from just past its `{` to just before its `}`', () => {
@@ -1066,6 +1072,7 @@ describe('SHELL-06 edges the mutation gate found unpinned', () => {
   it('reads a handler string’s last statement, never its name-like last word as a function', () => {
     assert.deepEqual(rulesHit(hook("trap 'echo bye; exit' INT")), []);
     assert.deepEqual(rulesHit(hook("trap 'echo bye; exit 130' INT")), []);
+    assert.deepEqual(rulesHit(hook("trap 'echo bye; exit >&2 130' INT")), []);
     assert.deepEqual(rulesHit(hook("trap 'exit 1; echo bye' INT")), ['signal-trap-continues']);
     assert.deepEqual(rulesHit(hook("trap '' INT")), ['signal-trap-continues']);
   });
@@ -1094,9 +1101,11 @@ describe('SHELL-06 edges the mutation gate found unpinned', () => {
     assert.deepEqual(rulesHit(hook('( (:)', '  . scripts/lib/select-node.sh; select_node || exit 1', ')', 'node x')), ['runtime-before-select-node']);
   });
 
-  it('reads a brace line holding a multi-line string as no definition, as a header line holding one', () => {
-    assert.deepEqual(rulesHit(hook('f()', '{ echo "a', 'b"; node x; }')), ['runtime-before-select-node']);
-    assert.deepEqual(rulesHit(hook('f() { echo "a', 'b"; node x; }')), ['runtime-before-select-node']);
+  it('reads a brace line holding a multi-line string as a definition, as a header line holding one', () => {
+    assert.deepEqual(rulesHit(hook('f()', '{ echo "a', 'b"; node x; }')), []);
+    assert.deepEqual(rulesHit(hook('f() { echo "a', 'b"; node x; }')), []);
+    // Called before selecting, its runtime still counts.
+    assert.deepEqual(rulesHit(hook('f() { echo "a', 'b"; node x; }', 'f')), ['runtime-before-select-node']);
   });
 
   it('reads a function defined inside another’s body as part of that body', () => {

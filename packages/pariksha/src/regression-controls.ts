@@ -145,7 +145,8 @@ export const indexReader = (root: string, env: NodeJS.ProcessEnv = process.env):
     const run = spawnSync('git', args, {
       cwd: top,
       env: gitEnv(env),
-      input: asked.map((p) => `:${prefix === '' ? p : posix.join(prefix, p)}\n`).join(''),
+      // posix.join normalizes `a/./b` and `a//b` at the top level as below it.
+      input: asked.map((p) => `:${posix.join(prefix, p)}\n`).join(''),
       maxBuffer: 1 << 28,
       timeout: 120_000,
     });

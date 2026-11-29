@@ -579,9 +579,10 @@ describe('indexReader', () => {
     assert.equal(read(CONTROL), CONTROL_SOURCE);
   });
 
-  it('asks for a path as given at the top level: git holds no entry `a/./b`', () => {
+  it('normalizes a path at the top level as below it: `a/./b` and `a//b` name `a/b`', () => {
     const root = repo({ [CONTROL]: CONTROL_SOURCE });
-    assert.equal(indexReader(root, env)('scripts/./cleanup.test.ts'), null);
+    assert.equal(indexReader(root, env)('scripts/./cleanup.test.ts'), CONTROL_SOURCE);
+    assert.equal(indexReader(root, env)('scripts//cleanup.test.ts'), CONTROL_SOURCE);
   });
 
   it('reads paths relative to a root two folders below the top level', () => {

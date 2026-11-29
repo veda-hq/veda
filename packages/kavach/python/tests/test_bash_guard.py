@@ -202,7 +202,7 @@ class Reader(unittest.TestCase):
     def test_a_trailing_backslash_cannot_be_parsed(self) -> None:
         # At an even and an odd place, inside double quotes and out, and past
         # the small integers Python shares.
-        long = "x" * 300
+        long = "x" * 3000
         self.assert_tokens(
             {
                 "echo a\\": None,
@@ -234,8 +234,18 @@ class Reader(unittest.TestCase):
     def test_a_backslash_inside_single_quotes_escapes_nothing(self) -> None:
         self.assert_tokens({"echo 'a\\' # x": ["echo", "a\\"]})
 
+    def assert_hidden(self, text: str, length: int, tail: str = "") -> None:
+        """``text`` is `echo` and one word of ``length`` characters, its
+        operator characters still hidden (whatever stands in for them)."""
+        ((how, tokens),) = self.read("tokenize", text)
+        self.assertEqual((how, len(tokens), tokens[0]), ("returned", 2, "echo"), tokens)
+        word = tokens[1]
+        self.assertEqual(len(word), length, word)
+        self.assertFalse(set(word) & set(";&|<>()"), word)
+        self.assertTrue(word.endswith(tail), word)
+
     def test_an_escaped_operator_is_a_word(self) -> None:
-        self.assert_tokens({"echo \\;": ["echo", "\ue000"]})
+        self.assert_hidden("echo \\;", 1)
 
     def test_a_blank_inside_double_quotes_starts_no_comment(self) -> None:
         self.assert_tokens({'echo "a #b"': ["echo", "a #b"]})
@@ -258,7 +268,7 @@ class Reader(unittest.TestCase):
         )
 
     def test_a_file_descriptor_number_is_dropped_only_at_a_word(self) -> None:
-        long = "x" * 300
+        long = "x" * 3000
         self.assert_tokens(
             {
                 "2>err ls": [">", "err", "ls"],
@@ -270,14 +280,12 @@ class Reader(unittest.TestCase):
     def test_a_run_of_every_operator_character_is_split(self) -> None:
         self.assert_tokens({"a ();<>|&\nb": ["a", "(", ")", ";", "<>", "|&", "\n", "b"]})
 
-    def test_a_word_of_quoted_operators_keeps_its_placeholders(self) -> None:
-        self.assert_tokens(
-            {
-                "echo ';'": ["echo", "\ue000"],
-                "echo 'a;'": ["echo", "a;"],
-                "echo '();<>|&\n'": ["echo", "\ue005\ue006\ue000\ue003\ue004\ue002\ue001\n"],
-            }
-        )
+    def test_a_word_of_quoted_operators_keeps_them_hidden(self) -> None:
+        # So it can never equal an operator; a word with any other character
+        # gets them back.
+        self.assert_hidden("echo ';'", 1)
+        self.assert_hidden("echo '();<>|&\n'", 8, tail="\n")
+        self.assert_tokens({"echo 'a;'": ["echo", "a;"]})
 
     def test_unbalanced_quotes_cannot_be_parsed(self) -> None:
         self.assert_tokens({'echo "x': None})

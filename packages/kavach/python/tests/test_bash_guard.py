@@ -407,6 +407,7 @@ class Walker(Direct):
                 'in_pipeline(["cd", "x", "&&", "a", "|", "b"], 0, 2)': False,
                 'in_pipeline(["cd", "x"], 0, 2)': False,
                 'in_pipeline(["a", ";", "cd", "x"], 2, 4)': False,
+                'in_pipeline(["cd", "x", ";", "a", "|"], 0, 2)': False,
             }
         )
 
@@ -462,6 +463,7 @@ class Walker(Direct):
                 'background_end(["(", "a", "&", ")", "&"], 0)': 4,
                 'background_end(["(", "a", ";", ")", "&"], 0)': 4,
                 'background_end(["(", ")", ")", "&"], 0)': None,
+                'background_end(["a", ")", "(", "&"], 0)': None,
                 'background_end(["a", "!", "b"], 0)': None,
                 'background_end(["a", "b"], 0)': None,
             }
@@ -480,6 +482,10 @@ class Walker(Direct):
                 'command_env(["GIT_DIR=x", "git", "GIT_WORK_TREE=w"], 1, {})': {"GIT_DIR": "x"},
                 'command_env(["GIT_DIR=a", ";", "GIT_DIR=b", ";", "GIT_WORK_TREE=c", "git"], 5, {})': {
                     "GIT_WORK_TREE": "c"
+                },
+                'command_env(["a", ";", "GIT_DIR=x", "GIT_WORK_TREE=w", "git"], 4, {})': {
+                    "GIT_DIR": "x",
+                    "GIT_WORK_TREE": "w",
                 },
             }
         )
@@ -542,6 +548,7 @@ class CompoundBodies(Direct):
             self.blend('"/b"', unchanged, '["/s"]'),
             self.blend('Unresolved("x")', unchanged, '["/s"]'),
             self.blend('"/a"', unchanged, "[]"),
+            self.blend('"/a"', unchanged, '["/s", "/t"]'),
             self.blend('"/a"', changed, '["/s"]'),
             self.blend('"/t"', "{}", "[]", start='("/t", {}, [])'),
         )
@@ -552,6 +559,7 @@ class CompoundBodies(Direct):
                 ["returned", [BODY_CD, entry_env, ["/s"]]],
                 ["returned", [BODY_CD, entry_env, ["/s"]]],
                 ["returned", [BODY_CD, entry_env, []]],
+                ["returned", [BODY_CD, entry_env, ["/s", "/t"]]],
                 [
                     "returned",
                     ["/a", {"GIT_DIR": BODY_SET, "GIT_INDEX_FILE": "idx", "GIT_WORK_TREE": BODY_SET, "CDPATH": BODY_SET}, ["/s"]],

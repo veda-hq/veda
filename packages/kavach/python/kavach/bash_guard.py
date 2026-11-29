@@ -605,10 +605,10 @@ def list_end(tokens, j):
         if tokens[j] == "(":
             depth += 1
         elif tokens[j] == ")":
-            if depth == 0:
+            if not depth:
                 return j
             depth -= 1
-        elif depth == 0 and tokens[j] in TERMINATORS:
+        elif not depth and tokens[j] in TERMINATORS:
             return j
     return None
 
@@ -621,7 +621,7 @@ def first_or(tokens, j, end):
             depth += 1
         elif tokens[j] == ")":
             depth -= 1
-        elif depth == 0 and tokens[j] == "||":
+        elif not depth and tokens[j] == "||":
             return j
     return None
 
@@ -637,12 +637,12 @@ def background_end(tokens, j):
         if tok == "(":
             depth += 1
         elif tok == ")":
-            if depth == 0:
+            if not depth:
                 return None
             depth -= 1
-        elif depth == 0 and tok in TERMINATORS:
+        elif not depth and tok in TERMINATORS:
             return None
-        elif depth == 0 and tok == "&":
+        elif not depth and tok == "&":
             return j
     return None
 
@@ -658,9 +658,12 @@ def command_env(tokens, i, exported):
     an export (the last assignment wins); `env -u GIT_DIR` and `env -i` drop
     exported values, so the guard must not inspect the repo those name.
     """
-    # `GIT_DIR=x command git` still passes x: wrappers do not end the scan.
-    leaders = [k for k in range(i) if tokens[k] in COMMAND_LEADERS and tokens[k] not in ("builtin", "command", "time")]
-    s = leaders[-1] + 1 if leaders else 0
+    # The words since the last that starts a command. `GIT_DIR=x command git`
+    # still passes x: wrappers do not end the scan.
+    words = itertools.takewhile(
+        lambda tok: tok not in COMMAND_LEADERS or tok in ("builtin", "command", "time"), reversed(tokens[:i])
+    )
+    s = i - len(list(words))
     env, in_env, k = dict(exported), False, s
     while k < i:
         tok = tokens[k]

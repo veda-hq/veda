@@ -317,7 +317,7 @@ def strip_comments(text):
                 i = j
                 continue
         out.append(ch)
-        i += 1
+        i += len(ch)  # one character, a placeholder for one if hidden
     return "".join(out)
 
 

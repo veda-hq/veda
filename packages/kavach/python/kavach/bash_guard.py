@@ -87,7 +87,7 @@ def ansi_c(body):
             # it as no character rather than fail on it.
             code = int(s[1:], 16)
             return chr(code) if code <= 0x10FFFF else "�"
-        if s[0] == "c":
+        if s.startswith("c"):
             return chr(ord(s[1]) & 0x1F)
         if s.isdigit():
             return chr(int(s, 8) & 0xFF)
@@ -306,8 +306,8 @@ def strip_comments(text):
         elif ch in "'\"":
             quote = ch
         elif ch == "#" and (i == 0 or text[i - 1] in " \t\n;&|()"):
-            while i < len(text) and text[i] != "\n":
-                i += 1
+            # To the newline, which stays.
+            i = re.compile(r"[^\n]*").match(text, i).end()
             continue
         elif ch.isdigit() and (i == 0 or text[i - 1] in " \t\n;&|()"):
             j = i

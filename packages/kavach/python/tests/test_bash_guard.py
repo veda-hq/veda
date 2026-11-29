@@ -159,6 +159,9 @@ class ChangedDirectories(GuardRun):
     def test_cd_dash_cannot_be_resolved(self) -> None:
         self.assert_refuses("cd - && git push", "BLOCKED: cannot statically resolve the directory '-'.")
 
+    def test_a_relative_cd_after_an_unresolved_one_stays_unresolved(self) -> None:
+        self.assert_refuses("cd $X && cd sub && git push", "BLOCKED: cannot statically resolve the directory '$X'.")
+
     def test_a_directory_whose_name_sorts_before_a_dash_is_read(self) -> None:
         self.repository(",x")
         self.assert_allows("cd ,x && git push origin main")

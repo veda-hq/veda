@@ -89,7 +89,7 @@ def ansi_c(body):
             return chr(code) if code <= 0x10FFFF else "�"
         if s[0] == "c":
             return chr(ord(s[1]) & 0x1F)
-        if s[0].isdigit():
+        if s.isdigit():
             return chr(int(s, 8) & 0xFF)
         return ANSI_C.get(s, "\\" + s)
 
@@ -223,7 +223,7 @@ for word in re.findall(r"(?<!\S)--no-ve[a-z]*", cmd):
 # `git commit -n` is an alias for --no-verify (also catch bundled flags like -an)
 if re.search(r"git\s+commit[^;&|\n]*\s-[a-zA-Z]*n([a-zA-Z]*)?(\s|$)", cmd):
     flags = re.findall(r"\s(-[a-zA-Z]+)(?=\s|$)", re.search(r"git\s+commit[^;&|\n]*", cmd).group(0))
-    if any("n" in f[1:] for f in flags):
+    if any("n" in f for f in flags):
         block(NO_VERIFY_ALIAS)
 
 # Force pushes: EVERY form is blocked, including --force-with-lease.
@@ -246,8 +246,8 @@ import shlex
 
 # `;;`, `;&` and `;;&` end a case arm, and end its command like `;` does.
 CASE_ENDS = {";;", ";&", ";;&"}
-TERMINATORS = {";", "\n"} | CASE_ENDS
-SEPARATORS = {"&&", "||", "|", "|&", "&", "(", ")"} | TERMINATORS
+TERMINATORS = {";", "\n", *CASE_ENDS}
+SEPARATORS = {"&&", "||", "|", "|&", "&", "(", ")", *TERMINATORS}
 PUNCTUATION = "();<>|&\n"
 # shlex groups a run of operator characters into one token (`)&&`, `;\n`);
 # split it into the operators bash reads, longest first.
@@ -263,8 +263,8 @@ GIT_GLOBAL_VALUE_OPTS = {
 
 # Operator characters inside quotes travel as private-use placeholders through
 # shlex and are restored afterwards, so only UNQUOTED ones become operators.
-HIDE_OPS = str.maketrans({c: chr(0xE000 + n) for n, c in enumerate(";&|<>()")})
-SHOW_OPS = str.maketrans({chr(0xE000 + n): c for n, c in enumerate(";&|<>()")})
+HIDE_OPS = str.maketrans(";&|<>()", "")
+SHOW_OPS = str.maketrans("", ";&|<>()")
 
 
 def strip_comments(text):
@@ -338,7 +338,7 @@ def tokenize(text):
         for tok in lex:
             if set(tok) <= set(PUNCTUATION):
                 tokens += OPERATOR.findall(tok)
-            elif tok.translate(SHOW_OPS) == tok or not set(tok.translate(SHOW_OPS)) <= set(PUNCTUATION):
+            elif not set(tok.translate(SHOW_OPS)) <= set(PUNCTUATION):
                 tokens.append(tok.translate(SHOW_OPS))
             else:
                 # A word made only of quoted operator characters (`'>'`, `';'`)
@@ -357,7 +357,7 @@ DANGEROUS_LONG = ("--force", "--force-with-lease", "--mirror")
 
 
 def is_dangerous_long(arg):
-    base = arg.split("=", 1)[0]
+    base = arg.partition("=")[0]
     if not base.startswith("--") or len(base) < 3:
         return None
     for full in DANGEROUS_LONG:

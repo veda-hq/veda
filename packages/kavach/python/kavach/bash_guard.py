@@ -675,11 +675,11 @@ def command_env(tokens, i, exported):
             in_env = True
         elif in_env and tok in ENV_CLEAR_OPTS:
             env = {}
-        elif in_env and tok in ("-u", "--unset") and k + 1 < i:
+        elif in_env and tok in ("-u", "--unset"):
             env.pop(tokens[k + 1], None)
             k += 1
         elif in_env and tok.startswith(("--unset=", "-u")):
-            env.pop(tok.split("=", 1)[1] if tok.startswith("--") else tok[2:], None)
+            env.pop(tok.partition("=")[2] if tok.startswith("--") else tok[2:], None)
         k += 1
     return {name: val for name, val in env.items() if name in GIT_REPO_ENV}
 
@@ -687,12 +687,12 @@ def command_env(tokens, i, exported):
 def cd_path(tokens, i, env):
     """CDPATH for the `cd` at tokens[i]: its own prefix (`CDPATH=x cd y`), else
     the exported or inherited value."""
-    k = i - 1
-    while k >= 0 and (tokens[k] in ("builtin", "command") or ENV_ASSIGN.match(tokens[k])):
-        m = ENV_ASSIGN.match(tokens[k])
+    for tok in reversed(tokens[:i]):
+        m = ENV_ASSIGN.match(tok)
+        if not m and tok not in ("builtin", "command"):
+            break
         if m and m.group(1) == "CDPATH":
             return m.group(2)
-        k -= 1
     return env.get("CDPATH", "")
 
 
@@ -739,12 +739,14 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
     matching real shell behaviour.
     """
     # Start from the variables this shell inherited, like git and cd would.
-    i, cwd = 0, None
+    cwd, skip_to = None, None
     env = {k: os.environ[k] for k in TRACKED_ENV if k in os.environ}
     scope_stack, dir_stack, restore_at, uncertain_at, settle_at = [], [], {}, {}, {}
     control_stack, case_pattern = [], False
-    while i < len(tokens):
-        tok = tokens[i]
+    for i, tok in enumerate(tokens):
+        if skip_to is not None and i < skip_to:
+            # A word the step before took (an operand, a value, a git call).
+            continue
         # The `&` closing a backgrounded list: its cds and exports end here.
         if i in restore_at:
             cwd, env, dir_stack = restore_at.pop(i)
@@ -770,7 +772,6 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                 case_pattern = False
             else:
                 case_pattern = tok != ")"
-                i += 1
                 continue
         if tok in CONTROL_OPENERS and at_command_start(tokens, i):
             control_stack.append(Branches(tok, cwd, env, dir_stack))
@@ -800,21 +801,19 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
         # `( cd other && git push )` must not leak its cd to later commands.
         if tok == "(":
             scope_stack.append((cwd, dict(env), list(dir_stack)))
-            i += 1
             continue
         if tok == ")":
             if scope_stack:
                 cwd, env, dir_stack = scope_stack.pop()
-            i += 1
             continue
         shell_word = tok in ("cd", "pushd", "popd", "export", "unset") or assignment_only(tokens, i)
         if shell_word and at_command_start(tokens, i):
             saved, j = (cwd, dict(env), list(dir_stack)), i + 1
             if tok in ("cd", "pushd"):
                 physical = False
-                while j < len(tokens) and tokens[j] in CD_OPTS:
-                    if tokens[j] in ("-L", "-P"):
-                        physical = tokens[j] == "-P"
+                for opt in itertools.takewhile(lambda word: word in CD_OPTS, tokens[j:]):
+                    # The last of -L and -P wins; -e and -@ change nothing here.
+                    physical = {"-L": False, "-P": True}.get(opt, physical)
                     j += 1
                 # `cd -- dir`: the option terminator, not a destination.
                 if j < len(tokens) and tokens[j] == "--":
@@ -831,11 +830,10 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                     j += 1
                     while j < len(tokens) and is_redirect(tokens[j]):
                         j += 2
-                    if j < len(tokens) and tokens[j] not in SEPARATORS:
+                    if j < len(tokens) and tokens[j] not in SEPARATORS:  # a second operand
                         # `cd a b`: bash refuses it, zsh swaps a for b in $PWD.
                         cwd = Unresolved(f"{tok} with more than one operand")
-                        while j < len(tokens) and tokens[j] not in SEPARATORS:
-                            j += 1
+                        j = next((k for k in range(j, len(tokens)) if tokens[k] in SEPARATORS), len(tokens))
                 else:
                     # Bare `cd` goes to $HOME; bare `pushd` swaps the top two.
                     cwd = Unresolved("~" if tok == "cd" else "pushd")
@@ -902,10 +900,9 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                             # over, the cd must have worked. `cd x || true`
                             # proves nothing, so that stays unknown.
                             settle_at[end] = (cwd, dict(env), list(dir_stack))
-            i = j
+            skip_to = j
             continue
         if not is_git(tok) or is_argument(tokens, i):
-            i += 1
             continue
         call_env = command_env(tokens, i, env)
         # Collect global options WITHOUT judging them: everything here is only
@@ -959,7 +956,7 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                 # A `soft` call only informs a later check; the caller decides
                 # what an unknown repository means instead of blocking here.
                 yield GitCall(tokens[j], args, Unresolved(tokens[j]), None, None, {}, overrides, i, k)
-                i = k
+                skip_to = k
                 continue
             inv_cwd = settle(inv_cwd)
             git_dir = resolve_dir(raw_git_dir, inv_cwd) if raw_git_dir is not None else None
@@ -971,9 +968,9 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                         f"resolve ('{val}').\n" + AMBIGUOUS_REMEDY
                     )
             yield GitCall(tokens[j], args, inv_cwd, git_dir, work_tree, call_env, overrides, i, k)
-            i = k
+            skip_to = k
         else:
-            i = j + 1
+            skip_to = j + 1
 
 
 def check_push_args(args):

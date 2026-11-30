@@ -38,10 +38,12 @@ NO_VERIFY_ALIAS = "BLOCKED: 'git commit -n' (--no-verify alias) is forbidden."
 PROGRAM_VARIABLE = "BLOCKED: this command sets a variable or option that makes a program run text"
 
 # Loads bash_guard.py as the guard does, on a command that runs it to its
-# end, then prints what the named function gives for each argument.
+# end, then runs each snippet in a copy of the module's globals and prints
+# what it left in `result`: a set as a sorted list, an Unresolved directory as
+# {"unresolved": its target}.
 READER = r"""
 import json, os, sys
-kavach, name, args = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+kavach, snippets = sys.argv[1], json.loads(sys.argv[2])
 sys.path.insert(0, kavach)
 path = os.path.join(kavach, "bash_guard.py")
 scope = {"__name__": "bash_guard", "__file__": path}
@@ -49,15 +51,25 @@ try:
     exec(compile(open(path, encoding="utf-8").read(), path, "exec"), scope)
 except SystemExit:
     pass
+
+def plain(value):
+    if isinstance(value, scope["Unresolved"]):
+        return {"unresolved": value.target}
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    raise TypeError(repr(value))
+
 results = []
-for arg in args:
+for snippet in snippets:
+    run = dict(scope)
     try:
-        results.append(["returned", scope[name](arg)])
+        exec(snippet, run)
+        results.append(["returned", run.get("result")])
     except SystemExit as end:
         results.append(["exited", end.code])
     except Exception as error:
         results.append(["raised", type(error).__name__])
-print(json.dumps(results))
+print(json.dumps(results, default=plain))
 """
 
 
@@ -177,11 +189,13 @@ class ConfigOverrides(GuardRun):
         self.assert_allows("git -c core.editor=+x push origin main", cwd=self.repository("clean"))
 
 
-class Reader(unittest.TestCase):
-    def read(self, name: str, *args: object) -> list:
+class Direct(unittest.TestCase):
+    """bash_guard.py's functions called in a child that loads it."""
+
+    def run_snippets(self, *snippets: str) -> list:
         env = dict(ENV, HOOK_INPUT=json.dumps({"tool_input": {"command": "git status"}, "cwd": str(outside(self))}))
         result = subprocess.run(
-            [sys.executable, "-c", READER, str(KAVACH), name, json.dumps(args)],
+            [sys.executable, "-c", READER, str(KAVACH), json.dumps(snippets)],
             cwd=outside(self),
             env=env,
             capture_output=True,
@@ -192,6 +206,17 @@ class Reader(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def read(self, name: str, *args: object) -> list:
+        """``name`` called on each argument in turn."""
+        return self.run_snippets(*(f"result = {name}({arg!r})" for arg in args))
+
+    def returns(self, cases: dict[str, object]) -> None:
+        """Each snippet (an expression) gives its value."""
+        got = self.run_snippets(*(f"result = {expression}" for expression in cases))
+        self.assertEqual(got, [["returned", value] for value in cases.values()])
+
+
+class Reader(Direct):
     def assert_tokens(self, pairs: dict[str, list[str] | None]) -> None:
         got = self.read("tokenize", *pairs)
         self.assertEqual(got, [["returned", tokens] for tokens in pairs.values()])
@@ -307,6 +332,254 @@ class Reader(unittest.TestCase):
             [["-c", "remote.origin.push=main"]],
         ]
         self.assertEqual(self.read("check_config_overrides", *overrides), [["exited", 2], ["exited", 2], ["returned", None]])
+
+
+# What the walker marks a directory or variable a compound body may have set.
+BODY_CD = {"unresolved": "a cd inside an if/while/for/case body"}
+BODY_SET = "$(set only if an if/while/for/case body ran)"
+
+
+class Walker(Direct):
+    """The helpers iter_git_calls reads a command's tokens with (slice #508)."""
+
+    def test_command_head_skips_assignments_and_wrappers(self) -> None:
+        self.returns(
+            {
+                'command_head(["cd"], 0)': -1,
+                'command_head(["a", "cd"], 1)': 0,
+                'command_head(["a", "builtin", "X=1", "cd"], 3)': 0,
+                'command_head(["X=1", "command", "cd"], 2)': -1,
+                'command_head(["a", ";", "cd"], 2)': 1,
+            }
+        )
+
+    def test_at_command_start(self) -> None:
+        self.returns(
+            {
+                'at_command_start(["cd", "x"], 0)': True,
+                'at_command_start(["echo", "cd"], 1)': False,
+                'at_command_start(["a", "b", "cd"], 2)': False,
+                'at_command_start(["a", ";", "cd"], 2)': True,
+                'at_command_start(["X=1", "cd"], 1)': True,
+            }
+        )
+
+    def test_assignment_only(self) -> None:
+        self.returns(
+            {
+                'assignment_only(["A=1"], 0)': True,
+                'assignment_only(["A=1", "B=2", ";", "ls"], 0)': True,
+                'assignment_only(["A=1", "&&", "ls"], 0)': True,
+                'assignment_only(["A=1", "ls"], 0)': False,
+                'assignment_only(["ls"], 0)': False,
+                'assignment_only(["ls", "A=1"], 1)': True,
+            }
+        )
+
+    def test_is_argument_of_a_command_that_only_prints_or_searches(self) -> None:
+        self.returns(
+            {
+                'is_argument(["echo", "git"], 1)': True,
+                'is_argument(["git"], 0)': False,
+                'is_argument(["a", ";", "echo", "git"], 3)': True,
+                'is_argument(["echo", "x", ";", "git"], 3)': False,
+                'is_argument(["X=1", "echo", "git"], 2)': True,
+                'is_argument(["echo", "x", "git"], 2)': True,
+                'is_argument(["X=1", "git"], 1)': False,
+                'is_argument(["sudo", "git"], 1)': False,
+                'is_argument(["if", "grep", "git"], 2)': True,
+                # Wrappers start no command of their own.
+                'is_argument(["time", "echo", "git"], 2)': False,
+                'is_argument(["!", "echo", "git"], 2)': False,
+                'is_argument(["builtin", "echo", "git"], 2)': False,
+                'is_argument(["echo", "git", "X=1"], 2)': True,
+            }
+        )
+
+    def test_in_pipeline(self) -> None:
+        self.returns(
+            {
+                'in_pipeline(["a", "|", "cd", "x"], 2, 3)': True,
+                'in_pipeline(["|", "cd", "x"], 1, 2)': True,
+                'in_pipeline(["cd", "x", "|", "cat"], 0, 2)': True,
+                'in_pipeline(["cd", "x", "|&", "cat"], 0, 2)': True,
+                'in_pipeline(["cd", "x", ";", "a", "|", "b"], 0, 2)': False,
+                'in_pipeline(["cd", "x", "&&", "a", "|", "b"], 0, 2)': False,
+                'in_pipeline(["cd", "x"], 0, 2)': False,
+                'in_pipeline(["a", ";", "cd", "x"], 2, 4)': False,
+                'in_pipeline(["cd", "x", ";", "a", "|"], 0, 2)': False,
+            }
+        )
+
+    def test_runs_conditionally(self) -> None:
+        self.returns(
+            {
+                'runs_conditionally(["false", "&&", "cd", "x"], 2)': True,
+                'runs_conditionally(["a", "||", "X=1", "cd"], 3)': True,
+                'runs_conditionally(["a", "&&", "b", "cd"], 3)': True,
+                'runs_conditionally(["&&", "cd"], 1)': True,
+                'runs_conditionally(["a", ";", "cd", "x"], 2)': False,
+                'runs_conditionally(["a", "&&", "b", ";", "cd"], 4)': False,
+                'runs_conditionally(["(", "cd"], 1)': False,
+                'runs_conditionally(["cd"], 0)': False,
+                'runs_conditionally(["cd", "x", "&&"], 0)': False,
+            }
+        )
+
+    def test_list_end(self) -> None:
+        self.returns(
+            {
+                'list_end(["a", ";", "b"], 0)': 1,
+                'list_end(["a", "b"], 0)': None,
+                'list_end(["x", ";", "a", ";"], 2)': 3,
+                'list_end(["a", ")", ";"], 0)': 1,
+                'list_end(["(", "a", ";", "b", ")", ";"], 0)': 5,
+                'list_end(["(", "(", ")", ";", ")", "\\n"], 0)': 5,
+                'list_end(["a", "&&", "b", "||", "c"], 0)': None,
+            }
+        )
+
+    def test_first_or(self) -> None:
+        self.returns(
+            {
+                'first_or(["a", "||", "b"], 0, None)': 1,
+                'first_or(["a", "&&", "b"], 0, None)': None,
+                'first_or(["x", "||", "a", "||"], 2, None)': 3,
+                'first_or(["a", "||", "b"], 0, 1)': None,
+                'first_or(["(", "a", "||", "b", ")", "||", "c"], 0, None)': 5,
+                'first_or(["(", "||", ")"], 0, None)': None,
+                'first_or(["a", ")", "||"], 0, None)': None,
+                'first_or(["a", "&&", "b", "||"], 0, None)': 3,
+                'first_or(["a", "}", "||"], 0, None)': 2,
+            }
+        )
+
+    def test_background_end(self) -> None:
+        self.returns(
+            {
+                'background_end(["cd", "x", "&&", "git", "commit", "&"], 2)': 5,
+                'background_end(["cd", "x", ";", "a", "&"], 2)': None,
+                'background_end(["cd", "x", ")", "&"], 2)': None,
+                'background_end(["(", "a", "&", ")", "&"], 0)': 4,
+                'background_end(["(", "a", ";", ")", "&"], 0)': 4,
+                'background_end(["(", ")", ")", "&"], 0)': None,
+                'background_end(["a", ")", "(", "&"], 0)': None,
+                'background_end(["a", "!", "b"], 0)': None,
+                'background_end(["a", "b"], 0)': None,
+            }
+        )
+
+    def test_command_env_starts_at_the_command(self) -> None:
+        self.returns(
+            {
+                'command_env(["GIT_DIR=x", "git"], 1, {})': {"GIT_DIR": "x"},
+                'command_env(["GIT_DIR=x", ";", "git"], 2, {})': {},
+                'command_env(["GIT_DIR=x", "command", "git"], 2, {})': {"GIT_DIR": "x"},
+                'command_env(["GIT_DIR=x", "time", "git"], 2, {})': {"GIT_DIR": "x"},
+                'command_env(["GIT_DIR=x", "if", "git"], 2, {})': {},
+                'command_env(["a", "&&", "GIT_DIR=y", "git"], 3, {"GIT_DIR": "e"})': {"GIT_DIR": "y"},
+                'command_env(["git"], 0, {"GIT_DIR": "e", "CDPATH": "c"})': {"GIT_DIR": "e"},
+                'command_env(["GIT_DIR=x", "git", "GIT_WORK_TREE=w"], 1, {})': {"GIT_DIR": "x"},
+                'command_env(["GIT_DIR=a", ";", "GIT_DIR=b", ";", "GIT_WORK_TREE=c", "git"], 5, {})': {
+                    "GIT_WORK_TREE": "c"
+                },
+                'command_env(["a", ";", "GIT_DIR=x", "GIT_WORK_TREE=w", "git"], 4, {})': {
+                    "GIT_DIR": "x",
+                    "GIT_WORK_TREE": "w",
+                },
+            }
+        )
+
+
+class CompoundBodies(Direct):
+    """Branches: what a body of an if/while/for/case may have changed."""
+
+    # A value equal to the entry's but another object, so an identity test
+    # cannot stand in for equality.
+    SAME = '"".join(["id", "x"])'
+
+    def test_a_new_compound_has_changed_nothing(self) -> None:
+        self.returns({'Branches("if", "/a", {}, []).cwd_changed': False})
+
+    def note(self, cwd: str, env: str, stack: str) -> str:
+        entry = 'Branches("if", "/a", {"GIT_DIR": "x", "GIT_INDEX_FILE": "idx", "CDPATH": "c"}, ["/s"])'
+        return f"b = {entry}\nb.note({cwd}, {env}, {stack})\nresult = [b.cwd_changed, b.env_changed]"
+
+    def test_note_marks_what_differs_from_the_entry(self) -> None:
+        unchanged = f'{{"GIT_DIR": "x", "GIT_INDEX_FILE": {self.SAME}, "CDPATH": "c"}}'
+        changed = f'{{"GIT_DIR": "y", "GIT_INDEX_FILE": {self.SAME}, "GIT_WORK_TREE": "w"}}'
+        got = self.run_snippets(
+            self.note('"".join(["/", "a"])', unchanged, '["/s"]'),
+            self.note('"/b"', unchanged, '["/s"]'),
+            self.note('Unresolved("x")', unchanged, '["/s"]'),
+            self.note('"/a"', unchanged, "[]"),
+            self.note('"/a"', unchanged, '["/s", "/t"]'),
+            self.note('"/a"', changed, '["/s"]'),
+        )
+        self.assertEqual(
+            got,
+            [
+                ["returned", [False, []]],
+                ["returned", [True, []]],
+                ["returned", [True, []]],
+                ["returned", [True, []]],
+                ["returned", [True, []]],
+                ["returned", [False, ["CDPATH", "GIT_DIR", "GIT_WORK_TREE"]]],
+            ],
+        )
+
+    def test_restart_starts_from_the_condition_or_the_entry(self) -> None:
+        entry = 'b = Branches("if", "/a", {"GIT_DIR": "x"}, ["/s"])\n'
+        self.assertEqual(
+            self.run_snippets(entry + "result = b.restart()", entry + 'b.start = ("/t", {}, [])\nresult = b.restart()'),
+            [["returned", ["/a", {"GIT_DIR": "x"}, ["/s"]]], ["returned", ["/t", {}, []]]],
+        )
+
+    def blend(self, cwd: str, env: str, stack: str, start: str = "") -> str:
+        entry = 'b = Branches("case", "/a", {"GIT_DIR": "x", "GIT_INDEX_FILE": "idx", "CDPATH": "c"}, ["/s"])\n'
+        return entry + (f"b.start = {start}\n" if start else "") + f"result = b.blend({cwd}, {env}, {stack})"
+
+    def test_blend_makes_whatever_differs_from_the_start_unknown(self) -> None:
+        unchanged = f'{{"GIT_DIR": "x", "GIT_INDEX_FILE": {self.SAME}, "CDPATH": "c"}}'
+        changed = f'{{"GIT_DIR": "y", "GIT_INDEX_FILE": {self.SAME}, "GIT_WORK_TREE": "w"}}'
+        entry_env = {"GIT_DIR": "x", "GIT_INDEX_FILE": "idx", "CDPATH": "c"}
+        got = self.run_snippets(
+            self.blend('"".join(["/", "a"])', unchanged, '["/s"]'),
+            self.blend('"/b"', unchanged, '["/s"]'),
+            self.blend('Unresolved("x")', unchanged, '["/s"]'),
+            self.blend('"/a"', unchanged, "[]"),
+            self.blend('"/a"', unchanged, '["/s", "/t"]'),
+            self.blend('"/a"', changed, '["/s"]'),
+            self.blend('"/t"', "{}", "[]", start='("/t", {}, [])'),
+        )
+        self.assertEqual(
+            got,
+            [
+                ["returned", ["/a", entry_env, ["/s"]]],
+                ["returned", [BODY_CD, entry_env, ["/s"]]],
+                ["returned", [BODY_CD, entry_env, ["/s"]]],
+                ["returned", [BODY_CD, entry_env, []]],
+                ["returned", [BODY_CD, entry_env, ["/s", "/t"]]],
+                [
+                    "returned",
+                    ["/a", {"GIT_DIR": BODY_SET, "GIT_INDEX_FILE": "idx", "GIT_WORK_TREE": BODY_SET, "CDPATH": BODY_SET}, ["/s"]],
+                ],
+                ["returned", ["/t", {}, []]],
+            ],
+        )
+
+    def test_after_makes_whatever_a_body_changed_unknown(self) -> None:
+        entry = 'b = Branches("while", "/a", {"GIT_DIR": "x", "CDPATH": "c"}, ["/s"])\n'
+        self.assertEqual(
+            self.run_snippets(
+                entry + "result = b.after()",
+                entry + 'b.cwd_changed, b.env_changed = True, {"GIT_DIR"}\nresult = b.after()',
+            ),
+            [
+                ["returned", ["/a", {"GIT_DIR": "x", "CDPATH": "c"}, ["/s"]]],
+                ["returned", [BODY_CD, {"GIT_DIR": BODY_SET, "CDPATH": "c"}, ["/s"]]],
+            ],
+        )
 
 
 if __name__ == "__main__":

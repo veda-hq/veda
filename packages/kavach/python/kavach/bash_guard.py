@@ -940,11 +940,11 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
             j = len(tokens)
         if j < len(tokens) and tokens[j] in wanted:
             args, target = [], None
-            for k in itertools.count(j + 1):
+            for k in range(j + 1, len(tokens)):
                 if k == target:
                     # A redirection's file, whatever it looks like.
                     continue
-                if k >= len(tokens) or tokens[k] in SEPARATORS:
+                if tokens[k] in SEPARATORS:
                     break
                 if is_redirect(tokens[k]):
                     # `> log`, `>&1`, `2>&1`: the shell's, not git's — and read
@@ -952,6 +952,9 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                     target = k + 1
                     continue
                 args.append(tokens[k])
+            else:
+                # Arguments to the end of the line.
+                k = len(tokens)
             inv_cwd = cwd
             for raw_cd in raw_cds:
                 inv_cwd = step_dir(raw_cd, inv_cwd)

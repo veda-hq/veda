@@ -30,15 +30,91 @@ ENV = {
 ENV.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
 
 # Imports git_safety from the folder given first, runs each snippet with the
-# module as `g`, and prints repr() of what it left in `result`, or the type
-# and text of what it raised.
+# module as `g` (and the lexer's readers below), and prints repr() of what it
+# left in `result`, or the type and text of what it raised.
 READER = r"""
 import json, sys
 sys.path.insert(0, sys.argv[1])
 from kavach import git_safety as g
+
+def words(text):
+    # Each word: its text, whether computed, whether quoted, the offsets of
+    # its first quoted and computed characters, its bodies and hazards.
+    return [
+        (w.text, w.dynamic, w.quoted, w.first_quoted, w.first_dynamic, w.bodies, w.hazards)
+        for c in g.parse(text)
+        for w in c.words
+    ]
+
+def globs(text):
+    # Each word: its text, whether it globs, starts with a glob, or expands braces.
+    return [(w.text, w.glob, w.glob_leading, w.braces) for c in g.parse(text) for w in c.words]
+
+def braced(text):
+    # The first command's words after brace expansion: text, computed,
+    # started, first computed character, glob, leading glob, bodies, hazards.
+    return [
+        (w.text, w.dynamic, w.started, w.first_dynamic, w.glob, w.glob_leading, w.bodies, w.hazards)
+        for w in g.expand_braces(g.parse(text)[0].words)
+    ]
+
+def expansions(command):
+    # What the shell-expansion rule finds, as (program, flag, kind, fragment, quoted).
+    return [tuple(vars(e).values()) for e in g.analyse(command, "/", read_config=False)[1]]
+
+def with_env(env, run):
+    # run() with these variables added to the environment, then put back.
+    import os
+    saved = dict(os.environ)
+    os.environ.update(dict(env or ()))
+    try:
+        return run()
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+def refused(text, env=None):
+    # check()'s reason for the command run from /w, git config unread.
+    return with_env(env, lambda: g.check(text, "/w", read_config=False))
+
+def scoped(text, env=None):
+    # What a script leaves in its caller's scope: its directory, injected
+    # variables, `set -a`, dropped variables; or its refusal.
+    def run():
+        analyzer = g.Analyzer("/w", read_config=False, paired_changes=(), tolerate_detection=False)
+        scope = g.Scope(cwd="/w")
+        try:
+            analyzer.script(text, "/w", 0, scope)
+        except g.Blocked as error:
+            return "blocked: " + str(error)
+        return (scope.cwd, sorted(scope.env_injected), scope.allexport, sorted(scope.env_dropped))
+    return with_env(env, run)
+
+def commands(text):
+    # Each command: its words, redirect, input and herestring targets,
+    # heredoc bodies, expanded bodies, depth, operator before it, and the
+    # words of the command piped into it.
+    return [
+        (
+            [w.text for w in c.words],
+            [w.text for w in c.redirect_targets],
+            [w.text for w in c.input_targets],
+            [w.text for w in c.herestrings],
+            c.heredocs,
+            c.expanded_bodies,
+            c.depth,
+            c.follows,
+            c.piped_from and [w.text for w in c.piped_from.words],
+        )
+        for c in g.parse(text)
+    ]
+
 out = []
 for snippet in json.loads(sys.argv[2]):
-    scope = {"g": g}
+    scope = {
+        "g": g, "words": words, "globs": globs, "braced": braced, "expansions": expansions,
+        "commands": commands, "refused": refused, "scoped": scoped,
+    }
     try:
         exec(snippet, scope)
         out.append(repr(scope.get("result")))
@@ -60,7 +136,7 @@ class Direct(unittest.TestCase):
             env=ENV,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=10,
             check=False,
         )
         # A warning on loading counts: Python warns of `is` against a literal.
@@ -210,3 +286,1207 @@ class Words(Direct):
         }
         got = self.run_snippets(*(f"result = g.Word(text={t!r}, first_quoted={q}).is_assignment()" for t, q in cases))
         self.assertEqual(got, [repr(value) for value in cases.values()])
+
+
+class HeredocSubstitutions(Direct):
+    """``substitutions_in`` lists the ``$(…)`` and backquote bodies an
+    expanding heredoc runs; only a backslash escapes there."""
+
+    def test_each_substitution_body_is_listed(self) -> None:
+        self.returns(
+            "g.substitutions_in",
+            {
+                "x$(a)y$(b)z": ["a", "b"],
+                "x`a`y`b`": ["a", "b"],
+                "``x`y`": ["", "y"],
+                "`ab`c`d`": ["ab", "d"],
+                "`a`$(b)": ["a", "b"],
+                LONG + "`b`$(c)": ["b", "c"],
+            },
+        )
+
+    def test_a_backslash_escapes_the_character_after_it(self) -> None:
+        self.returns("g.substitutions_in", {"\\$(a)$(b)": ["b"], "\\x$(a)": ["a"], "a\\": []})
+
+    def test_arithmetic_is_no_command_but_what_it_nests_is(self) -> None:
+        self.returns("g.substitutions_in", {"$((1+2))$(b)": ["b"], "$((`a`))": ["a"]})
+
+    def test_a_substitution_closes_at_its_balancing_parenthesis(self) -> None:
+        self.returns("g.substitutions_in", {"$('(')": ["'('"]})
+
+    def test_an_unterminated_backquote_is_refused(self) -> None:
+        self.returns("g.substitutions_in", {"x`a": "raised Blocked: unterminated backquote in a heredoc"})
+
+
+class MatchingClose(Direct):
+    """``matching_close`` finds the index past the closer that balances an
+    opener before ``start``, past quotes, escapes, backquotes, nested
+    substitutions and heredoc bodies."""
+
+    def closes(self, cases: dict[object, object]) -> None:
+        self.returns(
+            "g.matching_close",
+            {(case if isinstance(case, tuple) else (case, 0)) + ("(", ")"): value for case, value in cases.items()},
+        )
+
+    def test_the_balancing_closer(self) -> None:
+        self.closes({"a)b)": 2, "((a)))": 6, ("x)", 1): 2})
+        self.returns("g.matching_close", {("{a}}", 0, "{", "}"): 4})
+
+    def test_quoted_and_escaped_closers_do_not_count(self) -> None:
+        # Characters sorting before each quote are text inside it.
+        self.closes({"')')": 4, "' )')": 5, '" ")': 4, '"\\")")': 6, "\\))": 3, "`)`)": 4})
+
+    def test_a_substitution_inside_double_quotes_is_read_through(self) -> None:
+        self.closes(
+            {
+                '"a$(echo ")")")': 15,
+                '"xx$(echo ")")")': 16,
+                '"abcd$(echo ")")")': 18,
+                # A parenthesis after anything but `$` is text.
+                '"x(\')")': 7,
+                '"!(\')")': 7,
+                '"$a\'")': 6,
+                '"$ \'")': 6,
+            }
+        )
+
+    def test_a_heredoc_body_is_data(self) -> None:
+        self.closes(
+            {
+                "cat <<'EOF'\n)\nEOF\n)": 19,
+                "cat <<x\n)\nx\n)": 13,
+                "cat <<x\nAx\n)\nx\n)": 16,
+                "cat <<''\n)\n\n)": 13,
+                "ab <<''\n)\n\n)": 12,
+                "aaaa\nx\n<<x\n)\nx\n)": 16,
+                # The body starts at the next line, and `<<<` opens none.
+                "cat <<EOF\t)\nEOF\n)": 11,
+                "cat <<<x)": 9,
+            }
+        )
+
+    def test_an_unbalanced_opener_is_refused(self) -> None:
+        unbalanced = "raised Blocked: unbalanced '('"
+        self.closes({"'a": unbalanced, "a\\": unbalanced, LONG: unbalanced})
+        self.returns("g.matching_close", {("({)", 0, "{", "}"): "raised Blocked: unbalanced '{'"})
+
+    def test_nested_openers_and_substitutions_in_double_quotes(self) -> None:
+        self.closes({"(()))": 5, "x$((1)))": 8, '"$(a)")': 7, '"$()")': 6})
+        self.returns("g.matching_close", {("{{}}}", 0, "{", "}"): 5})
+
+    def test_a_heredoc_needs_an_end_marker_after_its_operator(self) -> None:
+        # `<<` with no word after it opens none; only `<<-` strips tabs.
+        self.closes({"cat << )": 8, "<<)": 3, "cat <<x\n\tx\n)\nx\n)": 16, "cat <<-x\n\tx\n)": 13})
+
+    def test_a_backquoted_part_is_skipped_whole(self) -> None:
+        self.closes(
+            {
+                "`a`)": 4,
+                "x`ab`)": 6,
+                "x`a`b`c`)": 9,
+                "`)": "raised Blocked: unterminated backquote",
+            }
+        )
+
+
+# A plain word as `words` gives it.
+def plain(text: str) -> tuple:
+    return (text, False, False, None, None, [], [])
+
+
+ECHO = plain("echo")
+
+
+class LexedWords(Direct):
+    """What the lexer makes of each word: its text after quote removal,
+    whether it is computed or quoted, where its first quoted and computed
+    characters are, the programs it runs, and what the shell would replace."""
+
+    def test_the_first_quoted_and_computed_characters(self) -> None:
+        self.returns(
+            "words",
+            {
+                "x'y'z": [("xyz", False, True, 1, None, [], [])],
+                "a\\ b": [("a b", False, True, 1, None, [], [])],
+                "a$x$y": [("a$x$y", True, False, 1, 1, [], [])],
+                "'a'$x": [("a$x", True, True, 0, 1, [], [])],
+                "echo ab$xy": [ECHO, ("ab$xy", True, False, 2, 2, [], [])],
+            },
+        )
+
+    def test_history_expansion_is_noted_where_an_interactive_shell_makes_it(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo !x": [ECHO, ("!x", False, False, None, None, [], [("history", "!x")])],
+                "echo !x;y": [ECHO, ("!x", False, False, None, None, [], [("history", "!x")]), plain("y")],
+                "echo !'a'": [ECHO, ("!a", False, True, 1, None, [], [("history", "!")])],
+                'echo "a!b"': [ECHO, ("a!b", False, True, 0, None, [], [("history", "!b")])],
+                # Not before a blank, `=`, `(`, a closing quote or the end.
+                "echo a!": [ECHO, plain("a!")],
+                "echo !=": [ECHO, plain("!=")],
+                "echo !(": [ECHO, plain("!")],
+                "echo ! x": [ECHO, plain("!"), plain("x")],
+                'echo "!"': [ECHO, ("!", False, True, 0, None, [], [])],
+            },
+        )
+
+    def test_substitutions_and_parameters_are_computed(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo $(a) $((1)) ${a}": [
+                    ECHO,
+                    ("$(a)", True, False, 0, 0, ["a"], [("substitution", "$(a)")]),
+                    ("$((1))", True, False, 0, 0, ["(1)"], []),
+                    ("${a}", True, False, 0, 0, [], []),
+                ],
+                "x ${a}": [plain("x"), ("${a}", True, False, 0, 0, [], [])],
+                "echo ${}": [ECHO, ("${}", True, False, 0, 0, [], [])],
+                "echo ${a}'x'": [ECHO, ("${a}x", True, True, 0, 0, [], [])],
+                "echo ${a})": [ECHO, ("${a}", True, False, 0, 0, [], [])],
+                "echo $1x $ab-c $@x $- $": [
+                    ECHO,
+                    ("$1x", True, False, 0, 0, [], []),
+                    ("$ab-c", True, False, 0, 0, [], []),
+                    ("$@x", True, False, 0, 0, [], []),
+                    ("$-", True, False, 0, 0, [], []),
+                    plain("$"),
+                ],
+                "echo $_a9.b": [ECHO, ("$_a9.b", True, False, 0, 0, [], [])],
+                LONG + " $ab": [plain(LONG), ("$ab", True, False, 0, 0, [], [])],
+            },
+        )
+
+    def test_a_parameter_ends_where_its_name_or_its_one_character_does(self) -> None:
+        # What follows is read on its own: a substitution, or a `!` that
+        # would be history.
+        self.returns(
+            "words",
+            {
+                "echo $1$(a)": [ECHO, ("$1$(a)", True, False, 0, 0, ["a"], [("substitution", "$(a)")])],
+                "echo $a$(b)": [ECHO, ("$a$(b)", True, False, 0, 0, ["b"], [("substitution", "$(b)")])],
+                "echo $!x": [ECHO, ("$!x", True, False, 0, 0, [], [])],
+                "echo a$ $!": [ECHO, plain("a$"), ("$!", True, False, 0, 0, [], [])],
+            },
+        )
+
+    def test_a_dollar_before_anything_else_is_text(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo $~": [ECHO, plain("$~")],
+                "echo $}": [ECHO, plain("$}")],
+                "echo $|": [ECHO, plain("$")],
+                'echo "$" "$x" "$\'a\'"': [
+                    ECHO,
+                    ("$", False, True, None, None, [], []),
+                    ("$x", True, True, 0, 0, [], []),
+                    ("$'a'", False, True, 1, None, [], []),
+                ],
+            },
+        )
+
+    def test_the_programs_inside_a_braced_parameter(self) -> None:
+        # A body the lexer cannot read is kept whole.
+        self.returns(
+            "words",
+            {
+                "echo ${x:-$(b)}": [ECHO, ("${x:-$(b)}", True, False, 0, 0, ["b"], [])],
+                "echo ${$(b)}": [ECHO, ("${$(b)}", True, False, 0, 0, ["b"], [])],
+                "x ${$(b)}": [plain("x"), ("${$(b)}", True, False, 0, 0, ["b"], [])],
+                "echo ${$'a\\'}": [ECHO, ("${$'a\\'}", True, False, 0, 0, ["$'a\\'"], [])],
+                "x ${$'a\\'}": [plain("x"), ("${$'a\\'}", True, False, 0, 0, ["$'a\\'"], [])],
+            },
+        )
+
+    def test_ansi_c_and_locale_quoting(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo $'a'": [ECHO, ("a", False, True, 0, None, [], [])],
+                "x $'a'": [plain("x"), ("a", False, True, 0, None, [], [])],
+                'echo $"a"': [ECHO, ("a", True, True, 0, 0, [], [])],
+            },
+        )
+
+    def test_backquotes_end_at_the_first_unescaped_backquote(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo `a` x`b`y": [
+                    ECHO,
+                    ("`a`", True, False, 0, 0, ["a"], [("backticks", "`a`")]),
+                    ("x`b`y", True, False, 1, 1, ["b"], [("backticks", "`b`")]),
+                ],
+                "echo `A`": [ECHO, ("`A`", True, False, 0, 0, ["A"], [("backticks", "`A`")])],
+                "echo `` x": [ECHO, ("``", True, False, 0, 0, [""], [("backticks", "``")]), plain("x")],
+                "echo `a\\`b`": [ECHO, ("`a\\`b`", True, False, 0, 0, ["a`b"], [("backticks", "`a\\`b`")])],
+                "echo x`a\\`b\\`c`d": [
+                    ECHO,
+                    ("x`a\\`b\\`c`d", True, False, 1, 1, ["a`b`c"], [("backticks", "`a\\`b\\`c`")]),
+                ],
+                "echo \\``a`": [ECHO, ("``a`", True, True, 0, 1, ["a"], [("backticks", "`a`")])],
+                "echo \\\\`a`": [ECHO, ("\\`a`", True, True, 0, 1, ["a"], [("backticks", "`a`")])],
+                "echo `a": "raised Blocked: unterminated backquote",
+                "echo `\\`": "raised Blocked: unterminated backquote",
+            },
+        )
+
+
+class LexedCommands(Direct):
+    """How the lexer splits a script into commands."""
+
+    def test_a_heredoc_body_expands_only_under_an_unquoted_marker(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "cat <<'E'\n$(x)\nE": [(["cat"], [], [], [], ["$(x)"], [], 0, "", None)],
+                "cat <<E\n$(x)\nE": [(["cat"], [], [], [], ["$(x)"], ["x"], 0, "", None)],
+                "cat <<-E\n\t$(x)\n\tE\nls": [
+                    (["cat"], [], [], [], ["$(x)"], ["x"], 0, "", None),
+                    (["ls"], [], [], [], [], [], 0, "\n", None),
+                ],
+            },
+        )
+
+    def test_a_command_of_redirects_alone_is_a_command(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "< in": [([], [], ["in"], [], [], [], 0, "", None)],
+                "<<< s": [([], [], [], ["s"], [], [], 0, "", None)],
+                "> out": [([], ["out"], [], [], [], [], 0, "", None)],
+            },
+        )
+
+    def test_a_newline_after_an_and_or_a_pipe_continues_the_list(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "a &&\n b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "&&", None)],
+                "a |\n b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "|", ["a"])],
+                "a | b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "|", ["a"])],
+                "a |& b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "|&", ["a"])],
+                # Any other operator, or a newline after anything else, starts anew.
+                "a && ; b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, ";", None)],
+                "a ;\n b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "\n", None)],
+                "a\nb": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "\n", None)],
+                "(a) && b": [(["a"], [], [], [], [], [], 1, "(", None), (["b"], [], [], [], [], [], 0, "&&", None)],
+            },
+        )
+
+
+def cmd(
+    words: list[str],
+    *,
+    redirects: tuple[str, ...] = (),
+    inputs: tuple[str, ...] = (),
+    herestrings: tuple[str, ...] = (),
+    heredocs: tuple[str, ...] = (),
+    expanded: tuple[str, ...] = (),
+    depth: int = 0,
+    follows: str = "",
+) -> tuple:
+    """A command as `commands` gives it, with nothing piped into it."""
+    return (words, [*redirects], [*inputs], [*herestrings], [*heredocs], [*expanded], depth, follows, None)
+
+
+class HeredocBodiesRead(Direct):
+    """At a newline, the lexer reads each pending heredoc's body up to its
+    end marker's line, or to the text's end."""
+
+    def test_a_body_ends_at_its_marker_line(self) -> None:
+        self.returns(
+            "commands",
+            {
+                # Lines sorting before and after the marker are body.
+                "cat <<E\nAAA\nzzz\nE\nls": [cmd(["cat"], heredocs=("AAA\nzzz",)), cmd(["ls"], follows="\n")],
+                "cat <<EOF\nx\nEOF\nls": [cmd(["cat"], heredocs=("x",)), cmd(["ls"], follows="\n")],
+                "cat <<E\n\tE\nE": [cmd(["cat"], heredocs=("\tE",))],
+                "cat <<-E\n\tx\n\tE": [cmd(["cat"], heredocs=("x",))],
+                "cat <<A <<B\nA\nb\nB\nls": [cmd(["cat"], heredocs=("", "b")), cmd(["ls"], follows="\n")],
+                "cat <<''\n\nls": [cmd(["cat"], heredocs=("",)), cmd(["ls"], follows="\n")],
+                LONG + " <<E\nb\nE": [cmd([LONG], heredocs=("b",))],
+            },
+        )
+
+    def test_a_body_with_no_marker_runs_to_the_end(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "cat <<E\nx": [cmd(["cat"], heredocs=("x",))],
+                "cat <<E\n": [cmd(["cat"], heredocs=("",))],
+                "cat <<A\nA\n": [cmd(["cat"], heredocs=("",))],
+                "cat <<E": [cmd(["cat"], heredocs=("",))],
+                "cat <<A <<B": [cmd(["cat"], heredocs=("", ""))],
+            },
+        )
+
+    def test_a_body_is_read_at_the_newline_and_its_substitutions_expand(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "cat <<E; x\nbody\nE": [cmd(["cat"], heredocs=("body",)), cmd(["x"], follows=";")],
+                "cat <<E\n$(x)\n`y`\nE": [cmd(["cat"], heredocs=("$(x)\n`y`",), expanded=("x", "y"))],
+            },
+        )
+
+
+class Escapes(Direct):
+    """A backslash quotes the character after it; before a newline it joins
+    the lines."""
+
+    def test_a_backslash_quotes_the_next_character(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo a\\;b": [ECHO, ("a;b", False, True, 1, None, [], [])],
+                "a\\\tb": [("a\tb", False, True, 1, None, [], [])],
+                "\\$x": [("$x", False, True, 0, None, [], [])],
+                "ab\\cd\\ef": [("abcdef", False, True, 2, None, [], [])],
+            },
+        )
+
+    def test_a_backslash_newline_joins_the_lines(self) -> None:
+        self.returns(
+            "words",
+            {"ab\\\ncd": [plain("abcd")], "echo \\\nx": [ECHO, plain("x")], "x\\\n\\\ny": [plain("xy")]},
+        )
+        self.returns("commands", {"a\\\nb": [cmd(["ab"])]})
+
+    def test_a_trailing_backslash_is_refused(self) -> None:
+        self.returns("words", {"a\\": "raised Blocked: trailing backslash", "abc\\": "raised Blocked: trailing backslash"})
+
+
+class Quotes(Direct):
+    def test_single_quotes(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo '' x": [ECHO, ("", False, True, 0, None, [], []), plain("x")],
+                "ab'cd'ef'gh'": [("abcdefgh", False, True, 2, None, [], [])],
+                "''''": [("", False, True, 0, None, [], [])],
+                "echo 'a": "raised Blocked: unterminated single quote",
+            },
+        )
+
+    def test_double_quotes(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo ""': [ECHO, ("", False, True, None, None, [], [])],
+                'echo "a"': [ECHO, ("a", False, True, 0, None, [], [])],
+                'echo "abc': "raised Blocked: unterminated double quote",
+                'echo "' + LONG: "raised Blocked: unterminated double quote",
+            },
+        )
+
+    def test_inside_double_quotes_a_backslash_escapes_only_five_characters(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo "a\\$b"': [ECHO, ("a$b", False, True, 0, None, [], [])],
+                'echo "ab\\"c"': [ECHO, ('ab"c', False, True, 0, None, [], [])],
+                'echo "\\\\"': [ECHO, ("\\", False, True, 0, None, [], [])],
+                'echo "a\\`b"': [ECHO, ("a`b", False, True, 0, None, [], [])],
+                'echo "a\\\nb"': [ECHO, ("ab", False, True, 0, None, [], [])],
+                'echo "abc\\$d\\\ne"': [ECHO, ("abc$de", False, True, 0, None, [], [])],
+                'echo "\\x"': [ECHO, ("\\x", False, True, 0, None, [], [])],
+                'echo "\\ x"': [ECHO, ("\\ x", False, True, 0, None, [], [])],
+            },
+        )
+
+    def test_a_backslash_before_a_bang_stays_and_stops_history(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo "x\\!y"': [ECHO, ("x\\!y", False, True, 0, None, [], [])],
+                'echo "\\!x"': [ECHO, ("\\!x", False, True, 0, None, [], [])],
+                'echo "A!b"': [ECHO, ("A!b", False, True, 0, None, [], [("history", "!b")])],
+            },
+        )
+
+
+class Comments(Direct):
+    def test_a_comment_starts_a_word_and_runs_to_its_newline(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "#x\nls": [cmd(["ls"], follows="\n")],
+                "ls # a\nb": [cmd(["ls"]), cmd(["b"], follows="\n")],
+                "ls #": [cmd(["ls"])],
+            },
+        )
+        self.returns("words", {"echo a#b": [ECHO, plain("a#b")], "'a'#b": [("a#b", False, True, 0, None, [], [])]})
+
+    def test_a_carriage_return_is_text(self) -> None:
+        self.returns("words", {"echo a\rb": [ECHO, plain("a\rb")]})
+
+
+class ProcessSubstitutions(Direct):
+    def test_a_process_substitution_is_a_computed_word_that_runs_its_body(self) -> None:
+        self.returns(
+            "words",
+            {
+                "x <(a)": [plain("x"), ("<(a)", True, False, 0, 0, ["a"], [])],
+                "xy <(a) >(b)": [plain("xy"), ("<(a)", True, False, 0, 0, ["a"], []), (">(b)", True, False, 0, 0, ["b"], [])],
+                "cat <(a b)": [plain("cat"), ("<(a b)", True, False, 0, 0, ["a b"], [])],
+                "cat <('x)')": [plain("cat"), ("<('x)')", True, False, 0, 0, ["'x)'"], [])],
+                "<(a)": [("<(a)", True, False, 0, 0, ["a"], [])],
+            },
+        )
+        # With a blank before the parenthesis it is a redirect and a subshell.
+        self.returns("commands", {"x < (a)": [cmd(["x"]), cmd([], inputs=("a",), depth=1, follows="(")]})
+
+
+class Redirects(Direct):
+    def test_a_digit_word_before_a_redirect_is_its_descriptor(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "2>err ls": [cmd(["ls"], redirects=("err",))],
+                "echo 12>x": [cmd(["echo"], redirects=("x",))],
+                "'2'>x ls": [cmd(["2", "ls"], redirects=("x",))],
+                "a2>x": [cmd(["a2"], redirects=("x",))],
+                "2 >x": [cmd(["2"], redirects=("x",))],
+            },
+        )
+
+    def test_each_redirect_names_what_it_reads_or_writes(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "ls <x": [cmd(["ls"], inputs=("x",))],
+                "ls <&3": [cmd(["ls"], inputs=("3",))],
+                "ls <<<x": [cmd(["ls"], herestrings=("x",))],
+                "ls &>>x": [cmd(["ls"], redirects=("x",))],
+                "ls >&2": [cmd(["ls"], redirects=("2",))],
+                "ls <>x": [cmd(["ls"], redirects=("x",))],
+                "ls >|x": [cmd(["ls"], redirects=("x",))],
+                "ls &>x": [cmd(["ls"], redirects=("x",))],
+                "ls >>x": [cmd(["ls"], redirects=("x",))],
+            },
+        )
+
+
+class Subshells(Direct):
+    def test_each_command_has_its_subshell_depth(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "((a) b) c": [cmd(["a"], depth=2, follows="("), cmd(["b"], depth=1, follows=")"), cmd(["c"], follows=")")],
+                "(((a) b) c) d": [
+                    cmd(["a"], depth=3, follows="("),
+                    cmd(["b"], depth=2, follows=")"),
+                    cmd(["c"], depth=1, follows=")"),
+                    cmd(["d"], follows=")"),
+                ],
+                "(((a))) b": [cmd(["a"], depth=3, follows="("), cmd(["b"], follows=")")],
+                "((a) ; b) c": [cmd(["a"], depth=2, follows="("), cmd(["b"], depth=1, follows=";"), cmd(["c"], follows=")")],
+                "((a) && b) || c": [cmd(["a"], depth=2, follows="("), cmd(["b"], depth=1, follows="&&"), cmd(["c"], follows="||")],
+                "(a) ; b": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows=";")],
+                "(a)& b": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows="&")],
+                "(a);; b": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows=";;")],
+                "(a)\nb": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows="\n")],
+                # A stray closer goes no lower than the top.
+                ") a": [cmd(["a"], follows=")")],
+            },
+        )
+
+
+class Globs(Direct):
+    def test_a_glob_or_brace_expansion_marks_its_word(self) -> None:
+        self.returns(
+            "globs",
+            {
+                "echo a* ?b [c] {a,b} ~a,b} x{y} {a, b} {1..3} {a {a,b": [
+                    ("echo", False, False, False),
+                    ("a*", True, False, False),
+                    ("?b", True, True, False),
+                    ("[c]", True, True, False),
+                    ("{a,b}", True, True, True),
+                    ("~a,b}", False, False, False),
+                    ("x{y}", False, False, False),
+                    ("{a,", False, False, False),
+                    ("b}", False, False, False),
+                    ("{1..3}", True, True, True),
+                    ("{a", False, False, False),
+                    ("{a,b", False, False, False),
+                ],
+                "*x x*": [("*x", True, True, False), ("x*", True, False, False)],
+                "echo }a{b,c}": [("echo", False, False, False), ("}a{b,c}", True, False, True)],
+                "echo {,a}": [("echo", False, False, False), ("{,a}", True, True, True)],
+            },
+        )
+
+
+class InsideDoubleQuotes(Direct):
+    def test_substitutions_parameters_and_text_inside_double_quotes(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo "`a`" "a$b" "a\\b"': [
+                    ECHO,
+                    ("`a`", True, True, 0, 0, ["a"], [("backticks", "`a`")]),
+                    ("a$b", True, True, 0, 1, [], []),
+                    ("a\\b", False, True, 0, None, [], []),
+                ],
+                'ab "cd"': [plain("ab"), ("cd", False, True, 0, None, [], [])],
+            },
+        )
+
+
+class SubstitutionBodies(Direct):
+    def test_the_programs_inside_braced_parameter_text(self) -> None:
+        # Text the lexer cannot read is one program, whole.
+        self.returns("g.substitution_bodies", {"$(a) `b`": ["a", "b"], "x": [], "$'a\\'": ["$'a\\'"]})
+
+
+class HeredocMessages(Direct):
+    """``heredoc_message``: a `$(...)` body that is one plain `cat` reading
+    one heredoc whose body runs nothing."""
+
+    def test_the_idiom(self) -> None:
+        self.returns("g.heredoc_message", {"cat <<'E'\nx\nE": True, "cat <<E\nx\nE": True})
+
+    def test_anything_else(self) -> None:
+        self.returns(
+            "g.heredoc_message",
+            {
+                "cat <<E\n$(x)\nE": False,
+                "cat <<'E'\nx\nE\nls": False,
+                "": False,
+                "'": False,
+                "cat": False,
+                "dog <<'E'\nx\nE": False,
+                "bat <<'E'\nx\nE": False,
+                "$cat <<'E'\nx\nE": False,
+                "'cat' <<'E'\nx\nE": False,
+                "cat x <<'E'\nx\nE": False,
+                "cat <<'A' <<'B'\nA\nB": False,
+                "cat <<'E' >x\nx\nE": False,
+                "cat <<'E' <x\nx\nE": False,
+                "cat <<'E' <<<x\nx\nE": False,
+            },
+        )
+
+
+class Options(Direct):
+    def test_no_verify_and_its_abbreviations(self) -> None:
+        self.returns(
+            "g.is_no_verify",
+            {
+                "--no-verify": True,
+                "--no-v": True,
+                "--no-verify=1": True,
+                "--no-ver=x": True,
+                "--no-": False,
+                "--no-vx": False,
+                "--no-verifyx": False,
+                "-n": False,
+            },
+        )
+
+    def test_the_history_rewriting_options_and_their_abbreviations(self) -> None:
+        self.returns(
+            "g.dangerous_long",
+            {
+                "--force": "--force",
+                "--f": "--force",
+                "--fo=x": "--force",
+                "--force-w": "--force-with-lease",
+                "--force-with-lease=a": "--force-with-lease",
+                "--mi": "--mirror",
+                "--m": "--mirror",
+                "--": None,
+                "-f": None,
+                "--x": None,
+                "--forcex": None,
+            },
+        )
+
+    def test_message_and_its_abbreviations(self) -> None:
+        self.returns(
+            "g.is_message_option",
+            {
+                "--message": True,
+                "--m": True,
+                "--mes": True,
+                "--": False,
+                "-": False,
+                "-m": False,
+                "--messages": False,
+                "--x": False,
+            },
+        )
+
+
+def expansion(program: str, flag: str, kind: str, fragment: str, quoted: bool = True) -> str:
+    return f"g.Expansion({program!r}, {flag!r}, {kind!r}, {fragment!r}, {quoted})"
+
+
+class ShellExpansionMessages(Direct):
+    """``shell_expansion_message`` names each expansion of the first option
+    found, and the remedy for its program."""
+
+    def message(self, *found: str) -> str:
+        (got,) = self.run_snippets(f"result = g.shell_expansion_message([{', '.join(found)}])")
+        return got
+
+    def test_an_expansion_is_hashable_and_immutable(self) -> None:
+        one = expansion("git commit", "-m", "backticks", "`a`")
+        self.assertEqual(self.run_snippets(f"result = hash({one}) == hash({one})"), ["True"])
+
+    def test_one_expansion_and_the_commit_remedy(self) -> None:
+        self.assertEqual(
+            self.message(expansion("git commit", "-m", "backticks", "`a`")),
+            repr(
+                "the shell expands the backticks `a` inside this double-quoted -m before git sees it, so that "
+                "text silently disappears from the message. Write the message to a file and use "
+                "`git commit -F <file>` (or `gh ... --body-file <file>`)."
+            ),
+        )
+
+    def test_two_expansions_unquoted_and_the_tag_remedy(self) -> None:
+        self.assertEqual(
+            self.message(
+                expansion("git tag", "-m", "substitution", "$(a)", False),
+                expansion("git tag", "-m", "history", "!x", False),
+            ),
+            repr(
+                "the shell expands the command substitution $(a) and the history expansion !x inside this "
+                "unquoted -m before git sees it, so that text silently disappears from the message. Write the "
+                "message to a file and use `git tag -F <file>`."
+            ),
+        )
+
+    def test_only_the_first_options_expansions_are_named(self) -> None:
+        self.assertEqual(
+            self.message(
+                expansion("gh pr create", "--body", "backticks", "`a`"),
+                expansion("git commit", "-m", "history", "!x"),
+                expansion("gh pr create", "--body", "history", "!y"),
+                expansion("gh pr create", "--title", "history", "!t"),
+                expansion("gh pr create", "--body", "substitution", "$(z)"),
+            ),
+            repr(
+                "the shell expands the backticks `a`, the history expansion !y and the command substitution $(z) "
+                "inside this double-quoted --body before gh sees it, so that text silently disappears from the "
+                "message. Write the body to a file and use `gh pr create --body-file <file>`."
+            ),
+        )
+        # Options sorting before and after the first one.
+        self.assertEqual(
+            self.message(expansion("git tag", "-m", "history", "!a"), expansion("git commit", "-m", "history", "!b")),
+            repr(
+                "the shell expands the history expansion !a inside this double-quoted -m before git sees it, so "
+                "that text silently disappears from the message. Write the message to a file and use "
+                "`git tag -F <file>`."
+            ),
+        )
+        self.assertIn(
+            "expands the history expansion !a inside",
+            self.message(expansion("git commit", "-m", "history", "!a"), expansion("gh pr create", "--body", "history", "!b")),
+        )
+        self.assertIn(
+            "expands the history expansion !a and the history expansion !c inside this double-quoted --message",
+            self.message(
+                expansion("git commit", "--message", "history", "!a"),
+                expansion("git commit", "-m", "history", "!b"),
+                expansion("git commit", "--message", "history", "!c"),
+            ),
+        )
+
+    def test_names_are_listed_with_commas_and_a_last_and(self) -> None:
+        self.assertIn(
+            "expands the history expansion !a and the history expansion !b inside",
+            self.message(*(expansion("git commit", "-m", "history", "!" + c) for c in "ab")),
+        )
+        self.assertIn(
+            "expands the history expansion !a, the history expansion !b, the history expansion !c and the "
+            "history expansion !d inside",
+            self.message(*(expansion("git commit", "-m", "history", "!" + c) for c in "abcd")),
+        )
+
+    def test_a_fragment_is_one_line_cut_past_sixty_characters(self) -> None:
+        self.assertIn(
+            "expands the history expansion !" + "x" * 59 + ", the history expansion !" + "y" * 56 + "... and the "
+            "backticks `a b` inside",
+            self.message(
+                expansion("git commit", "-m", "history", "!" + "x" * 59),
+                expansion("git commit", "-m", "history", "!" + "y" * 60),
+                expansion("git commit", "-m", "backticks", "`a\nb`"),
+            ),
+        )
+
+    def test_any_other_program_writes_its_body_to_a_file(self) -> None:
+        self.assertEqual(
+            self.message(expansion("gh issue create", "--body", "history", "!x", False)),
+            repr(
+                "the shell expands the history expansion !x inside this unquoted --body before gh sees it, so "
+                "that text silently disappears from the message. Write the body to a file and use "
+                "`gh issue create --body-file <file>`."
+            ),
+        )
+
+
+class BraceExpansion(Direct):
+    """``brace_alternatives``: the words bash's brace expansion makes."""
+
+    def test_lists(self) -> None:
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "a{b,c}d": ["abd", "acd"],
+                "{a,b}": ["a", "b"],
+                "{a,b,c}": ["a", "b", "c"],
+                "{a+b,c}": ["a+b", "c"],
+                "{a,b~}": ["a", "b~"],
+                "{a,{b,c}}": ["a", "b", "c"],
+                "{a,b}{c,d}": ["ac", "ad", "bc", "bd"],
+                "x{a,b}y{c,d}": ["xayc", "xayd", "xbyc", "xbyd"],
+                "pre{,x}": ["pre", "prex"],
+                "{a,b}$": ["a$", "b$"],
+            },
+        )
+
+    def test_what_is_not_a_list(self) -> None:
+        # A parameter's braces, an unclosed brace, a group without commas
+        # (a later one may still expand).
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "${a,b}": ["${a,b}"],
+                "x${a,b}": ["x${a,b}"],
+                "xx${a,b}": ["xx${a,b}"],
+                "a{b,c": ["a{b,c"],
+                "x{y}z": ["x{y}z"],
+                "{x}{a,b}": ["{x}a", "{x}b"],
+            },
+        )
+
+    def test_sequences(self) -> None:
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "{1..3}": ["1", "2", "3"],
+                "x{1..3}": ["x1", "x2", "x3"],
+                "{1..5..2}": ["1", "3", "5"],
+                "{1..9..-3}": ["1", "4", "7"],
+                "{5..1}": ["5", "4", "3", "2", "1"],
+                "{-1..1}": ["-1", "0", "1"],
+                "{a..c}": ["a", "b", "c"],
+                "{c..a}": ["c", "b", "a"],
+                "{1..a}": None,
+                "{1..3..0}": None,
+            },
+        )
+
+    def test_at_most_256_words(self) -> None:
+        cases = ["{1..256}", "{0..255}", "{1..512..2}", "{1..257}", "{1..513..2}", "{a,b}" * 8, "{a,b}" * 9]
+        got = self.run_snippets(*(f"result = len(g.brace_alternatives({case!r}) or [])" for case in cases))
+        self.assertEqual(got, ["256", "256", "256", "0", "0", "256", "0"])
+
+    def test_a_sequence_of_more_than_256_words_is_refused_however_it_runs(self) -> None:
+        cases = ["{256..1}", "{1..255}", "{257..1}", "{1..1000000000}"]
+        got = self.run_snippets(*(f"result = len(g.brace_alternatives({case!r}) or [])" for case in cases))
+        self.assertEqual(got, ["256", "255", "0", "0"])
+
+    def test_sequence_bounds_and_steps(self) -> None:
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "{1..1}": ["1"],
+                "{a..a}": ["a"],
+                "{9..1..2}": ["9", "7", "5", "3", "1"],
+                "{c..a..2}": ["c", "a"],
+                "{a..e..2}": ["a", "c", "e"],
+                "{A..C}": ["A", "B", "C"],
+                "{1..10..3}": ["1", "4", "7", "10"],
+                "{10..1..3}": ["10", "7", "4", "1"],
+                "{-3..-1}": ["-3", "-2", "-1"],
+                "{3..-1..2}": ["3", "1", "-1"],
+                "{a..1}": None,
+            },
+        )
+
+
+class BracedWords(Direct):
+    """``expand_braces`` turns a brace word into the words bash makes of it."""
+
+    def test_a_list_becomes_its_words(self) -> None:
+        word = ("{a,b}", False, True, None, False, False, [], [])
+        self.returns(
+            "braced",
+            {
+                "echo {a,b}": [
+                    ("echo", False, True, None, False, False, [], []),
+                    ("a", False, True, None, False, False, [], []),
+                    ("b", False, True, None, False, False, [], []),
+                ],
+                # A quoted brace expands nothing; a later word still does.
+                "echo '{'a,b} {c,d}": [
+                    ("echo", False, True, None, False, False, [], []),
+                    word,
+                    ("c", False, True, None, False, False, [], []),
+                    ("d", False, True, None, False, False, [], []),
+                ],
+            },
+        )
+
+    def test_only_the_first_word_keeps_the_hazards(self) -> None:
+        self.returns(
+            "braced",
+            {
+                "echo {a,b}!x": [
+                    ("echo", False, True, None, False, False, [], []),
+                    ("a!x", False, True, None, False, False, [], [("history", "!x")]),
+                    ("b!x", False, True, None, False, False, [], []),
+                ],
+            },
+        )
+
+    def test_each_word_globs_by_its_own_text(self) -> None:
+        self.returns(
+            "braced",
+            {
+                "echo {*a,b} {?a,[b} {a,b*}": [
+                    ("echo", False, True, None, False, False, [], []),
+                    ("*a", False, True, None, True, True, [], []),
+                    ("b", False, True, None, False, False, [], []),
+                    ("?a", False, True, None, True, True, [], []),
+                    ("[b", False, True, None, True, True, [], []),
+                    ("a", False, True, None, False, False, [], []),
+                    ("b*", False, True, None, True, False, [], []),
+                ],
+            },
+        )
+
+    def test_a_word_this_reader_cannot_expand_is_computed(self) -> None:
+        echo = ("echo", False, True, None, False, False, [], [])
+        self.returns(
+            "braced",
+            {
+                "echo {a,'b'} {c,d}": [
+                    echo,
+                    ("{a,b}", True, True, 0, False, False, [], []),
+                    ("c", False, True, None, False, False, [], []),
+                    ("d", False, True, None, False, False, [], []),
+                ],
+                "echo {1..300}": [echo, ("{1..300}", True, True, 0, False, False, [], [])],
+                "echo {a,b}$(x)": [echo, ("{a,b}$(x)", True, True, 0, False, False, ["x"], [("substitution", "$(x)")])],
+                "echo $x{a,b}": [echo, ("$x{a,b}", True, True, 0, False, False, [], [])],
+                # An assignment's braces stay as they are.
+                "echo x={a,b}": [echo, ("x={a,b}", False, True, None, True, False, [], [])],
+            },
+        )
+
+
+class MessageExpansions(Direct):
+    """What the shell-expansion rule notes in a message value."""
+
+    def test_a_value_that_is_wholly_one_substitution_loses_nothing(self) -> None:
+        self.returns("expansions", {'git commit -m "$(b)"': [], 'git commit -m "`b`"': []})
+
+    def test_a_substitution_inside_other_text_is_noted_once(self) -> None:
+        self.returns(
+            "expansions",
+            {
+                'git commit -m " $(b)"': [("git commit", "-m", "substitution", "$(b)", True)],
+                'git commit -m "x$(b)"': [("git commit", "-m", "substitution", "$(b)", True)],
+                'git commit -m "x`b`"': [("git commit", "-m", "backticks", "`b`", True)],
+                'git commit -m "!x"': [("git commit", "-m", "history", "!x", True)],
+                'git commit -m "a!x" -m "a!x"': [("git commit", "-m", "history", "!x", True)],
+                'git commit -m "$(a)$(b)"': [
+                    ("git commit", "-m", "substitution", "$(a)", True),
+                    ("git commit", "-m", "substitution", "$(b)", True),
+                ],
+            },
+        )
+
+
+FORCE = (
+    "'git push --force' is forbidden.\nNever rewrite a pushed branch. To refresh it against main, merge instead:\n"
+    "  git fetch origin main && git merge origin/main\nthen resolve any conflicts, commit, and `git push` normally.\n"
+    "If a history rewrite is genuinely unavoidable, stop and ask the user to run it."
+)
+HOOKS = " Hooks auto-validate every commit and push; fix what they report instead of bypassing them."
+COMPUTED = " is computed at run time and its arguments run git or override hooks or pushes." + HOOKS
+TOO_DEEP = "nested shell programs too deep to verify"
+LOST = (
+    "'GIT_DIR' is set for this guard, and the command runs git without it, so git would read a repository or "
+    "configuration the guard did not check." + HOOKS
+)
+
+
+def nested_heredocs(depth: int) -> str:
+    """`cat <<E1` whose body runs `$(cat <<E2 …)`, ``depth`` deep."""
+    body = "true"
+    for n in range(1, depth + 1):
+        body = f"cat <<E{n}\n$({body}\n)\nE{n}"
+    return body
+
+
+class Scripts(Direct):
+    """``Analyzer.script``: an unparseable script, subshell directories, and
+    the programs a command runs."""
+
+    def test_an_unparseable_script_is_refused_only_when_it_runs_git(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo 'x": None,
+                "git push 'x": "the command cannot be parsed (unterminated single quote) and runs git or mentions a hook or push override",
+                "echo --force 'x": "the command cannot be parsed (unterminated single quote) and runs git or mentions a hook or push override",
+            },
+        )
+
+    def test_a_subshell_restores_the_directory_it_started_in(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "cd /a": ("/a", [], False, []),
+                "(cd /a) ; cd b": ("/w/b", [], False, []),
+                "(cd /a ; (cd /b) ; cd c) ; cd d": ("/w/d", [], False, []),
+                "((cd /a) ; cd b) ; cd c": ("/w/c", [], False, []),
+                "cd /a ; ( ( cd /b ) ) ; cd c": ("/a/c", [], False, []),
+                "( cd /a ; ( cd /b ) ; cd c )": ("/a/c", [], False, []),
+                "(true ; (cd /q ; (cd /r) ; true))": ("/q", [], False, []),
+                "(true ; ((cd /q) ; true))": ("/w", [], False, []),
+                # Nothing after the last subshell restores it.
+                "(cd /a ; (cd /b ; (cd /c)))": ("/c", [], False, []),
+                "cd $X ; cd b": ("\0unresolved", [], False, []),
+                "cd": ("/w", [], False, []),
+                "cd /a b": ("/a", [], False, []),
+            },
+        )
+
+    def test_the_programs_a_command_runs_are_read(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo $(git push --force)": FORCE,
+                "echo x > $(git push --force)": FORCE,
+                "cat < $(git push --force)": FORCE,
+                "cat <<< $(git push --force)": FORCE,
+                "cat <<E\n$(git push --force)\nE": FORCE,
+            },
+        )
+
+    def test_each_nested_program_counts_towards_the_limit(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo " + "$(echo " * 6 + "true" + ")" * 6: None,
+                "echo " + "$(echo " * 7 + "true" + ")" * 7: TOO_DEEP,
+                "cat <<E\n" + "$(echo " * 6 + "true" + ")" * 6 + "\nE": None,
+                "cat <<E\n" + "$(echo " * 7 + "true" + ")" * 7 + "\nE": TOO_DEEP,
+                nested_heredocs(6): None,
+                nested_heredocs(7): TOO_DEEP,
+                "eval " * 6 + "true": None,
+                "eval " * 7 + "true": TOO_DEEP,
+            },
+        )
+
+    def test_a_redirect_into_git_config_or_hooks_is_refused(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo x > .git/config": "writing '.git/config' directly can disable the repository hooks." + HOOKS,
+                "echo x > .git/hooks/pre-commit": "writing '.git/hooks/pre-commit' directly can disable the repository hooks." + HOOKS,
+                "echo x > $X": None,
+                "echo x > out": None,
+            },
+        )
+
+
+class CommandPrefixes(Direct):
+    """Assignments, wrappers, `function` and `coproc` before the command."""
+
+    def test_wrappers_and_assignments_are_read_past(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "env nice git push --force": FORCE,
+                "env FOO=1 git push --force": FORCE,
+                "FOO=1 BAR=2 env nice FOO=3 git push --force": FORCE,
+                "/usr/bin/env git push --force": FORCE,
+                "env -C $D git push --force": FORCE,
+                "env -C /a git status": None,
+                "A=1 " * 300: None,
+            },
+        )
+
+    def test_function_and_coproc(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "function f { git push --force; }": FORCE,
+                "function f git push --force": FORCE,
+                "function": None,
+                "git function x": None,
+                "coproc git push --force": FORCE,
+                "coproc { git push --force; }": FORCE,
+                "coproc NAME { git push --force; }": FORCE,
+                "A=1 coproc NAME { git push --force; }": FORCE,
+                "A=1 B=2 coproc NAME { git push --force; }": FORCE,
+                # `coproc NAME cmd` runs NAME; a NAME is skipped only before a group.
+                "coproc NAME git push --force": None,
+                "{ coproc NAME git push --force": None,
+                "coproc '(' git push --force": None,
+                "coproc NAME '(' git push --force": None,
+                "cat x y": None,
+            },
+        )
+
+    def test_a_computed_command_whose_arguments_run_git_is_refused(self) -> None:
+        self.returns(
+            "refused",
+            {
+                '$"coproc" git status': "'coproc'" + COMPUTED,
+                '$"function" git status': "'function'" + COMPUTED,
+                "$D/env git status": "'$D/env'" + COMPUTED,
+                "$X push --force": "'$X'" + COMPUTED,
+                "$X --no-ver": "'$X'" + COMPUTED,
+                "$X git": "'$X'" + COMPUTED,
+                "$X a git": "'$X'" + COMPUTED,
+                "$(echo git) status": None,
+                "$X status": None,
+            },
+        )
+
+
+class GitVariables(Direct):
+    """How assignments, `export`, `unset` and their kin carry git's
+    configuration variables to later commands."""
+
+    def test_an_assignment_alone_is_exported_only_when_it_already_is(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "set -a ; GIT_DIR=x": ("/w", ["GIT_DIR"], True, []),
+                "GIT_DIR=x": ("/w", [], False, []),
+                ("GIT_DIR=x", (("GIT_DIR", "/h"),)): ("/w", ["GIT_DIR"], False, []),
+                "export GIT_DIR=x ; GIT_DIR=y": ("/w", ["GIT_DIR"], False, []),
+            },
+        )
+
+    def test_export_and_export_n(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "export GIT_DIR ; export GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "export FOO GIT_WORK_TREE=1 9x": ("/w", ["GIT_WORK_TREE"], False, []),
+                "export -n GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "export -an GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "export -n $X GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "export GIT_DIR ; export -n GIT_DIR ; export -n GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                # Only `export` takes -n; any other declaration reads as an export.
+                "local -n GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "declare -n GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "typeset GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "readonly GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+            },
+        )
+
+    def test_unset(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "unset GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "unset GIT_DIR GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "unset FOO GIT_CONFIG_COUNT": ("/w", [], False, ["GIT_CONFIG_COUNT"]),
+                "unset $X": ("/w", [], False, ["*"]),
+                "unset $X $Y": ("/w", [], False, ["*"]),
+                "xargs GIT_DIR": ("/w", [], False, []),
+            },
+        )
+
+    def test_an_injected_variable_reaches_nested_programs(self) -> None:
+        injected = "'GIT_CONFIG_COUNT' was set earlier in this command and injects git configuration through the environment." + HOOKS
+        self.returns(
+            "refused",
+            {
+                "GIT_DIR=x git status": "'GIT_DIR' injects git configuration or repository selection through the environment, which this guard cannot verify." + HOOKS,
+                "GIT_DIR=x ls": None,
+                "GIT_CONFIG_COUNT=1 bash -c 'git status'": injected,
+                # The variable the nested program inherited comes first.
+                "GIT_CONFIG_COUNT=1 bash -c 'export GIT_DIR ; git status'": injected,
+            },
+        )
+
+    def test_a_hook_selector_dropped_for_a_program_that_runs_git(self) -> None:
+        hook = (("GIT_DIR", "/h"),)
+        self.returns(
+            "refused",
+            {
+                ("env -u GIT_DIR bash -c 'git status'", hook): LOST,
+                ("unset GIT_DIR ; env -u GIT_DIR bash -c 'git status'", hook): LOST,
+                ("env -u GIT_DIR bash -c x", hook): None,
+                ("env -u GIT_DIR ls", hook): None,
+            },
+        )
+
+
+class CommandKinds(Direct):
+    def test_eval(self) -> None:
+        self.returns(
+            "refused",
+            {"eval $x": "eval of a computed string cannot be verified", "eval x $y": "eval of a computed string cannot be verified"},
+        )
+
+    def test_an_inline_interpreter_program_is_read_for_the_telltale_words(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "python3 -c 'x --force'": "an inline python3 program mentions a hook or push override." + HOOKS,
+                "python3.12 -c 'x --force'": "an inline python3.12 program mentions a hook or push override." + HOOKS,
+                "python3 --no-verify": "an inline python3 program mentions a hook or push override." + HOOKS,
+                "ruby -e x --no-verify": "an inline ruby program mentions a hook or push override." + HOOKS,
+                # The program's own path is not its text.
+                "/x/--force/python3 -c x": None,
+                "yes git push --force": None,
+                "zip git push --force": None,
+            },
+        )
+
+    def test_a_writer_on_git_config_or_hooks_is_refused(self) -> None:
+        def on(name: str, target: str) -> str:
+            return f"'{name}' on '{target}' can disable the repository hooks." + HOOKS
+
+        self.returns(
+            "refused",
+            {
+                "tee .git/config": on("tee", ".git/config"),
+                "mv x .git/config": on("mv", ".git/config"),
+                "dd of=.git/config": on("dd", "of=.git/config"),
+                "ln -s x .git/hooks/pre-push": on("ln", ".git/hooks/pre-push"),
+                "tee out.txt": None,
+                "tee $X": None,
+                # The writer's own path is not a target.
+                "./.git/hooks/tee x": None,
+                # sed writes only in place.
+                "sed -i s/a/b/ .git/config": on("sed", ".git/config"),
+                "sed -i s/a/b/ .git/config x": on("sed", ".git/config"),
+                "sed --in-place s/a/b/ .git/config": on("sed", ".git/config"),
+                "sed -e s/a/b/ -i .git/config": on("sed", ".git/config"),
+                "sed s/a/b/ .git/config": None,
+                # cp, ln and install write only their destination.
+                "cp .git/config out": None,
+                "cp out .git/config": on("cp", ".git/config"),
+                "cp -t .git/hooks x": on("cp", ".git/hooks"),
+                "cp x -t .git/hooks y": on("cp", ".git/hooks"),
+            },
+        )
+
+    def test_only_gh_is_read_as_gh(self) -> None:
+        self.returns(
+            "expansions",
+            {
+                'gh pr create --body "a`b`"': [("gh pr create", "--body", "backticks", "`b`", True)],
+                'ls pr create --body "a`b`"': [],
+                'cat pr create --body "a`b`"': [],
+            },
+        )

@@ -684,7 +684,7 @@ SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish"}
 # Script operands that name the shell's own stdin.
 STDIN_SCRIPTS = {"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 # `source -` reads a file named "-": only a shell takes a lone - as stdin.
-SOURCED_STDIN = STDIN_SCRIPTS - {"-"}
+SOURCED_STDIN = {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 INLINE_INTERPRETERS = {
     "python", "python2", "python3", "node", "nodejs", "bun", "deno", "perl",
     "ruby", "php", "lua", "osascript", "pwsh", "tsx", "ts-node",
@@ -782,8 +782,8 @@ KNOWN_SUBCOMMANDS = {
 def is_no_verify(word: str) -> bool:
     """``--no-verify`` or an abbreviation git could resolve to it."""
 
-    name = word.split("=", 1)[0]
-    return len(name) >= 6 and name.startswith("--no-v") and "--no-verify".startswith(name)
+    name = word.partition("=")[0]
+    return name.startswith("--no-v") and "--no-verify".startswith(name)
 
 
 DANGEROUS_LONG = ("--force", "--force-with-lease", "--mirror")
@@ -791,7 +791,7 @@ DANGEROUS_LONG = ("--force", "--force-with-lease", "--mirror")
 
 def dangerous_long(word: str) -> str | None:
     # The option as typed, which git accepts as any unambiguous abbreviation.
-    typed = word.split("=", 1)[0]
+    typed = word.partition("=")[0]
     if not typed.startswith("--") or len(typed) < 3:
         return None
     for full in DANGEROUS_LONG:
@@ -865,15 +865,14 @@ def shell_expansion_message(found: Sequence[Expansion]) -> str:
         if len(fragment) > FRAGMENT_LIMIT:
             fragment = fragment[: FRAGMENT_LIMIT - 3] + "..."
         named.append(EXPANSION_KINDS[item.kind].format(fragment))
-    what = named[0] if len(named) == 1 else ", ".join(named[:-1]) + " and " + named[-1]
+    # "A", "A and B", "A, B and C": with one name, the empty list before it drops out.
+    what = " and ".join(filter(None, [", ".join(named[:-1]), named[-1]]))
     quoting = "double-quoted" if first.quoted else "unquoted"
-    tool = first.program.split(" ", 1)[0]
-    if first.program == "git commit":
-        remedy = "Write the message to a file and use `git commit -F <file>` (or `gh ... --body-file <file>`)."
-    elif first.program == "git tag":
-        remedy = "Write the message to a file and use `git tag -F <file>`."
-    else:
-        remedy = f"Write the body to a file and use `{first.program} --body-file <file>`."
+    tool = first.program.partition(" ")[0]
+    remedy = {
+        "git commit": "Write the message to a file and use `git commit -F <file>` (or `gh ... --body-file <file>`).",
+        "git tag": "Write the message to a file and use `git tag -F <file>`.",
+    }.get(first.program, f"Write the body to a file and use `{first.program} --body-file <file>`.")
     return (
         f"the shell expands {what} inside this {quoting} {first.flag} before {tool} sees it, "
         f"so that text silently disappears from the message. {remedy}"
@@ -902,25 +901,27 @@ def brace_alternatives(text: str) -> list[str] | None:
     `--force --x`), or None when this reader cannot expand it faithfully."""
 
     for start, char in enumerate(text):
-        if char != "{" or (start > 0 and text[start - 1] == "$"):
+        if char != "{" or text[start - 1 : start] == "$":
             continue
         depth = 0
         commas: list[int] = []
-        end = -1
+        end: int | None = None
         for index in range(start, len(text)):
             if text[index] == "{":
                 depth += 1
             elif text[index] == "}":
                 depth -= 1
-                if depth == 0:
+                if not depth:
                     end = index
                     break
             elif text[index] == "," and depth == 1:
                 commas.append(index)
-        if end < 0:
+        if end is None:
             return [text]
         inner = text[start + 1 : end]
-        prefix, suffix = text[:start], text[end + 1 :]
+        # No arithmetic on the suffix: a mutant that kept the whole text there
+        # would expand the same group again and again until memory ran out.
+        prefix, suffix = text[:start], text[end:].removeprefix("}")
         if commas:
             cuts = [start, *commas, end]
             parts = [text[cuts[i] + 1 : cuts[i + 1]] for i in range(len(cuts) - 1)]

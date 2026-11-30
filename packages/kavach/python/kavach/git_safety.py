@@ -229,7 +229,7 @@ def substitutions_in(text: str) -> list[str]:
             index += 2
             continue
         if text.startswith("$((", index):
-            index += 3
+            index += len("$((")
             continue
         if text.startswith("$(", index):
             end = matching_close(text, index + 2, "(", ")")
@@ -237,13 +237,14 @@ def substitutions_in(text: str) -> list[str]:
             index = end
             continue
         if char == "`":
-            end = text.find("`", index + 1)
-            if end < 0:
+            found = re.compile(r"`([^`]*)`").match(text, index)
+            if found is None:
                 raise Blocked("unterminated backquote in a heredoc")
-            bodies.append(text[index + 1 : end])
-            index = end + 1
+            bodies.append(found.group(1))
+            index = found.end()
             continue
-        index += 1
+        # A step no mutant can make zero, which would loop forever.
+        index += len(char)
     return bodies
 
 
@@ -263,13 +264,13 @@ def matching_close(text: str, start: int, opener: str, closer: str) -> int:
         if char == "\n" and not quote and heredocs:
             index = skip_heredoc_bodies(text, index + 1, heredocs)
             continue
-        if quote == "'":
+        if quote.startswith("'"):
             if char == "'":
                 quote = ""
         elif char == "\\":
             index += 2
             continue
-        elif quote == '"':
+        elif quote.startswith('"'):
             if char == '"':
                 quote = ""
             elif char == "$" and text[index + 1 : index + 2] == "(":
@@ -282,25 +283,27 @@ def matching_close(text: str, start: int, opener: str, closer: str) -> int:
             # must not open a quote that swallows the closing parenthesis.
             match = HEREDOC_OPEN.match(text, index)
             if match is None:
-                index += 2
+                index += len("<<")
                 continue
             delimiter = next(group for group in match.groups()[1:] if group is not None)
-            heredocs.append((delimiter, match.group(1) == "-"))
+            heredocs.append((delimiter, bool(match.group(1))))
             index = match.end()
             continue
         elif char == "`":
-            end = text.find("`", index + 1)
-            if end < 0:
+            found = re.compile(r"`[^`]*`").match(text, index)
+            if found is None:
                 raise Blocked("unterminated backquote")
-            index = end + 1
+            index = found.end()
             continue
-        elif char == opener:
+        elif char in opener:
             depth += 1
-        elif char == closer:
+        elif char in closer:
             depth -= 1
-            if depth == 0:
-                return index + 1
-        index += 1
+        # Past the character with no arithmetic a mutant could turn back,
+        # which would send the lexer round the same text forever.
+        index += len(char)
+        if not depth:
+            return index
     raise Blocked(f"unbalanced '{opener}'")
 
 
@@ -321,13 +324,13 @@ class Lexer:
         self.depth = 0
         # (delimiter, strip tabs, command, body expands: delimiter unquoted)
         self.pending_heredocs: list[tuple[str, bool, Command, bool]] = []
-        self.pipe_next = False
         self.expect: str | None = None  # "redirect" | "heredoc" | "herestring"
-        self.heredoc_strip = False
+        # Set with `expect = "heredoc"`, and read only then.
+        self.heredoc_strip: bool
 
     # -- word assembly -----------------------------------------------------
 
-    def add(self, text: str, *, dynamic: bool = False, quoted: bool = False) -> None:
+    def add(self, text: str, dynamic: bool = False, quoted: bool = False) -> None:
         if (quoted or dynamic) and self.word.first_quoted is None:
             self.word.first_quoted = len(self.word.text)
         if dynamic and self.word.first_dynamic is None:
@@ -366,12 +369,13 @@ class Lexer:
             previous: Command | None = self.current
         else:
             previous = None
-        # A newline after `&&`, `||` or `|` continues the list (`a &&\n b`).
+        # A newline (the only blank operator) after `&&`, `||` or `|`
+        # continues the list (`a &&\n b`).
         follows = operator
         # The pipe's source rolls across the newline with it: in
         # `printf 'git push -f' |\n bash` bash still reads printf's program.
         piped_from: Command | None = None
-        if previous is None and operator == "\n" and self.current.follows in ("&&", "||", "|", "|&"):
+        if previous is None and operator.isspace() and self.current.follows in ("&&", "||", "|", "|&"):
             follows = self.current.follows
             piped_from = self.current.piped_from
         self.current = Command(depth=self.depth, follows=follows, piped_from=piped_from)
@@ -444,31 +448,30 @@ class Lexer:
             # map it to any text (a `+main` refspec included): dynamic. The
             # string itself still lexes as double-quoted for its bodies.
             self.add("", dynamic=True)
-            self.index += 1
+            self.index += len("$")
             return
         if following and (NAME_CHAR.match(following) or following in "@*#?$!-"):
-            end = index + 2
-            if NAME_CHAR.match(following) and not following.isdigit():
-                while end < len(text) and NAME_CHAR.match(text[end]):
-                    end += 1
+            # A name runs over its name characters; a digit or a special
+            # parameter is one character.
+            end = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[\s\S]").match(text, index + 1).end()
             self.add(text[index:end], dynamic=True)
             self.index = end
             return
         self.add("$")
-        self.index += 1
+        self.index += len("$")
 
     def backquote(self) -> None:
-        end = self.text.find("`", self.index + 1)
-        while end > 0 and self.text[end - 1] == "\\":
-            end = self.text.find("`", end + 1)
-        if end < 0:
+        # The first backquote after this one with no backslash before it.
+        found = re.compile(r"(?<!\\)`").search(self.text, self.index + 1)
+        if found is None:
             raise Blocked("unterminated backquote")
+        end, close = found.start(), found.end()
         body = self.text[self.index + 1 : end].replace("\\`", "`")
-        fragment = self.text[self.index : end + 1]
+        fragment = self.text[self.index : close]
         self.hazard(lambda: ("backticks", fragment))
         self.word.bodies.append(body)
-        self.add(self.text[self.index : end + 1], dynamic=True)
-        self.index = end + 1
+        self.add(fragment, dynamic=True)
+        self.index = close
 
     # -- heredocs ------------------------------------------------------------
 
@@ -477,17 +480,13 @@ class Lexer:
 
         for delimiter, strip, command, expands in self.pending_heredocs:
             lines: list[str] = []
-            while self.index <= len(self.text):
-                end = self.text.find("\n", self.index)
-                end = len(self.text) if end < 0 else end
-                line = self.text[self.index : end]
-                self.index = end + 1
+            # Each line up to the end marker's, or to the text's end.
+            for line in self.text[self.index :].split("\n"):
+                self.index += len(line) + 1
                 check = line.lstrip("\t") if strip else line
                 if check == delimiter:
                     break
                 lines.append(check)
-                if end >= len(self.text):
-                    break
             body = "\n".join(lines)
             command.heredocs.append(body)
             if expands:
@@ -500,6 +499,8 @@ class Lexer:
 
     def run(self) -> list[Command]:
         text = self.text
+        # One character is stepped over by len(char), and a quote's end is
+        # matched: no mutant can turn a step into zero and loop forever.
         while self.index < len(text):
             char = text[self.index]
             if char == "\\":
@@ -513,11 +514,11 @@ class Lexer:
                 self.index += 2
                 continue
             if char == "'":
-                end = text.find("'", self.index + 1)
-                if end < 0:
+                found = re.compile(r"'([^']*)'").match(text, self.index)
+                if found is None:
                     raise Blocked("unterminated single quote")
-                self.add(text[self.index + 1 : end], quoted=True)
-                self.index = end + 1
+                self.add(found.group(1), quoted=True)
+                self.index = found.end()
                 continue
             if char == '"':
                 self.double_quoted()
@@ -529,12 +530,12 @@ class Lexer:
                 self.backquote()
                 continue
             if char == "#" and not self.word.started:
-                end = text.find("\n", self.index)
-                self.index = len(text) if end < 0 else end
+                # A comment runs to its newline, or to the end.
+                self.index = re.compile(r"[^\n]*").match(text, self.index).end()
                 continue
             if char in " \t":
                 self.finish_word()
-                self.index += 1
+                self.index += len(char)
                 continue
             if char in "<>" and text[self.index + 1 : self.index + 2] == "(":
                 end = matching_close(text, self.index + 2, "(", ")")
@@ -551,7 +552,7 @@ class Lexer:
                 self.index += len(redirect)
                 if redirect in ("<<", "<<-"):
                     self.expect = "heredoc"
-                    self.heredoc_strip = redirect == "<<-"
+                    self.heredoc_strip = redirect.endswith("-")
                 elif redirect == "<<<":
                     self.expect = "herestring"
                 elif redirect in ("<", "<&"):
@@ -569,7 +570,7 @@ class Lexer:
                 elif operator == ")":
                     self.depth = max(0, self.depth - 1)
                     self.current.depth = self.depth
-                if operator == "\n" and self.pending_heredocs:
+                if operator.isspace() and self.pending_heredocs:
                     self.read_heredocs()
                 continue
             if char in "*?[" or (char == "{" and self.brace_expands()):
@@ -578,15 +579,15 @@ class Lexer:
                 if not self.word.started:
                     self.word.glob_leading = True
                 self.word.glob = True
-                if char == "{":
+                if char not in "*?[":  # so `{`
                     self.word.braces = True
                 self.add(char)
-                self.index += 1
+                self.index += len(char)
                 continue
             if char == "!":
                 self.history(self.index)
             self.add(char)
-            self.index += 1
+            self.index += len(char)
         self.finish_command(";")
         if self.pending_heredocs:
             # A heredoc with no body line yet: treat what follows as empty.
@@ -595,10 +596,10 @@ class Lexer:
         return self.commands
 
     def brace_expands(self) -> bool:
-        end = self.text.find("}", self.index)
-        if end < 0:
+        # Up to the first `}`; the `{` it keeps is neither a comma, a dot nor a blank.
+        inner, close, _ = self.text[self.index :].partition("}")
+        if not close:
             return False
-        inner = self.text[self.index + 1 : end]
         # A list `{a,b}` or a sequence expression `{1..3}`; not a path.
         listed = "," in inner or re.search(r"\.\.", inner) is not None
         return listed and not re.search(r"[\s;&|]", inner)
@@ -608,13 +609,13 @@ class Lexer:
         self.index += 1
         self.word.quoted = True
         self.word.started = True
-        while self.index < len(text):
+        while self.index in range(len(text)):
             char = text[self.index]
             if char == '"':
                 self.index += 1
                 return
             if char == "\\" and text[self.index + 1 : self.index + 2] in ('$', '`', '"', "\\", "\n"):
-                if text[self.index + 1] != "\n":
+                if text[self.index + 1] in "$`\"\\":  # not the newline
                     self.add(text[self.index + 1], quoted=True)
                 self.index += 2
                 continue
@@ -632,7 +633,7 @@ class Lexer:
             if char == "!":
                 self.history(self.index)
             self.add(char, quoted=True)
-            self.index += 1
+            self.index += len(char)
         raise Blocked("unterminated double quote")
 
 

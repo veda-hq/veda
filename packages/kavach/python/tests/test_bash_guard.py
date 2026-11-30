@@ -616,7 +616,7 @@ class Walk(Direct):
     def test_cd_dir_takes_the_first_cdpath_entry_that_holds_the_target(self) -> None:
         self.assertEqual(
             self.run_snippets(
-                "import tempfile\nd = tempfile.mkdtemp()\nos.makedirs(d + '/b/x')\n"
+                f"d = {str(outside(self))!r}\nos.makedirs(d + '/b/x')\n"
                 "result = [cd_dir('x', '/r', '/nope:' + d + '/b') == d + '/b/x', cd_dir('x', d + '/b', '/nope:') == d + '/b/./x']"
             ),
             [["returned", [True, True]]],
@@ -625,7 +625,7 @@ class Walk(Direct):
     def test_cd_p_follows_links_and_cd_l_keeps_them(self) -> None:
         self.assertEqual(
             self.run_snippets(
-                "import tempfile\nd = os.path.realpath(tempfile.mkdtemp())\nos.makedirs(d + '/real')\n"
+                f"d = os.path.realpath({str(outside(self))!r})\nos.makedirs(d + '/real')\n"
                 "os.symlink(d + '/real', d + '/link')\n"
                 "calls = [list(iter_git_calls(tokenize(f'cd {o} {d}/link; git push'), {'push'}))[0][2] for o in ('-L', '-P', '')]\n"
                 "result = [c == d + '/link' for c in calls] + [calls[1] == d + '/real']"

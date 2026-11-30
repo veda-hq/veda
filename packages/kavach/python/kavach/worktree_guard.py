@@ -62,7 +62,7 @@ def is_exit(error: SystemExit, *codes: int) -> bool:
     """Whether ``error`` exits with one of ``codes``, as an int: Python exits 1
     for ``SystemExit(2.0)`` although ``2.0 == 2``."""
 
-    return type(error.code) is int and error.code in codes
+    return type(error.code) in (int,) and error.code in codes
 
 
 def failure(error: BaseException) -> str:
@@ -350,7 +350,8 @@ class SessionFolders:
         if parts[1] != self.session_id or parts[2] != "scratchpad":
             return None
         try:
-            if root.is_symlink() or root.stat().st_uid != os.getuid():
+            # A symlink at the root fails real_directory below.
+            if root.stat().st_uid != os.getuid():
                 return None
         except OSError:
             return None
@@ -540,21 +541,20 @@ def mutation_targets(
         # Deliberately NOT given read_namespaces: a file tool names exactly one
         # path and always writes it, so there is no input operand to misread.
         return [target] if target else None
-    if tool == "Bash":
-        command = boundary.tool_command(values)
-        return (
-            boundary.mutation_directories(
-                command,
-                cwd,
-                read_namespaces=read_namespaces,
-                collected=collected,
-                push_hosts=push_hosts,
-            )
-            if command
-            else None
+    if tool not in {"Bash"}:
+        boundary.deny("unsupported mutation event")
+    command = boundary.tool_command(values)
+    return (
+        boundary.mutation_directories(
+            command,
+            cwd,
+            read_namespaces=read_namespaces,
+            collected=collected,
+            push_hosts=push_hosts,
         )
-    boundary.deny("unsupported mutation event")
-    return None  # unreachable; deny() raises
+        if command
+        else None
+    )
 
 
 def denial(
@@ -725,7 +725,7 @@ def shell_reader() -> ModuleType | None:
         return sys.modules[name]
     try:
         spec = importlib.util.spec_from_file_location(name, HERE / "git_safety.py")
-        if spec is None or spec.loader is None:
+        if getattr(spec, "loader", None) is None:
             return None
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module

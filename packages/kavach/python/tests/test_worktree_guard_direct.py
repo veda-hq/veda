@@ -346,3 +346,61 @@ class UnreadableConstructs(unittest.TestCase):
             for command in ("aaa --version", "zzz --version"):
                 with self.subTest(command=command):
                     self.assertNotIn(moved, wg.unreadable_constructs(command, Path("/")))
+
+
+class Fences(Folder):
+    def test_a_fence_not_made_yet_is_matched_below_its_nearest_folder_without_case(self) -> None:
+        fence = self.work / "a" / "b" / "c"
+        self.assertTrue(wg.in_fence(self.work / "A" / "B" / "C" / "x", fence))
+        self.assertFalse(wg.in_fence(self.work / "B" / "A" / "C" / "x", fence))
+
+    def test_the_root_by_path_or_by_file(self) -> None:
+        missing = Path("/nonexistent-kavach-root")
+        self.assertTrue(wg.is_root(missing / "x", missing / "x"))
+        self.assertFalse(wg.is_root(missing / "a", missing / "b"))
+        self.assertTrue(wg.is_root(self.work, self.work))
+
+    def test_a_command_that_names_the_root_holding_a_fence(self) -> None:
+        hooks = self.work / ".claude" / "hooks"
+        code, said = refusal(
+            lambda: wg.refuse_named_root([(["rm", "-rf", "."], self.work, None, None)], self.work, ((hooks, "the hooks"),), (), "way")
+        )
+        self.assertEqual(code, 2)
+        self.assertTrue(said.startswith("BLOCKED: `rm` names "), said)
+        self.assertIn(f"the checkout's root, as what it writes, and the root holds {hooks}, the hooks; way.", said)
+
+    def test_a_target_inside_a_fence_or_holding_one(self) -> None:
+        hooks = self.work / ".claude" / "hooks"
+        fences = ((hooks, "the hooks"),)
+        for target, where in ((hooks / "x", "is inside"), (self.work / ".claude", "holds")):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    refusal(lambda: wg.refuse_target(target, self.work, self.work, fences, way_out="way")),
+                    (2, f"BLOCKED: mutation target {target} {where} {hooks}, the hooks; way\n"),
+                )
+
+
+class Run(unittest.TestCase):
+    def test_only_main_s_own_verdicts_pass_through(self) -> None:
+        for code, said in (
+            (0, ""),
+            (2, ""),
+            (3, "BLOCKED: the ownership guard failed (exit 3 instead of a verdict), so it cannot judge this call\n"),
+        ):
+            def main(code: int = code) -> None:
+                raise SystemExit(code)
+
+            with self.subTest(code=code), mock.patch.object(wg, "main", main):
+                self.assertEqual(refusal(wg.run), (code if code != 3 else 2, said))
+
+    def test_loaded_under_another_name_the_guard_runs_nothing(self) -> None:
+        import importlib.util
+
+        names = [name for name in sys.modules if name.startswith("kavach_worktree_")]
+        saved = {name: sys.modules[name] for name in names}
+        self.addCleanup(sys.modules.update, saved)
+        spec = importlib.util.spec_from_file_location("A_guard", wg.HERE / "worktree_guard.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "stdin", io.StringIO("{}")):
+            self.assertEqual(refusal(lambda: spec.loader.exec_module(module)), (None, ""))

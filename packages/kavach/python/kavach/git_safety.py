@@ -936,10 +936,10 @@ def brace_alternatives(text: str) -> list[str] | None:
                 return None
             low, high = (int(first), int(last)) if digits else (ord(first), ord(last))
             values = range(low, high + (1 if high >= low else -1), step if high >= low else -step)
-            # A range counts itself before it is built, and is built no further
-            # than the limit: `{1..1000000000}` would exhaust the guard's memory
-            # or time, even in a branch bash never runs.
-            if len(values) > BRACE_LIMIT:
+            # A range is judged before it is built, and built no further than
+            # the limit: `{1..1000000000}` would exhaust memory or time, and
+            # len() of one past sys.maxsize raises; a slice of it never does.
+            if values[BRACE_LIMIT:]:
                 return None
             parts = [str(value) if digits else chr(value) for value in values[:BRACE_LIMIT]]
         out: list[str] = []
@@ -1182,7 +1182,7 @@ class Analyzer:
             unexport = name == "export" and any(
                 not word.dynamic and re.fullmatch(r"-[a-z]*n[a-z]*", word.text) for word in words
             )
-            for word in words:  # the command's own name is no variable
+            for word in words[1:]:  # the command's own word can start with a name: `GIT_DIR/export`
                 match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", word.text)
                 if match and GIT_ENV_INJECTION.match(match.group()):
                     if unexport:
@@ -1234,7 +1234,7 @@ class Analyzer:
         if name in ("tee", "cp", "mv", "ln", "install", "dd", "sed", "perl", "truncate"):
             for word in self.written_operands(name, words[1:]):
                 if not word.dynamic and writes_git_config(word.text.removeprefix("of=")):
-                    if name != "sed" or any(w.text.startswith("-i") or w.text.startswith("--in-place") for w in words):
+                    if name != "sed" or any(w.text.startswith("-i") or w.text.startswith("--in-place") for w in words[1:]):
                         raise Blocked(f"'{name}' on '{word.text}' can disable the repository hooks. {HOOK_REMEDY}")
         if name == "git":
             self.git(words, scope, depth)

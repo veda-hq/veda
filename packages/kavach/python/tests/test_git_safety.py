@@ -1093,9 +1093,11 @@ class BraceExpansion(Direct):
         self.assertEqual(got, ["256", "256", "256", "0", "0", "256", "0"])
 
     def test_a_sequence_of_more_than_256_words_is_refused_however_it_runs(self) -> None:
-        cases = ["{256..1}", "{1..255}", "{257..1}", "{1..1000000000}"]
+        # Past sys.maxsize too, where a range's len() raises.
+        huge = "99999999999999999999"
+        cases = ["{256..1}", "{1..255}", "{257..1}", "{1..1000000000}", f"{{1..{huge}}}", f"{{-{huge}..{huge}..3}}"]
         got = self.run_snippets(*(f"result = len(g.brace_alternatives({case!r}) or [])" for case in cases))
-        self.assertEqual(got, ["256", "255", "0", "0"])
+        self.assertEqual(got, ["256", "255", "0", "0", "0", "0"])
 
     def test_sequence_bounds_and_steps(self) -> None:
         self.returns(
@@ -1384,6 +1386,8 @@ class GitVariables(Direct):
                 "export FOO GIT_WORK_TREE=1 9x": ("/w", ["GIT_WORK_TREE"], False, []),
                 "export -n GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
                 "export -an GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                # The command's own word is no name, even one that starts like one.
+                "GIT_DIR/export x": ("/w", [], False, []),
                 "export -n $X GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
                 "export GIT_DIR ; export -n GIT_DIR ; export -n GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
                 # Only `export` takes -n; any other declaration reads as an export.
@@ -1476,6 +1480,9 @@ class CommandKinds(Direct):
                 "sed --in-place s/a/b/ .git/config": on("sed", ".git/config"),
                 "sed -e s/a/b/ -i .git/config": on("sed", ".git/config"),
                 "sed s/a/b/ .git/config": None,
+                # Nor is sed's own path its option.
+                "-i/sed s/a/b/ .git/config": None,
+                "--in-place/sed s/a/b/ .git/config": None,
                 # cp, ln and install write only their destination.
                 "cp .git/config out": None,
                 "cp out .git/config": on("cp", ".git/config"),

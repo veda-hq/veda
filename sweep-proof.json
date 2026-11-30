@@ -2,7 +2,7 @@
  "slice": 509,
  "module": "bash_guard",
  "first": 667,
- "last": 965,
+ "last": 973,
  "expect": [
   {
    "text": "while k < i:",
@@ -96,11 +96,6 @@
   },
   {
    "text": "stops = alt + 1 < len(tokens) and tokens[alt + 1] in (\"exit\", \"return\")",
-   "operator": "ReplaceComparisonOperator_Lt_NotEq",
-   "nth": 1
-  },
-  {
-   "text": "while j < len(tokens) and tokens[j].startswith(\"-\"):",
    "operator": "ReplaceComparisonOperator_Lt_NotEq",
    "nth": 1
   },

@@ -453,7 +453,7 @@ class Lexer:
         if following and (NAME_CHAR.match(following) or following in "@*#?$!-"):
             # A name runs over its name characters; a digit or a special
             # parameter is one character.
-            end = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[\s\S]").match(text, index + 1).end()
+            end = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[\s\S])").match(text, index).end()
             self.add(text[index:end], dynamic=True)
             self.index = end
             return
@@ -461,13 +461,13 @@ class Lexer:
         self.index += len("$")
 
     def backquote(self) -> None:
-        # The first backquote after this one with no backslash before it.
-        found = re.compile(r"(?<!\\)`").search(self.text, self.index + 1)
+        # Up to the first backquote after this one with no backslash before it.
+        found = re.compile(r"`(.*?)(?<!\\)`", re.S).match(self.text, self.index)
         if found is None:
             raise Blocked("unterminated backquote")
-        end, close = found.start(), found.end()
-        body = self.text[self.index + 1 : end].replace("\\`", "`")
-        fragment = self.text[self.index : close]
+        close = found.end()
+        body = found.group(1).replace("\\`", "`")
+        fragment = found.group()
         self.hazard(lambda: ("backticks", fragment))
         self.word.bodies.append(body)
         self.add(fragment, dynamic=True)

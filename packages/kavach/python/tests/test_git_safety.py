@@ -1083,6 +1083,9 @@ class BraceExpansion(Direct):
                 "{c..a}": ["c", "b", "a"],
                 "{1..a}": None,
                 "{1..3..0}": None,
+                # A later group that cannot expand refuses the whole word.
+                "{a,b}{1..a}": None,
+                "{1..2}x{1..3..0}": None,
             },
         )
 
@@ -1483,6 +1486,19 @@ class CommandKinds(Direct):
             },
         )
 
+    def test_a_closing_word_ends_its_compound_and_find_runs_its_exec(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "if true; then git push --force; fi": FORCE,
+                "for x in a b; do git push --force; done": FORCE,
+                "for x in a b; do true; done": None,
+                "if true; then true; fi": None,
+                "find . -exec git push --force ';'": FORCE,
+                "find . -name x": None,
+            },
+        )
+
     def test_only_gh_is_read_as_gh(self) -> None:
         self.returns(
             "expansions",
@@ -1517,6 +1533,7 @@ class WrittenOperands(Direct):
                 "cp a b -t .git/hooks c": on,
                 "cp --target-directory .git/hooks x": on,
                 "cp -t out .git/config": None,
+                "cp --target-directory=out .git/config": None,
                 "cp .git/config -t out y": None,
                 # With nothing after it, -t is no target.
                 "cp -t": None,
@@ -1834,6 +1851,9 @@ class ShellPrograms(Direct):
                 'bash -c "$(git push --force)"': FORCE,
                 'bash -c "x$(git push --force)"': FORCE,
                 'bash -c "$X"': "a nested shell program built at run time cannot be verified",
+                # A substitution's body is read, and then the program refused.
+                'bash -c "$(true)"': "a nested shell program built at run time cannot be verified",
+                'bash -c "echo $(true)"': "a nested shell program built at run time cannot be verified",
                 "bash <<E\ngit push --force\nE": FORCE,
                 "bash <<< 'git push --force'": FORCE,
                 "bash <<< $X": "a shell reading a computed here-string cannot be verified",
@@ -1952,6 +1972,29 @@ class Directories(Direct):
             "result = scope.cwd == os.path.join(os.getcwd(), 'x')",
         )
         self.assertEqual(got, ["'/w/x'", "True"])
+
+    def test_a_directory_that_must_be_read_must_be_literal(self) -> None:
+        analyzer = "g.Analyzer('/w', read_config=False, paired_changes=(), tolerate_detection=False)"
+        got = self.run_snippets(
+            *(
+                f"result = {analyzer}.resolve_dir(g.parse({('x ' + text)!r})[0].words[1], '/w', {strict})"
+                for text, strict in (("$D", True), ("~x", True), ("$D", False), ("a", True))
+            )
+        )
+        remedy = (
+            "This guard must read the target repository's push config to prove the push is not forced, and a "
+            "shell-expanded path cannot be resolved statically.\nRe-run it with a literal path (or from inside the "
+            "target repo) so the check can see the right repository."
+        )
+        self.assertEqual(
+            got,
+            [
+                "raised Blocked: cannot statically resolve the directory '$D'.\n" + remedy,
+                "raised Blocked: cannot statically resolve the directory '~x'.\n" + remedy,
+                repr("\0unresolved"),
+                repr("/w/a"),
+            ],
+        )
 
 
 class GitOptions(Direct):

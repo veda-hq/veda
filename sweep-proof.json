@@ -2,7 +2,7 @@
  "slice": 509,
  "module": "bash_guard",
  "first": 667,
- "last": 973,
+ "last": 976,
  "expect": [
   {
    "text": "while k < i:",

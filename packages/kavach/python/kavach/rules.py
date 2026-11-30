@@ -144,25 +144,24 @@ def git_subcommand(words: Sequence[Any], cwd: str) -> tuple[str, list[Any], str]
 
     if not words or program(words[0]) != "git":
         return None
-    index, where = 1, cwd
-    while index < len(words):
-        text = literal(words[index])
+    where = cwd
+    # Words are taken off the front, a value with its option: every pass
+    # takes a word, so no mutant can make the loop spin.
+    rest = list(words[1:])
+    while rest:
+        text = literal(rest.pop(0))
         if text is None:
             return None
         if text in GIT_VALUE_OPTIONS:
-            if index + 1 >= len(words):
+            if not rest:
                 return None
+            value = literal(rest.pop(0))
             if text == "-C":
-                value = literal(words[index + 1])
                 if value is None:
                     return None
                 where = posixpath.normpath(posixpath.join(where, value))
-            index += 2
-            continue
-        if text.startswith("-"):
-            index += 1
-            continue
-        return text, list(words[index + 1 :]), where
+        elif not text.startswith("-"):
+            return text, rest, where
     return None
 
 
@@ -190,11 +189,10 @@ def steps(command: str, cwd: str) -> list[Step]:
     commands = parse(command)
     found: list[Step] = []
     where = cwd
-    for index, item in enumerate(commands):
-        following = commands[index + 1] if index + 1 < len(commands) else None
+    for item, following in zip(commands, [*commands[1:], None]):
         pipes_on = following is not None and following.piped_from is item
         found.append(Step(item, where, pipes_on))
-        if item.depth == 0 and not pipes_on and item.piped_from is None:
+        if not item.depth and not pipes_on and item.piped_from is None:
             moved = cd_target(item, where)
             if moved is not None:
                 where = moved
@@ -206,15 +204,15 @@ def cd_target(command: Any, cwd: str) -> str | None:
     computed target, an option it does not read)."""
 
     words = command.words
-    if not words or words[0].dynamic or words[0].text not in ("cd", "pushd"):
+    if not words or words[0].text not in ("cd", "pushd"):
         return None
-    if any(word.dynamic for word in words[1:]):
+    if any(word.dynamic for word in words):
         return None
     # `cd -P x` and `cd -L x` still move to x; `cd -` and `pushd +1` go
     # where the directory stack says, which this reading does not know.
-    operands = [word.text for word in words[1:] if word.text == "-" or not word.text.startswith("-")]
+    operands = [word.text for word in words[1:] if not word.text.startswith("-") or not word.text[1:]]
     if not operands:
-        return os.path.expanduser("~") if words[0].text == "cd" else None
+        return os.path.expanduser("~") if words[0].text in {"cd"} else None
     target = operands[0]
     if target == "-" or target.startswith("+"):
         return None
@@ -246,10 +244,13 @@ def pipe_masks_exit(call: Call) -> str | None:
     for index, step in enumerate(walked):
         if not pushes(step.command, step.cwd):
             continue
-        back = index
-        while back > 0 and walked[back].command.follows == "&&":
-            back -= 1
-            earlier = walked[back].command
+        # Back along the `&&` chain that leads to the push, one pair of
+        # neighbours at a time.
+        chain = walked[: index + 1]
+        for later, before in zip(chain[::-1], chain[-2::-1]):
+            if later.command.follows != "&&":
+                break
+            earlier = before.command
             if earlier.piped_from is not None and program(earlier.words[0] if earlier.words else None) in ("tail", "head"):
                 return (
                     f"`... | {program(earlier.words[0])} && git push` pushes even when the command before the "
@@ -267,7 +268,6 @@ def git_toplevel(cwd: str) -> str | None:
             capture_output=True,
             text=True,
             timeout=5,
-            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -288,7 +288,7 @@ def session_checkout(cwd: str) -> str | None:
         if top is None or not os.path.isdir(os.path.join(top, ".git")):
             return top
         outer = git_toplevel(os.path.dirname(top))
-        if outer is None or outer == top:
+        if outer is None:
             return top
         top = outer
     return top
@@ -308,7 +308,6 @@ def peer_worktree(target: str, root: str) -> str | None:
             capture_output=True,
             text=True,
             timeout=5,
-            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None

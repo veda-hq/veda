@@ -204,7 +204,7 @@ def cd_target(command: Any, cwd: str) -> str | None:
     computed target, an option it does not read)."""
 
     words = command.words
-    if not words or words[0].dynamic or words[0].text not in ("cd", "pushd"):
+    if not words or words[0].text not in ("cd", "pushd"):
         return None
     if any(word.dynamic for word in words):
         return None

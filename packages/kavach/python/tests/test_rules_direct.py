@@ -194,6 +194,13 @@ class PipeMasksExit(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIsNone(self.find(command))
 
+    def test_a_script_without_push_or_without_tail_and_head_is_not_read(self) -> None:
+        read: list[str] = []
+        with mock.patch.object(rules, "parse", lambda script: read.append(script) or []):
+            for command in ("git push", "x | tail", "x | head -1", "ls", "x | tail && git push"):
+                self.assertIsNone(self.find(command))
+        self.assertEqual(read, ["x | tail && git push"])
+
 
 class Stubbed(unittest.TestCase):
     """git_toplevel and peer_worktree with subprocess.run stubbed."""

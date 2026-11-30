@@ -2,7 +2,7 @@
  "slice": 544,
  "module": "git_safety",
  "first": 934,
- "last": 1066,
+ "last": 1067,
  "expect": [
   {
    "text": "if first.lstrip(\"-\").isdigit() != last.lstrip(\"-\").isdigit() or step == 0:",

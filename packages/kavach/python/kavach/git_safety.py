@@ -936,11 +936,12 @@ def brace_alternatives(text: str) -> list[str] | None:
                 return None
             low, high = (int(first), int(last)) if digits else (ord(first), ord(last))
             values = range(low, high + (1 if high >= low else -1), step if high >= low else -step)
-            # A range counts itself before it is built: `{1..1000000000}` would
-            # exhaust the guard's memory or time, even in a branch bash never runs.
+            # A range counts itself before it is built, and is built no further
+            # than the limit: `{1..1000000000}` would exhaust the guard's memory
+            # or time, even in a branch bash never runs.
             if len(values) > BRACE_LIMIT:
                 return None
-            parts = [str(value) if digits else chr(value) for value in values]
+            parts = [str(value) if digits else chr(value) for value in values[:BRACE_LIMIT]]
         out: list[str] = []
         for part in parts:
             expanded = brace_alternatives(prefix + part + suffix)

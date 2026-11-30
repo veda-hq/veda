@@ -1081,6 +1081,9 @@ class BraceExpansion(Direct):
                 "{c..a}": ["c", "b", "a"],
                 "{1..a}": None,
                 "{1..3..0}": None,
+                # A later group that cannot expand refuses the whole word.
+                "{a,b}{1..a}": None,
+                "{1..2}x{1..3..0}": None,
             },
         )
 
@@ -1478,6 +1481,19 @@ class CommandKinds(Direct):
                 "cp out .git/config": on("cp", ".git/config"),
                 "cp -t .git/hooks x": on("cp", ".git/hooks"),
                 "cp x -t .git/hooks y": on("cp", ".git/hooks"),
+            },
+        )
+
+    def test_a_closing_word_ends_its_compound_and_find_runs_its_exec(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "if true; then git push --force; fi": FORCE,
+                "for x in a b; do git push --force; done": FORCE,
+                "for x in a b; do true; done": None,
+                "if true; then true; fi": None,
+                "find . -exec git push --force ';'": FORCE,
+                "find . -name x": None,
             },
         )
 

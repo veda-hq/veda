@@ -2,7 +2,7 @@
  "slice": 539,
  "module": "git_safety",
  "first": 49,
- "last": 207,
+ "last": 208,
  "expect": [
   {
    "text": "while cursor < len(text):",

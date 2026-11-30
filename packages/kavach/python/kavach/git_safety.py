@@ -163,7 +163,8 @@ def decode_ansi_c(text: str, start: int) -> tuple[str, int]:
         if char == "'":
             # Bash ends the expansion at its first NUL: $'--force\000x' is --force.
             value = "".join(out)
-            return value.partition("\0")[0], index + 1
+            # The end is just past the quote, matched so no mutant moves it back.
+            return value.partition("\0")[0], re.compile("'").match(text, index).end()
         # Anything but a backslash with a character after it is itself.
         if not text.startswith("\\", index, len(text) - 1):
             out.append(char)

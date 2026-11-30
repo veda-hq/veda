@@ -936,11 +936,12 @@ def brace_alternatives(text: str) -> list[str] | None:
                 return None
             low, high = (int(first), int(last)) if digits else (ord(first), ord(last))
             values = range(low, high + (1 if high >= low else -1), step if high >= low else -step)
-            # A range counts itself before it is built: `{1..1000000000}` would
-            # exhaust the guard's memory or time, even in a branch bash never runs.
+            # A range counts itself before it is built, and is built no further
+            # than the limit: `{1..1000000000}` would exhaust the guard's memory
+            # or time, even in a branch bash never runs.
             if len(values) > BRACE_LIMIT:
                 return None
-            parts = [str(value) if digits else chr(value) for value in values]
+            parts = [str(value) if digits else chr(value) for value in values[:BRACE_LIMIT]]
         out: list[str] = []
         for part in parts:
             expanded = brace_alternatives(prefix + part + suffix)
@@ -1134,35 +1135,7 @@ class Analyzer:
         chdirs: list[Word] = []
         # Variables `env -u NAME` or `env -i` ("*") take from the command.
         drops: list[str] = []
-        # Leading NAME=value words, then wrappers and their own options.
-        index = 0
-        while index < len(words):
-            word = words[index]
-            assigned = word.is_assignment()
-            if assigned is not None:
-                assignments.append(assigned)
-                index += 1
-                continue
-            name = os.path.basename(word.text) if not word.dynamic else word.text
-            # Quoting a wrapper's name does not stop bash running it:
-            # `'env' git push --force` is env running git.
-            if name in WRAPPERS:
-                index = self.skip_wrapper(words, index, assignments, chdirs, drops)
-                continue
-            if name == "function" and not word.dynamic:
-                # `function NAME { …; }` runs the body after its NAME.
-                index += 2
-                continue
-            if name == "coproc" and not word.dynamic:
-                # `coproc [NAME] { …; }` runs the body that follows: a NAME is
-                # skipped only before a group, since `coproc NAME cmd` runs
-                # the simple command NAME.
-                index += 1
-                if [later.text for later in words[index:]][1:2] in (["{"], ["("]):
-                    index += 1
-                continue
-            break
-        words = words[index:]
+        words = words[self.command_start(words, assignments, chdirs, drops) :]
         if chdirs:
             # `env -C DIR cmd` runs cmd in DIR: its git reads DIR's config.
             cwd = scope.cwd
@@ -1267,6 +1240,40 @@ class Analyzer:
             self.git(words, scope, depth)
         elif name == "gh":
             self.detect(lambda: self.gh(words))
+
+    def command_start(self, words: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]) -> int:
+        """The index of the command a simple command runs, past leading
+        NAME=value words, then wrappers and their own options. It is handed
+        back by `return`, so no mutant can make the loop stand on a word."""
+
+        index = 0
+        while index < len(words):
+            word = words[index]
+            assigned = word.is_assignment()
+            if assigned is not None:
+                assignments.append(assigned)
+                index += 1
+                continue
+            name = os.path.basename(word.text) if not word.dynamic else word.text
+            # Quoting a wrapper's name does not stop bash running it:
+            # `'env' git push --force` is env running git.
+            if name in WRAPPERS:
+                index = self.skip_wrapper(words, index, assignments, chdirs, drops)
+                continue
+            if name == "function" and not word.dynamic:
+                # `function NAME { …; }` runs the body after its NAME.
+                index += 2
+                continue
+            if name == "coproc" and not word.dynamic:
+                # `coproc [NAME] { …; }` runs the body that follows: a NAME is
+                # skipped only before a group, since `coproc NAME cmd` runs
+                # the simple command NAME.
+                index += 1
+                if [later.text for later in words[index:]][1:2] in (["{"], ["("]):
+                    index += 1
+                continue
+            return index
+        return index
 
     @staticmethod
     def written_operands(name: str, operands: list[Word]) -> list[Word]:

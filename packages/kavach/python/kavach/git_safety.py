@@ -163,35 +163,30 @@ def decode_ansi_c(text: str, start: int) -> tuple[str, int]:
         if char == "'":
             # Bash ends the expansion at its first NUL: $'--force\000x' is --force.
             value = "".join(out)
-            return value.split("\0", 1)[0], index + 1
-        if char != "\\" or index + 1 >= len(text):
+            return value.partition("\0")[0], index + 1
+        # Anything but a backslash with a character after it is itself.
+        if not text.startswith("\\", index, len(text) - 1):
             out.append(char)
-            index += 1
+            index += len(char)
             continue
         code = text[index + 1]
         index += 2
         if code in ANSI_SIMPLE:
             out.append(ANSI_SIMPLE[code])
         elif code in "01234567":
-            digits = code
-            while len(digits) < 3 and index < len(text) and text[index] in "01234567":
-                digits += text[index]
-                index += 1
-            out.append(chr(int(digits, 8) & 0xFF))  # bash keeps 8 bits: \455 is "-"
+            # The code and up to two more octal digits; bash keeps 8 bits: \455 is "-".
+            digits = re.compile("[0-7]{1,3}").match(text, index - 1).group()
+            index += len(digits) - 1
+            out.append(chr(int(digits, 8) & 0xFF))
         elif code in "xuU":
+            # Up to `limit` hex digits; with none, the escape stays as typed.
             limit = {"x": 2, "u": 4, "U": 8}[code]
-            digits = ""
-            while (
-                len(digits) < limit
-                and index < len(text)
-                and text[index] in "0123456789abcdefABCDEF"
-            ):
-                digits += text[index]
-                index += 1
+            digits = re.compile("[0-9a-fA-F]*").match(text, index, index + limit).group()
+            index += len(digits)
             # bash takes `\U00110000`, past what a character can hold.
             point = int(digits, 16) if digits else None
             out.append("\\" + code if point is None else chr(point) if point <= 0x10FFFF else "�")
-        elif code == "c" and index < len(text):
+        elif code == "c" and text[index:]:
             out.append(chr(ord(text[index]) & 0x1F))
             index += 1
         else:

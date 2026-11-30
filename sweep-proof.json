@@ -1,0 +1,13 @@
+{
+ "slice": 543,
+ "module": "git_safety",
+ "first": 619,
+ "last": 933,
+ "expect": [
+  {
+   "text": "elif text[index] == \",\" and depth == 1:",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 2
+  }
+ ]
+}

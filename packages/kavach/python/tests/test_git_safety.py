@@ -1062,9 +1062,11 @@ class BraceExpansion(Direct):
         self.assertEqual(got, ["256", "256", "256", "0", "0", "256", "0"])
 
     def test_a_sequence_of_more_than_256_words_is_refused_however_it_runs(self) -> None:
-        cases = ["{256..1}", "{1..255}", "{257..1}", "{1..1000000000}"]
+        # Past sys.maxsize too, where a range's len() raises.
+        huge = "99999999999999999999"
+        cases = ["{256..1}", "{1..255}", "{257..1}", "{1..1000000000}", f"{{1..{huge}}}", f"{{-{huge}..{huge}..3}}"]
         got = self.run_snippets(*(f"result = len(g.brace_alternatives({case!r}) or [])" for case in cases))
-        self.assertEqual(got, ["256", "255", "0", "0"])
+        self.assertEqual(got, ["256", "255", "0", "0", "0", "0"])
 
     def test_sequence_bounds_and_steps(self) -> None:
         self.returns(

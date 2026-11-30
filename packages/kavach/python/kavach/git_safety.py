@@ -931,23 +931,17 @@ def brace_alternatives(text: str) -> list[str] | None:
                 continue  # `{x}` is literal; a later group may still expand
             first, last, step_text = sequence.groups()
             step = abs(int(step_text)) if step_text else 1
+            digits = first.lstrip("-").isdigit()
             if first.lstrip("-").isdigit() != last.lstrip("-").isdigit() or step == 0:
                 return None
-            # Counted before it is built: `{1..1000000000}` would exhaust the
-            # guard's memory or time, even in a branch bash never runs.
-            span = abs(int(last) - int(first)) if first.lstrip("-").isdigit() else abs(ord(last) - ord(first))
-            if span // step + 1 > BRACE_LIMIT:
+            low, high = (int(first), int(last)) if digits else (ord(first), ord(last))
+            values = range(low, high + (1 if high >= low else -1), step if high >= low else -step)
+            # A range is judged before it is built, and built no further than
+            # the limit: `{1..1000000000}` would exhaust memory or time, and
+            # len() of one past sys.maxsize raises; a slice of it never does.
+            if values[BRACE_LIMIT:]:
                 return None
-            if first.lstrip("-").isdigit():
-                low, high = int(first), int(last)
-                values = range(low, high + (1 if high >= low else -1), step if high >= low else -step)
-                parts = [str(value) for value in values]
-            else:
-                low, high = ord(first), ord(last)
-                values = range(low, high + (1 if high >= low else -1), step if high >= low else -step)
-                parts = [chr(value) for value in values]
-            if len(parts) > BRACE_LIMIT:
-                return None
+            parts = [str(value) if digits else chr(value) for value in values[:BRACE_LIMIT]]
         out: list[str] = []
         for part in parts:
             expanded = brace_alternatives(prefix + part + suffix)
@@ -985,12 +979,13 @@ def expand_braces(words: list[Word]) -> list[Word]:
                     text=text,
                     dynamic=word.dynamic,
                     quoted=word.quoted,
-                    bodies=word.bodies if index == 0 else [],
+                    # A substitution marks its word quoted, which never expands.
+                    bodies=[],
                     started=True,
                     first_dynamic=word.first_dynamic,
                     glob=any(char in text for char in "*?["),
                     glob_leading=text[:1] in ("*", "?", "["),
-                    hazards=word.hazards if index == 0 else [],
+                    hazards=[] if index else word.hazards,
                 )
             )
     return out
@@ -1000,9 +995,9 @@ class Analyzer:
     def __init__(
         self,
         base_cwd: str | None,
-        read_config: bool = True,
-        paired_changes: Sequence[Any] = (),
-        tolerate_detection: bool = False,
+        read_config: bool,
+        paired_changes: Sequence[Any],
+        tolerate_detection: bool,
     ) -> None:
         self.base_cwd = base_cwd
         # The shell-expansion rule on trial ("warn") must not stop a call by
@@ -1060,11 +1055,10 @@ class Analyzer:
             for kind, fragment in word.hazards:
                 if kind == "error":
                     raise DetectionError(fragment)
-                if kind in ("substitution", "backticks") and text == fragment:
-                    continue
-                found = Expansion(program, flag, kind, fragment, word.quoted)
-                if found not in self.expansions:
-                    self.expansions.append(found)
+                if kind not in ("substitution", "backticks") or text != fragment:
+                    found = Expansion(program, flag, kind, fragment, word.quoted)
+                    if found not in self.expansions:
+                        self.expansions.append(found)
 
         self.detect(step)
 

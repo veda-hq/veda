@@ -50,6 +50,18 @@ def globs(text):
     # Each word: its text, whether it globs, starts with a glob, or expands braces.
     return [(w.text, w.glob, w.glob_leading, w.braces) for c in g.parse(text) for w in c.words]
 
+def braced(text):
+    # The first command's words after brace expansion: text, computed,
+    # started, first computed character, glob, leading glob, bodies, hazards.
+    return [
+        (w.text, w.dynamic, w.started, w.first_dynamic, w.glob, w.glob_leading, w.bodies, w.hazards)
+        for w in g.expand_braces(g.parse(text)[0].words)
+    ]
+
+def expansions(command):
+    # What the shell-expansion rule finds, as (program, flag, kind, fragment, quoted).
+    return [tuple(vars(e).values()) for e in g.analyse(command, "/", read_config=False)[1]]
+
 def commands(text):
     # Each command: its words, redirect, input and herestring targets,
     # heredoc bodies, expanded bodies, depth, operator before it, and the
@@ -71,7 +83,7 @@ def commands(text):
 
 out = []
 for snippet in json.loads(sys.argv[2]):
-    scope = {"g": g, "words": words, "globs": globs, "commands": commands}
+    scope = {"g": g, "words": words, "globs": globs, "braced": braced, "expansions": expansions, "commands": commands}
     try:
         exec(snippet, scope)
         out.append(repr(scope.get("result")))
@@ -1038,6 +1050,9 @@ class BraceExpansion(Direct):
                 "{c..a}": ["c", "b", "a"],
                 "{1..a}": None,
                 "{1..3..0}": None,
+                # A later group that cannot expand refuses the whole word.
+                "{a,b}{1..a}": None,
+                "{1..2}x{1..3..0}": None,
             },
         )
 
@@ -1045,3 +1060,122 @@ class BraceExpansion(Direct):
         cases = ["{1..256}", "{0..255}", "{1..512..2}", "{1..257}", "{1..513..2}", "{a,b}" * 8, "{a,b}" * 9]
         got = self.run_snippets(*(f"result = len(g.brace_alternatives({case!r}) or [])" for case in cases))
         self.assertEqual(got, ["256", "256", "256", "0", "0", "256", "0"])
+
+    def test_a_sequence_of_more_than_256_words_is_refused_however_it_runs(self) -> None:
+        # Past sys.maxsize too, where a range's len() raises.
+        huge = "99999999999999999999"
+        cases = ["{256..1}", "{1..255}", "{257..1}", "{1..1000000000}", f"{{1..{huge}}}", f"{{-{huge}..{huge}..3}}"]
+        got = self.run_snippets(*(f"result = len(g.brace_alternatives({case!r}) or [])" for case in cases))
+        self.assertEqual(got, ["256", "255", "0", "0", "0", "0"])
+
+    def test_sequence_bounds_and_steps(self) -> None:
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "{1..1}": ["1"],
+                "{a..a}": ["a"],
+                "{9..1..2}": ["9", "7", "5", "3", "1"],
+                "{c..a..2}": ["c", "a"],
+                "{a..e..2}": ["a", "c", "e"],
+                "{A..C}": ["A", "B", "C"],
+                "{1..10..3}": ["1", "4", "7", "10"],
+                "{10..1..3}": ["10", "7", "4", "1"],
+                "{-3..-1}": ["-3", "-2", "-1"],
+                "{3..-1..2}": ["3", "1", "-1"],
+                "{a..1}": None,
+            },
+        )
+
+
+class BracedWords(Direct):
+    """``expand_braces`` turns a brace word into the words bash makes of it."""
+
+    def test_a_list_becomes_its_words(self) -> None:
+        word = ("{a,b}", False, True, None, False, False, [], [])
+        self.returns(
+            "braced",
+            {
+                "echo {a,b}": [
+                    ("echo", False, True, None, False, False, [], []),
+                    ("a", False, True, None, False, False, [], []),
+                    ("b", False, True, None, False, False, [], []),
+                ],
+                # A quoted brace expands nothing; a later word still does.
+                "echo '{'a,b} {c,d}": [
+                    ("echo", False, True, None, False, False, [], []),
+                    word,
+                    ("c", False, True, None, False, False, [], []),
+                    ("d", False, True, None, False, False, [], []),
+                ],
+            },
+        )
+
+    def test_only_the_first_word_keeps_the_hazards(self) -> None:
+        self.returns(
+            "braced",
+            {
+                "echo {a,b}!x": [
+                    ("echo", False, True, None, False, False, [], []),
+                    ("a!x", False, True, None, False, False, [], [("history", "!x")]),
+                    ("b!x", False, True, None, False, False, [], []),
+                ],
+            },
+        )
+
+    def test_each_word_globs_by_its_own_text(self) -> None:
+        self.returns(
+            "braced",
+            {
+                "echo {*a,b} {?a,[b} {a,b*}": [
+                    ("echo", False, True, None, False, False, [], []),
+                    ("*a", False, True, None, True, True, [], []),
+                    ("b", False, True, None, False, False, [], []),
+                    ("?a", False, True, None, True, True, [], []),
+                    ("[b", False, True, None, True, True, [], []),
+                    ("a", False, True, None, False, False, [], []),
+                    ("b*", False, True, None, True, False, [], []),
+                ],
+            },
+        )
+
+    def test_a_word_this_reader_cannot_expand_is_computed(self) -> None:
+        echo = ("echo", False, True, None, False, False, [], [])
+        self.returns(
+            "braced",
+            {
+                "echo {a,'b'} {c,d}": [
+                    echo,
+                    ("{a,b}", True, True, 0, False, False, [], []),
+                    ("c", False, True, None, False, False, [], []),
+                    ("d", False, True, None, False, False, [], []),
+                ],
+                "echo {1..300}": [echo, ("{1..300}", True, True, 0, False, False, [], [])],
+                "echo {a,b}$(x)": [echo, ("{a,b}$(x)", True, True, 0, False, False, ["x"], [("substitution", "$(x)")])],
+                "echo $x{a,b}": [echo, ("$x{a,b}", True, True, 0, False, False, [], [])],
+                # An assignment's braces stay as they are.
+                "echo x={a,b}": [echo, ("x={a,b}", False, True, None, True, False, [], [])],
+            },
+        )
+
+
+class MessageExpansions(Direct):
+    """What the shell-expansion rule notes in a message value."""
+
+    def test_a_value_that_is_wholly_one_substitution_loses_nothing(self) -> None:
+        self.returns("expansions", {'git commit -m "$(b)"': [], 'git commit -m "`b`"': []})
+
+    def test_a_substitution_inside_other_text_is_noted_once(self) -> None:
+        self.returns(
+            "expansions",
+            {
+                'git commit -m " $(b)"': [("git commit", "-m", "substitution", "$(b)", True)],
+                'git commit -m "x$(b)"': [("git commit", "-m", "substitution", "$(b)", True)],
+                'git commit -m "x`b`"': [("git commit", "-m", "backticks", "`b`", True)],
+                'git commit -m "!x"': [("git commit", "-m", "history", "!x", True)],
+                'git commit -m "a!x" -m "a!x"': [("git commit", "-m", "history", "!x", True)],
+                'git commit -m "$(a)$(b)"': [
+                    ("git commit", "-m", "substitution", "$(a)", True),
+                    ("git commit", "-m", "substitution", "$(b)", True),
+                ],
+            },
+        )

@@ -1,0 +1,23 @@
+{
+ "slice": 510,
+ "module": "bash_guard",
+ "first": 979,
+ "last": 1170,
+ "expect": [
+  {
+   "text": "prefix += [a for opt, val in call.overrides if opt == \"-c\" for a in (opt, val)]",
+   "operator": "ReplaceComparisonOperator_Eq_GtE",
+   "nth": 1
+  },
+  {
+   "text": "capture_output=True, text=True, timeout=10,",
+   "operator": "NumberReplacer",
+   "nth": 1
+  },
+  {
+   "text": "capture_output=True, text=True, timeout=10,",
+   "operator": "NumberReplacer",
+   "nth": 2
+  }
+ ]
+}

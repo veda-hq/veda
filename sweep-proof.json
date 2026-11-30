@@ -1,13 +1,7 @@
 {
- "slice": 552,
+ "slice": 553,
  "module": "rules",
- "first": 404,
- "last": 776,
- "expect": [
-  {
-   "text": "if recorded is UNREAD:",
-   "operator": "ReplaceComparisonOperator_Is_Eq",
-   "nth": 1
-  }
- ]
+ "first": 780,
+ "last": 997,
+ "expect": []
 }

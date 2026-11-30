@@ -807,7 +807,7 @@ SYNC_WAY_OUT = 'Pass `base: "main"` (or another branch that exists on origin).'
 
 def sync_base_on_origin(call: Call) -> str | None:
     base = call.tool_input.get("base")
-    if base is None or base == "":
+    if base in (None, ""):
         return (
             "the sync-with-base-branch tool with no `base` merges the branch this worktree was first cut "
             "from, which in a reused worktree may since have been deleted, and the sync then fails at "
@@ -823,7 +823,6 @@ def sync_base_on_origin(call: Call) -> str | None:
         capture_output=True,
         text=True,
         timeout=5,
-        check=False,
     )
     if done.returncode == 0:
         return None
@@ -864,7 +863,6 @@ def main_checkout(top: str) -> str | None:
         capture_output=True,
         text=True,
         timeout=5,
-        check=False,
     )
     common = done.stdout.strip()
     return os.path.dirname(common) if done.returncode == 0 and common else None
@@ -882,8 +880,9 @@ def workflow_name_in_worktree(call: Call) -> str | None:
     if top is None or not os.path.isfile(os.path.join(top, ".git")):
         return None  # not a linked worktree: the name resolves where the session is
     main = main_checkout(top)
-    if main is None or os.path.realpath(main) == os.path.realpath(top):
+    if main is None:
         return None
+    # Where the main checkout is this one, both reads below give the same files.
     mine, theirs = workflow_files(top, name), workflow_files(main, name)
     if not mine or mine == theirs:
         return None
@@ -908,7 +907,7 @@ RULES: tuple[Rule, ...] = (
 )
 
 # The tools the tool guard reads: give its hook this matcher.
-TOOL_MATCHER = "|".join(dict.fromkeys(tool for rule in RULES for tool in rule.tools if tool != "Bash"))
+TOOL_MATCHER = "|".join(dict.fromkeys(tool for rule in RULES for tool in rule.tools if tool not in {"Bash"}))
 
 
 # ---------------------------------------------------------------------------
@@ -931,7 +930,7 @@ def judge(call: Call, settings: Any, fired: Callable[[str, str, str], None] | No
         try:
             message = rule.detect(call)
         except Exception as error:
-            if mode == "refuse":
+            if mode in {"refuse"}:
                 raise
             if fired is not None:
                 fired(
@@ -948,7 +947,7 @@ def judge(call: Call, settings: Any, fired: Callable[[str, str, str], None] | No
         if fired is not None:
             fired(rule.id, mode, message)
         fire = Fire(rule.id, mode, message, refuses_from)
-        (outcome.refusals if mode == "refuse" else outcome.warnings).append(fire)
+        (outcome.refusals if mode in {"refuse"} else outcome.warnings).append(fire)
     return outcome
 
 

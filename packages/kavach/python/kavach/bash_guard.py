@@ -908,8 +908,13 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
         # Collect global options WITHOUT judging them: everything here is only
         # relevant if this invocation is one the caller inspects, so an
         # unresolvable path on `git -C $D status` must not be blocked.
-        j, raw_cds, raw_git_dir, raw_work_tree, overrides = i + 1, [], None, None, []
-        while j < len(tokens) and tokens[j].startswith("-"):
+        raw_cds, raw_git_dir, raw_work_tree, overrides, value_at = [], None, None, [], None
+        for j in itertools.count(i + 1):
+            if j == value_at:
+                # The value the option before took, whatever it looks like.
+                continue
+            if j >= len(tokens) or not tokens[j].startswith("-"):
+                break
             opt, val = tokens[j], None
             if "=" in opt:
                 opt, val = opt.split("=", 1)
@@ -918,9 +923,7 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                 # `git --attr-source && git commit` must still see the commit.
                 if val is None and j + 1 < len(tokens) and tokens[j + 1] not in SEPARATORS:
                     val = tokens[j + 1]
-                    j += 2
-                else:
-                    j += 1
+                    value_at = j + 1
                 if val is not None:
                     if opt == "-C":
                         # Cumulative: verified that `git -C outer -C inner` lands
@@ -932,18 +935,20 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                         raw_work_tree = val
                     elif opt in ("-c", "--config-env"):
                         overrides.append((opt, val))
-            else:
-                j += 1
         if j < len(tokens) and tokens[j] in wanted:
-            args, k = [], j + 1
-            while k < len(tokens) and tokens[k] not in SEPARATORS:
+            args, target = [], None
+            for k in itertools.count(j + 1):
+                if k == target:
+                    # A redirection's file, whatever it looks like.
+                    continue
+                if k >= len(tokens) or tokens[k] in SEPARATORS:
+                    break
                 if is_redirect(tokens[k]):
                     # `> log`, `>&1`, `2>&1`: the shell's, not git's — and read
                     # as a pathspec it would narrow the commit check to nothing.
-                    k += 2
+                    target = k + 1
                     continue
                 args.append(tokens[k])
-                k += 1
             inv_cwd = cwd
             for raw_cd in raw_cds:
                 inv_cwd = step_dir(raw_cd, inv_cwd)

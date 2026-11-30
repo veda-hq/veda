@@ -62,6 +62,34 @@ def expansions(command):
     # What the shell-expansion rule finds, as (program, flag, kind, fragment, quoted).
     return [tuple(vars(e).values()) for e in g.analyse(command, "/", read_config=False)[1]]
 
+def with_env(env, run):
+    # run() with these variables added to the environment, then put back.
+    import os
+    saved = dict(os.environ)
+    os.environ.update(dict(env or ()))
+    try:
+        return run()
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+def refused(text, env=None):
+    # check()'s reason for the command run from /w, git config unread.
+    return with_env(env, lambda: g.check(text, "/w", read_config=False))
+
+def scoped(text, env=None):
+    # What a script leaves in its caller's scope: its directory, injected
+    # variables, `set -a`, dropped variables; or its refusal.
+    def run():
+        analyzer = g.Analyzer("/w", read_config=False, paired_changes=(), tolerate_detection=False)
+        scope = g.Scope(cwd="/w")
+        try:
+            analyzer.script(text, "/w", 0, scope)
+        except g.Blocked as error:
+            return "blocked: " + str(error)
+        return (scope.cwd, sorted(scope.env_injected), scope.allexport, sorted(scope.env_dropped))
+    return with_env(env, run)
+
 def commands(text):
     # Each command: its words, redirect, input and herestring targets,
     # heredoc bodies, expanded bodies, depth, operator before it, and the
@@ -83,7 +111,10 @@ def commands(text):
 
 out = []
 for snippet in json.loads(sys.argv[2]):
-    scope = {"g": g, "words": words, "globs": globs, "braced": braced, "expansions": expansions, "commands": commands}
+    scope = {
+        "g": g, "words": words, "globs": globs, "braced": braced, "expansions": expansions,
+        "commands": commands, "refused": refused, "scoped": scoped,
+    }
     try:
         exec(snippet, scope)
         out.append(repr(scope.get("result")))
@@ -1177,5 +1208,308 @@ class MessageExpansions(Direct):
                     ("git commit", "-m", "substitution", "$(a)", True),
                     ("git commit", "-m", "substitution", "$(b)", True),
                 ],
+            },
+        )
+
+
+FORCE = (
+    "'git push --force' is forbidden.\nNever rewrite a pushed branch. To refresh it against main, merge instead:\n"
+    "  git fetch origin main && git merge origin/main\nthen resolve any conflicts, commit, and `git push` normally.\n"
+    "If a history rewrite is genuinely unavoidable, stop and ask the user to run it."
+)
+HOOKS = " Hooks auto-validate every commit and push; fix what they report instead of bypassing them."
+COMPUTED = " is computed at run time and its arguments run git or override hooks or pushes." + HOOKS
+TOO_DEEP = "nested shell programs too deep to verify"
+LOST = (
+    "'GIT_DIR' is set for this guard, and the command runs git without it, so git would read a repository or "
+    "configuration the guard did not check." + HOOKS
+)
+
+
+def nested_heredocs(depth: int) -> str:
+    """`cat <<E1` whose body runs `$(cat <<E2 …)`, ``depth`` deep."""
+    body = "true"
+    for n in range(1, depth + 1):
+        body = f"cat <<E{n}\n$({body}\n)\nE{n}"
+    return body
+
+
+class Scripts(Direct):
+    """``Analyzer.script``: an unparseable script, subshell directories, and
+    the programs a command runs."""
+
+    def test_an_unparseable_script_is_refused_only_when_it_runs_git(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo 'x": None,
+                "git push 'x": "the command cannot be parsed (unterminated single quote) and runs git or mentions a hook or push override",
+                "echo --force 'x": "the command cannot be parsed (unterminated single quote) and runs git or mentions a hook or push override",
+            },
+        )
+
+    def test_a_subshell_restores_the_directory_it_started_in(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "cd /a": ("/a", [], False, []),
+                "(cd /a) ; cd b": ("/w/b", [], False, []),
+                "(cd /a ; (cd /b) ; cd c) ; cd d": ("/w/d", [], False, []),
+                "((cd /a) ; cd b) ; cd c": ("/w/c", [], False, []),
+                "cd /a ; ( ( cd /b ) ) ; cd c": ("/a/c", [], False, []),
+                "( cd /a ; ( cd /b ) ; cd c )": ("/a/c", [], False, []),
+                "(true ; (cd /q ; (cd /r) ; true))": ("/q", [], False, []),
+                "(true ; ((cd /q) ; true))": ("/w", [], False, []),
+                # Nothing after the last subshell restores it.
+                "(cd /a ; (cd /b ; (cd /c)))": ("/c", [], False, []),
+                "cd $X ; cd b": ("\0unresolved", [], False, []),
+                "cd": ("/w", [], False, []),
+                "cd /a b": ("/a", [], False, []),
+            },
+        )
+
+    def test_the_programs_a_command_runs_are_read(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo $(git push --force)": FORCE,
+                "echo x > $(git push --force)": FORCE,
+                "cat < $(git push --force)": FORCE,
+                "cat <<< $(git push --force)": FORCE,
+                "cat <<E\n$(git push --force)\nE": FORCE,
+            },
+        )
+
+    def test_each_nested_program_counts_towards_the_limit(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo " + "$(echo " * 6 + "true" + ")" * 6: None,
+                "echo " + "$(echo " * 7 + "true" + ")" * 7: TOO_DEEP,
+                "cat <<E\n" + "$(echo " * 6 + "true" + ")" * 6 + "\nE": None,
+                "cat <<E\n" + "$(echo " * 7 + "true" + ")" * 7 + "\nE": TOO_DEEP,
+                nested_heredocs(6): None,
+                nested_heredocs(7): TOO_DEEP,
+                "eval " * 6 + "true": None,
+                "eval " * 7 + "true": TOO_DEEP,
+            },
+        )
+
+    def test_a_redirect_into_git_config_or_hooks_is_refused(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo x > .git/config": "writing '.git/config' directly can disable the repository hooks." + HOOKS,
+                "echo x > .git/hooks/pre-commit": "writing '.git/hooks/pre-commit' directly can disable the repository hooks." + HOOKS,
+                "echo x > $X": None,
+                "echo x > out": None,
+            },
+        )
+
+
+class CommandPrefixes(Direct):
+    """Assignments, wrappers, `function` and `coproc` before the command."""
+
+    def test_wrappers_and_assignments_are_read_past(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "env nice git push --force": FORCE,
+                "env FOO=1 git push --force": FORCE,
+                "FOO=1 BAR=2 env nice FOO=3 git push --force": FORCE,
+                "/usr/bin/env git push --force": FORCE,
+                "env -C $D git push --force": FORCE,
+                "env -C /a git status": None,
+                "A=1 " * 300: None,
+            },
+        )
+
+    def test_function_and_coproc(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "function f { git push --force; }": FORCE,
+                "function f git push --force": FORCE,
+                "function": None,
+                "git function x": None,
+                "coproc git push --force": FORCE,
+                "coproc { git push --force; }": FORCE,
+                "coproc NAME { git push --force; }": FORCE,
+                "A=1 coproc NAME { git push --force; }": FORCE,
+                "A=1 B=2 coproc NAME { git push --force; }": FORCE,
+                # `coproc NAME cmd` runs NAME; a NAME is skipped only before a group.
+                "coproc NAME git push --force": None,
+                "{ coproc NAME git push --force": None,
+                "coproc '(' git push --force": None,
+                "coproc NAME '(' git push --force": None,
+                "cat x y": None,
+            },
+        )
+
+    def test_a_computed_command_whose_arguments_run_git_is_refused(self) -> None:
+        self.returns(
+            "refused",
+            {
+                '$"coproc" git status': "'coproc'" + COMPUTED,
+                '$"function" git status': "'function'" + COMPUTED,
+                "$D/env git status": "'$D/env'" + COMPUTED,
+                "$X push --force": "'$X'" + COMPUTED,
+                "$X --no-ver": "'$X'" + COMPUTED,
+                "$X git": "'$X'" + COMPUTED,
+                "$X a git": "'$X'" + COMPUTED,
+                "$(echo git) status": None,
+                "$X status": None,
+            },
+        )
+
+
+class GitVariables(Direct):
+    """How assignments, `export`, `unset` and their kin carry git's
+    configuration variables to later commands."""
+
+    def test_an_assignment_alone_is_exported_only_when_it_already_is(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "set -a ; GIT_DIR=x": ("/w", ["GIT_DIR"], True, []),
+                "GIT_DIR=x": ("/w", [], False, []),
+                ("GIT_DIR=x", (("GIT_DIR", "/h"),)): ("/w", ["GIT_DIR"], False, []),
+                "export GIT_DIR=x ; GIT_DIR=y": ("/w", ["GIT_DIR"], False, []),
+            },
+        )
+
+    def test_export_and_export_n(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "export GIT_DIR ; export GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "export FOO GIT_WORK_TREE=1 9x": ("/w", ["GIT_WORK_TREE"], False, []),
+                "export -n GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "export -an GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                # The command's own word is no name, even one that starts like one.
+                "GIT_DIR/export x": ("/w", [], False, []),
+                "export -n $X GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "export GIT_DIR ; export -n GIT_DIR ; export -n GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                # Only `export` takes -n; any other declaration reads as an export.
+                "local -n GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "declare -n GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "typeset GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "readonly GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+            },
+        )
+
+    def test_unset(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "unset GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "unset GIT_DIR GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "unset FOO GIT_CONFIG_COUNT": ("/w", [], False, ["GIT_CONFIG_COUNT"]),
+                "unset $X": ("/w", [], False, ["*"]),
+                "unset $X $Y": ("/w", [], False, ["*"]),
+                "xargs GIT_DIR": ("/w", [], False, []),
+            },
+        )
+
+    def test_an_injected_variable_reaches_nested_programs(self) -> None:
+        injected = "'GIT_CONFIG_COUNT' was set earlier in this command and injects git configuration through the environment." + HOOKS
+        self.returns(
+            "refused",
+            {
+                "GIT_DIR=x git status": "'GIT_DIR' injects git configuration or repository selection through the environment, which this guard cannot verify." + HOOKS,
+                "GIT_DIR=x ls": None,
+                "GIT_CONFIG_COUNT=1 bash -c 'git status'": injected,
+                # The variable the nested program inherited comes first.
+                "GIT_CONFIG_COUNT=1 bash -c 'export GIT_DIR ; git status'": injected,
+            },
+        )
+
+    def test_a_hook_selector_dropped_for_a_program_that_runs_git(self) -> None:
+        hook = (("GIT_DIR", "/h"),)
+        self.returns(
+            "refused",
+            {
+                ("env -u GIT_DIR bash -c 'git status'", hook): LOST,
+                ("unset GIT_DIR ; env -u GIT_DIR bash -c 'git status'", hook): LOST,
+                ("env -u GIT_DIR bash -c x", hook): None,
+                ("env -u GIT_DIR ls", hook): None,
+            },
+        )
+
+
+class CommandKinds(Direct):
+    def test_eval(self) -> None:
+        self.returns(
+            "refused",
+            {"eval $x": "eval of a computed string cannot be verified", "eval x $y": "eval of a computed string cannot be verified"},
+        )
+
+    def test_an_inline_interpreter_program_is_read_for_the_telltale_words(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "python3 -c 'x --force'": "an inline python3 program mentions a hook or push override." + HOOKS,
+                "python3.12 -c 'x --force'": "an inline python3.12 program mentions a hook or push override." + HOOKS,
+                "python3 --no-verify": "an inline python3 program mentions a hook or push override." + HOOKS,
+                "ruby -e x --no-verify": "an inline ruby program mentions a hook or push override." + HOOKS,
+                # The program's own path is not its text.
+                "/x/--force/python3 -c x": None,
+                "yes git push --force": None,
+                "zip git push --force": None,
+            },
+        )
+
+    def test_a_writer_on_git_config_or_hooks_is_refused(self) -> None:
+        def on(name: str, target: str) -> str:
+            return f"'{name}' on '{target}' can disable the repository hooks." + HOOKS
+
+        self.returns(
+            "refused",
+            {
+                "tee .git/config": on("tee", ".git/config"),
+                "mv x .git/config": on("mv", ".git/config"),
+                "dd of=.git/config": on("dd", "of=.git/config"),
+                "ln -s x .git/hooks/pre-push": on("ln", ".git/hooks/pre-push"),
+                "tee out.txt": None,
+                "tee $X": None,
+                # The writer's own path is not a target.
+                "./.git/hooks/tee x": None,
+                # sed writes only in place.
+                "sed -i s/a/b/ .git/config": on("sed", ".git/config"),
+                "sed -i s/a/b/ .git/config x": on("sed", ".git/config"),
+                "sed --in-place s/a/b/ .git/config": on("sed", ".git/config"),
+                "sed -e s/a/b/ -i .git/config": on("sed", ".git/config"),
+                "sed s/a/b/ .git/config": None,
+                # Nor is sed's own path its option.
+                "-i/sed s/a/b/ .git/config": None,
+                "--in-place/sed s/a/b/ .git/config": None,
+                # cp, ln and install write only their destination.
+                "cp .git/config out": None,
+                "cp out .git/config": on("cp", ".git/config"),
+                "cp -t .git/hooks x": on("cp", ".git/hooks"),
+                "cp x -t .git/hooks y": on("cp", ".git/hooks"),
+            },
+        )
+
+    def test_a_closing_word_ends_its_compound_and_find_runs_its_exec(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "if true; then git push --force; fi": FORCE,
+                "for x in a b; do git push --force; done": FORCE,
+                "for x in a b; do true; done": None,
+                "if true; then true; fi": None,
+                "find . -exec git push --force ';'": FORCE,
+                "find . -name x": None,
+            },
+        )
+
+    def test_only_gh_is_read_as_gh(self) -> None:
+        self.returns(
+            "expansions",
+            {
+                'gh pr create --body "a`b`"': [("gh pr create", "--body", "backticks", "`b`", True)],
+                'ls pr create --body "a`b`"': [],
+                'cat pr create --body "a`b`"': [],
             },
         )

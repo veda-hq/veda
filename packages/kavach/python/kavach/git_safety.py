@@ -1085,15 +1085,15 @@ class Analyzer:
             cwd=cwd,
             env_injected=frozenset({self.inherited}) if self.inherited else frozenset(),
         )
+        # The directory each open subshell started in, outermost first:
+        # entering one saves it, leaving it restores it. No loop, so no
+        # mutant spins here forever.
         stack: list[str | None] = []
-        last_depth = 0
         for command in commands:
-            while command.depth > last_depth:
-                stack.append(scope.cwd)
-                last_depth += 1
-            while command.depth < last_depth:
-                scope.cwd = stack.pop() if stack else scope.cwd
-                last_depth -= 1
+            if stack[command.depth :]:
+                scope.cwd = stack[command.depth]
+            del stack[command.depth :]
+            stack.extend([scope.cwd] * (command.depth - len(stack)))
             self.command(command, scope, depth)
 
     # -- one command -----------------------------------------------------------
@@ -1135,31 +1135,7 @@ class Analyzer:
         chdirs: list[Word] = []
         # Variables `env -u NAME` or `env -i` ("*") take from the command.
         drops: list[str] = []
-        # Leading NAME=value words, then wrappers and their own options.
-        index = 0
-        while index < len(words):
-            word = words[index]
-            assigned = word.is_assignment()
-            if assigned is not None:
-                assignments.append(assigned)
-                index += 1
-                continue
-            name = os.path.basename(word.text) if not word.dynamic else word.text
-            # Quoting a wrapper's name does not stop bash running it:
-            # `'env' git push --force` is env running git.
-            if name in WRAPPERS:
-                index = self.skip_wrapper(words, index, assignments, chdirs, drops)
-                continue
-            if name in ("coproc", "function") and not word.dynamic:
-                # `coproc [NAME] { …; }` and `function NAME { …; }` run the
-                # body that follows: a NAME is skipped only before a group,
-                # since `coproc NAME cmd` runs the simple command NAME.
-                index += 1
-                if name == "function" or (index + 1 < len(words) and words[index + 1].text in ("{", "(")):
-                    index += 1
-                continue
-            break
-        words = words[index:]
+        words = words[self.command_start(words, assignments, chdirs, drops) :]
         if chdirs:
             # `env -C DIR cmd` runs cmd in DIR: its git reads DIR's config.
             cwd = scope.cwd
@@ -1204,22 +1180,22 @@ class Analyzer:
             # other declaration of a git-configuration name is read as an
             # export, which fails closed for `local` and plain `declare`.
             unexport = name == "export" and any(
-                not word.dynamic and re.fullmatch(r"-[a-z]*n[a-z]*", word.text) for word in words[1:]
+                not word.dynamic and re.fullmatch(r"-[a-z]*n[a-z]*", word.text) for word in words
             )
-            for word in words[1:]:
-                match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", word.text)
-                if match and GIT_ENV_INJECTION.match(match.group(1)):
+            for word in words[1:]:  # the command's own word can start with a name: `GIT_DIR/export`
+                match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", word.text)
+                if match and GIT_ENV_INJECTION.match(match.group()):
                     if unexport:
-                        scope.env_injected = scope.env_injected - {match.group(1)}
-                        scope.env_dropped = scope.env_dropped | {match.group(1)}
+                        scope.env_injected = scope.env_injected - {match.group()}
+                        scope.env_dropped = scope.env_dropped | {match.group()}
                     else:
-                        scope.env_injected = scope.env_injected | {match.group(1)}
+                        scope.env_injected = scope.env_injected | {match.group()}
             return
         if name == "unset":
             # `unset NAME` takes the variable from every later command (`-f`
             # is read the same way, as bash_guard.py does). A computed
             # name may be any variable.
-            for word in words[1:]:
+            for word in words:  # `unset` itself is no variable
                 if word.dynamic:
                     scope.env_dropped = scope.env_dropped | {"*"}
                 elif GIT_ENV_INJECTION.match(word.text):
@@ -1228,7 +1204,7 @@ class Analyzer:
         if name == "set":
             self.set_options(words[1:], scope)
             return
-        if name == "cd" and len(words) > 1:
+        if name == "cd" and words[1:]:
             scope.cwd = self.resolve_dir(words[1], scope.cwd, strict=False)
             return
         if name in CONTROL_WORDS:
@@ -1240,7 +1216,7 @@ class Analyzer:
             self.source(command, words, scope, depth)
             return
         if name == "eval":
-            if any(word.dynamic for word in words[1:]):
+            if any(word.dynamic for word in words):
                 raise Blocked("eval of a computed string cannot be verified")
             self.script(" ".join(word.text for word in words[1:]), scope.cwd, depth + 1, scope)
             return
@@ -1264,6 +1240,40 @@ class Analyzer:
             self.git(words, scope, depth)
         elif name == "gh":
             self.detect(lambda: self.gh(words))
+
+    def command_start(self, words: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]) -> int:
+        """The index of the command a simple command runs, past leading
+        NAME=value words, then wrappers and their own options. It is handed
+        back by `return`, so no mutant can make the loop stand on a word."""
+
+        index = 0
+        while index < len(words):
+            word = words[index]
+            assigned = word.is_assignment()
+            if assigned is not None:
+                assignments.append(assigned)
+                index += 1
+                continue
+            name = os.path.basename(word.text) if not word.dynamic else word.text
+            # Quoting a wrapper's name does not stop bash running it:
+            # `'env' git push --force` is env running git.
+            if name in WRAPPERS:
+                index = self.skip_wrapper(words, index, assignments, chdirs, drops)
+                continue
+            if name == "function" and not word.dynamic:
+                # `function NAME { …; }` runs the body after its NAME.
+                index += 2
+                continue
+            if name == "coproc" and not word.dynamic:
+                # `coproc [NAME] { …; }` runs the body that follows: a NAME is
+                # skipped only before a group, since `coproc NAME cmd` runs
+                # the simple command NAME.
+                index += 1
+                if [later.text for later in words[index:]][1:2] in (["{"], ["("]):
+                    index += 1
+                continue
+            return index
+        return index
 
     @staticmethod
     def written_operands(name: str, operands: list[Word]) -> list[Word]:

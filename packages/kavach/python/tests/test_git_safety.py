@@ -1050,6 +1050,9 @@ class BraceExpansion(Direct):
                 "{c..a}": ["c", "b", "a"],
                 "{1..a}": None,
                 "{1..3..0}": None,
+                # A later group that cannot expand refuses the whole word.
+                "{a,b}{1..a}": None,
+                "{1..2}x{1..3..0}": None,
             },
         )
 

@@ -46,6 +46,10 @@ def words(text):
         for w in c.words
     ]
 
+def globs(text):
+    # Each word: its text, whether it globs, starts with a glob, or expands braces.
+    return [(w.text, w.glob, w.glob_leading, w.braces) for c in g.parse(text) for w in c.words]
+
 def commands(text):
     # Each command: its words, redirect, input and herestring targets,
     # heredoc bodies, expanded bodies, depth, operator before it, and the
@@ -67,7 +71,7 @@ def commands(text):
 
 out = []
 for snippet in json.loads(sys.argv[2]):
-    scope = {"g": g, "words": words, "commands": commands}
+    scope = {"g": g, "words": words, "globs": globs, "commands": commands}
     try:
         exec(snippet, scope)
         out.append(repr(scope.get("result")))
@@ -527,5 +531,249 @@ class LexedCommands(Direct):
                 "a ;\n b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "\n", None)],
                 "a\nb": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "\n", None)],
                 "(a) && b": [(["a"], [], [], [], [], [], 1, "(", None), (["b"], [], [], [], [], [], 0, "&&", None)],
+            },
+        )
+
+
+def cmd(
+    words: list[str],
+    *,
+    redirects: tuple[str, ...] = (),
+    inputs: tuple[str, ...] = (),
+    herestrings: tuple[str, ...] = (),
+    heredocs: tuple[str, ...] = (),
+    expanded: tuple[str, ...] = (),
+    depth: int = 0,
+    follows: str = "",
+) -> tuple:
+    """A command as `commands` gives it, with nothing piped into it."""
+    return (words, [*redirects], [*inputs], [*herestrings], [*heredocs], [*expanded], depth, follows, None)
+
+
+class HeredocBodiesRead(Direct):
+    """At a newline, the lexer reads each pending heredoc's body up to its
+    end marker's line, or to the text's end."""
+
+    def test_a_body_ends_at_its_marker_line(self) -> None:
+        self.returns(
+            "commands",
+            {
+                # Lines sorting before and after the marker are body.
+                "cat <<E\nAAA\nzzz\nE\nls": [cmd(["cat"], heredocs=("AAA\nzzz",)), cmd(["ls"], follows="\n")],
+                "cat <<EOF\nx\nEOF\nls": [cmd(["cat"], heredocs=("x",)), cmd(["ls"], follows="\n")],
+                "cat <<E\n\tE\nE": [cmd(["cat"], heredocs=("\tE",))],
+                "cat <<-E\n\tx\n\tE": [cmd(["cat"], heredocs=("x",))],
+                "cat <<A <<B\nA\nb\nB\nls": [cmd(["cat"], heredocs=("", "b")), cmd(["ls"], follows="\n")],
+                "cat <<''\n\nls": [cmd(["cat"], heredocs=("",)), cmd(["ls"], follows="\n")],
+                LONG + " <<E\nb\nE": [cmd([LONG], heredocs=("b",))],
+            },
+        )
+
+    def test_a_body_with_no_marker_runs_to_the_end(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "cat <<E\nx": [cmd(["cat"], heredocs=("x",))],
+                "cat <<E\n": [cmd(["cat"], heredocs=("",))],
+                "cat <<A\nA\n": [cmd(["cat"], heredocs=("",))],
+                "cat <<E": [cmd(["cat"], heredocs=("",))],
+                "cat <<A <<B": [cmd(["cat"], heredocs=("", ""))],
+            },
+        )
+
+    def test_a_body_is_read_at_the_newline_and_its_substitutions_expand(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "cat <<E; x\nbody\nE": [cmd(["cat"], heredocs=("body",)), cmd(["x"], follows=";")],
+                "cat <<E\n$(x)\n`y`\nE": [cmd(["cat"], heredocs=("$(x)\n`y`",), expanded=("x", "y"))],
+            },
+        )
+
+
+class Escapes(Direct):
+    """A backslash quotes the character after it; before a newline it joins
+    the lines."""
+
+    def test_a_backslash_quotes_the_next_character(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo a\\;b": [ECHO, ("a;b", False, True, 1, None, [], [])],
+                "a\\\tb": [("a\tb", False, True, 1, None, [], [])],
+                "\\$x": [("$x", False, True, 0, None, [], [])],
+                "ab\\cd\\ef": [("abcdef", False, True, 2, None, [], [])],
+            },
+        )
+
+    def test_a_backslash_newline_joins_the_lines(self) -> None:
+        self.returns(
+            "words",
+            {"ab\\\ncd": [plain("abcd")], "echo \\\nx": [ECHO, plain("x")], "x\\\n\\\ny": [plain("xy")]},
+        )
+        self.returns("commands", {"a\\\nb": [cmd(["ab"])]})
+
+    def test_a_trailing_backslash_is_refused(self) -> None:
+        self.returns("words", {"a\\": "raised Blocked: trailing backslash", "abc\\": "raised Blocked: trailing backslash"})
+
+
+class Quotes(Direct):
+    def test_single_quotes(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo '' x": [ECHO, ("", False, True, 0, None, [], []), plain("x")],
+                "ab'cd'ef'gh'": [("abcdefgh", False, True, 2, None, [], [])],
+                "''''": [("", False, True, 0, None, [], [])],
+                "echo 'a": "raised Blocked: unterminated single quote",
+            },
+        )
+
+    def test_double_quotes(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo ""': [ECHO, ("", False, True, None, None, [], [])],
+                'echo "a"': [ECHO, ("a", False, True, 0, None, [], [])],
+                'echo "abc': "raised Blocked: unterminated double quote",
+                'echo "' + LONG: "raised Blocked: unterminated double quote",
+            },
+        )
+
+    def test_inside_double_quotes_a_backslash_escapes_only_five_characters(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo "a\\$b"': [ECHO, ("a$b", False, True, 0, None, [], [])],
+                'echo "ab\\"c"': [ECHO, ('ab"c', False, True, 0, None, [], [])],
+                'echo "\\\\"': [ECHO, ("\\", False, True, 0, None, [], [])],
+                'echo "a\\`b"': [ECHO, ("a`b", False, True, 0, None, [], [])],
+                'echo "a\\\nb"': [ECHO, ("ab", False, True, 0, None, [], [])],
+                'echo "abc\\$d\\\ne"': [ECHO, ("abc$de", False, True, 0, None, [], [])],
+                'echo "\\x"': [ECHO, ("\\x", False, True, 0, None, [], [])],
+                'echo "\\ x"': [ECHO, ("\\ x", False, True, 0, None, [], [])],
+            },
+        )
+
+    def test_a_backslash_before_a_bang_stays_and_stops_history(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo "x\\!y"': [ECHO, ("x\\!y", False, True, 0, None, [], [])],
+                'echo "\\!x"': [ECHO, ("\\!x", False, True, 0, None, [], [])],
+                'echo "A!b"': [ECHO, ("A!b", False, True, 0, None, [], [("history", "!b")])],
+            },
+        )
+
+
+class Comments(Direct):
+    def test_a_comment_starts_a_word_and_runs_to_its_newline(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "#x\nls": [cmd(["ls"], follows="\n")],
+                "ls # a\nb": [cmd(["ls"]), cmd(["b"], follows="\n")],
+                "ls #": [cmd(["ls"])],
+            },
+        )
+        self.returns("words", {"echo a#b": [ECHO, plain("a#b")], "'a'#b": [("a#b", False, True, 0, None, [], [])]})
+
+    def test_a_carriage_return_is_text(self) -> None:
+        self.returns("words", {"echo a\rb": [ECHO, plain("a\rb")]})
+
+
+class ProcessSubstitutions(Direct):
+    def test_a_process_substitution_is_a_computed_word_that_runs_its_body(self) -> None:
+        self.returns(
+            "words",
+            {
+                "x <(a)": [plain("x"), ("<(a)", True, False, 0, 0, ["a"], [])],
+                "xy <(a) >(b)": [plain("xy"), ("<(a)", True, False, 0, 0, ["a"], []), (">(b)", True, False, 0, 0, ["b"], [])],
+                "cat <(a b)": [plain("cat"), ("<(a b)", True, False, 0, 0, ["a b"], [])],
+                "cat <('x)')": [plain("cat"), ("<('x)')", True, False, 0, 0, ["'x)'"], [])],
+                "<(a)": [("<(a)", True, False, 0, 0, ["a"], [])],
+            },
+        )
+        # With a blank before the parenthesis it is a redirect and a subshell.
+        self.returns("commands", {"x < (a)": [cmd(["x"]), cmd([], inputs=("a",), depth=1, follows="(")]})
+
+
+class Redirects(Direct):
+    def test_a_digit_word_before_a_redirect_is_its_descriptor(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "2>err ls": [cmd(["ls"], redirects=("err",))],
+                "echo 12>x": [cmd(["echo"], redirects=("x",))],
+                "'2'>x ls": [cmd(["2", "ls"], redirects=("x",))],
+                "a2>x": [cmd(["a2"], redirects=("x",))],
+                "2 >x": [cmd(["2"], redirects=("x",))],
+            },
+        )
+
+    def test_each_redirect_names_what_it_reads_or_writes(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "ls <x": [cmd(["ls"], inputs=("x",))],
+                "ls <&3": [cmd(["ls"], inputs=("3",))],
+                "ls <<<x": [cmd(["ls"], herestrings=("x",))],
+                "ls &>>x": [cmd(["ls"], redirects=("x",))],
+                "ls >&2": [cmd(["ls"], redirects=("2",))],
+                "ls <>x": [cmd(["ls"], redirects=("x",))],
+                "ls >|x": [cmd(["ls"], redirects=("x",))],
+                "ls &>x": [cmd(["ls"], redirects=("x",))],
+                "ls >>x": [cmd(["ls"], redirects=("x",))],
+            },
+        )
+
+
+class Subshells(Direct):
+    def test_each_command_has_its_subshell_depth(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "((a) b) c": [cmd(["a"], depth=2, follows="("), cmd(["b"], depth=1, follows=")"), cmd(["c"], follows=")")],
+                "(((a) b) c) d": [
+                    cmd(["a"], depth=3, follows="("),
+                    cmd(["b"], depth=2, follows=")"),
+                    cmd(["c"], depth=1, follows=")"),
+                    cmd(["d"], follows=")"),
+                ],
+                "(((a))) b": [cmd(["a"], depth=3, follows="("), cmd(["b"], follows=")")],
+                "((a) ; b) c": [cmd(["a"], depth=2, follows="("), cmd(["b"], depth=1, follows=";"), cmd(["c"], follows=")")],
+                "((a) && b) || c": [cmd(["a"], depth=2, follows="("), cmd(["b"], depth=1, follows="&&"), cmd(["c"], follows="||")],
+                "(a) ; b": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows=";")],
+                "(a)& b": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows="&")],
+                "(a);; b": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows=";;")],
+                "(a)\nb": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows="\n")],
+                # A stray closer goes no lower than the top.
+                ") a": [cmd(["a"], follows=")")],
+            },
+        )
+
+
+class Globs(Direct):
+    def test_a_glob_or_brace_expansion_marks_its_word(self) -> None:
+        self.returns(
+            "globs",
+            {
+                "echo a* ?b [c] {a,b} ~a,b} x{y} {a, b} {1..3} {a {a,b": [
+                    ("echo", False, False, False),
+                    ("a*", True, False, False),
+                    ("?b", True, True, False),
+                    ("[c]", True, True, False),
+                    ("{a,b}", True, True, True),
+                    ("~a,b}", False, False, False),
+                    ("x{y}", False, False, False),
+                    ("{a,", False, False, False),
+                    ("b}", False, False, False),
+                    ("{1..3}", True, True, True),
+                    ("{a", False, False, False),
+                    ("{a,b", False, False, False),
+                ],
+                "*x x*": [("*x", True, True, False), ("x*", True, False, False)],
+                "echo }a{b,c}": [("echo", False, False, False), ("}a{b,c}", True, False, True)],
+                "echo {,a}": [("echo", False, False, False), ("{,a}", True, True, True)],
             },
         )

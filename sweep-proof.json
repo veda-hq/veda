@@ -1,0 +1,18 @@
+{
+ "slice": 544,
+ "module": "git_safety",
+ "first": 934,
+ "last": 1066,
+ "expect": [
+  {
+   "text": "if first.lstrip(\"-\").isdigit() != last.lstrip(\"-\").isdigit() or step == 0:",
+   "operator": "ReplaceComparisonOperator_NotEq_IsNot",
+   "nth": 1
+  },
+  {
+   "text": "if first.lstrip(\"-\").isdigit() != last.lstrip(\"-\").isdigit() or step == 0:",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 1
+  }
+ ]
+}

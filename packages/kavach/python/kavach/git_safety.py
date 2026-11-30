@@ -229,7 +229,7 @@ def substitutions_in(text: str) -> list[str]:
             index += 2
             continue
         if text.startswith("$((", index):
-            index += 3
+            index += len("$((")
             continue
         if text.startswith("$(", index):
             end = matching_close(text, index + 2, "(", ")")
@@ -237,13 +237,14 @@ def substitutions_in(text: str) -> list[str]:
             index = end
             continue
         if char == "`":
-            end = text.find("`", index + 1)
-            if end < 0:
+            found = re.compile(r"`([^`]*)`").match(text, index)
+            if found is None:
                 raise Blocked("unterminated backquote in a heredoc")
-            bodies.append(text[index + 1 : end])
-            index = end + 1
+            bodies.append(found.group(1))
+            index = found.end()
             continue
-        index += 1
+        # A step no mutant can make zero, which would loop forever.
+        index += len(char)
     return bodies
 
 
@@ -263,13 +264,13 @@ def matching_close(text: str, start: int, opener: str, closer: str) -> int:
         if char == "\n" and not quote and heredocs:
             index = skip_heredoc_bodies(text, index + 1, heredocs)
             continue
-        if quote == "'":
+        if quote.startswith("'"):
             if char == "'":
                 quote = ""
         elif char == "\\":
             index += 2
             continue
-        elif quote == '"':
+        elif quote.startswith('"'):
             if char == '"':
                 quote = ""
             elif char == "$" and text[index + 1 : index + 2] == "(":

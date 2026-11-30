@@ -984,6 +984,13 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
             skip_to = j + 1
 
 
+DANGER_REFUSALS = {
+    "--mirror": "BLOCKED: 'git push --mirror' force-updates and deletes remote refs.\n",
+    "--force-with-lease": "BLOCKED: 'git push --force-with-lease' is forbidden.\n",
+    "--force": "BLOCKED: 'git push --force' is forbidden.\n",
+}
+
+
 def check_push_args(args):
     positionals, skip_next = [], False
     for arg in args:
@@ -994,17 +1001,10 @@ def check_push_args(args):
             skip_next = True
             continue
         danger = is_dangerous_long(arg)
-        if danger == "--mirror":
-            block(
-                "BLOCKED: 'git push --mirror' force-updates and deletes remote "
-                "refs.\n" + FORCE_REMEDY
-            )
-        if danger == "--force-with-lease":
-            block("BLOCKED: 'git push --force-with-lease' is forbidden.\n" + FORCE_REMEDY)
-        if danger == "--force":
-            block("BLOCKED: 'git push --force' is forbidden.\n" + FORCE_REMEDY)
+        if danger:
+            block(DANGER_REFUSALS[danger] + FORCE_REMEDY)
         # Bundled short flags, e.g. -uf / -fu
-        if re.fullmatch(r"-[a-zA-Z]+", arg) and "f" in arg[1:]:
+        if re.fullmatch(r"-[a-zA-Z]+", arg) and "f" in arg:
             block("BLOCKED: 'git push -f' is forbidden.\n" + FORCE_REMEDY)
         if arg.startswith("-"):
             continue
@@ -1033,12 +1033,12 @@ ANSI_SIMPLE = {
 
 def ansi_char(m):
     s = m.group(1)
-    if s[0] in "xuU" and len(s) > 1:
+    if s[0] in "xuU" and s[1:]:
         code = int(s[1:], 16)
-        return chr(code) if code <= 0x10FFFF else "�"
+        return chr(code) if code <= 0x10FFFF else "\ufffd"
     if s[0] in "01234567":
         return chr(int(s, 8) & 0xFF)
-    if s[0] == "c" and len(s) > 1:
+    if s.startswith("c") and s[1:]:
         return chr(ord(s[1]) & 0x1F)
     return ANSI_SIMPLE.get(s, "\\" + s)
 
@@ -1074,7 +1074,7 @@ def git_strict(args, call):
     The commit check must not read a failed query as "nothing staged".
     """
     result = git_run(args, call)
-    if result is None or result.returncode != 0:
+    if result is None or result.returncode:
         why = "timed out or could not start" if result is None else (
             (result.stderr.strip().splitlines() or ["no output"])[0]
         )
@@ -1155,11 +1155,11 @@ COMMIT_ATTACHED_SHORT = set("Su")
 
 
 def commit_long(arg):
-    base = arg.split("=", 1)[0]
+    base = arg.partition("=")[0]
     if base in COMMIT_LONG:
         return base
     matches = [o for o in COMMIT_LONG if o.startswith(base)]
-    return matches[0] if len(matches) == 1 else None
+    return matches.pop() if len(matches) == 1 else None
 
 
 def parse_commit_args(args):

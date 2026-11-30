@@ -325,6 +325,7 @@ class StrykerInPlace(unittest.TestCase):
         for script in (
             "npx stryker run --inPlace",
             "npx stryker --inPlace",
+            "pnpm exec stryker --inPlace",
             "ls; npx stryker run --inPlace",
             "npx stryker run --inPlace=false=x",
             "npx stryker run --inPlace=1",

@@ -229,7 +229,7 @@ def substitutions_in(text: str) -> list[str]:
             index += 2
             continue
         if text.startswith("$((", index):
-            index += 3
+            index += len("$((")
             continue
         if text.startswith("$(", index):
             end = matching_close(text, index + 2, "(", ")")
@@ -237,13 +237,14 @@ def substitutions_in(text: str) -> list[str]:
             index = end
             continue
         if char == "`":
-            end = text.find("`", index + 1)
-            if end < 0:
+            found = re.compile(r"`([^`]*)`").match(text, index)
+            if found is None:
                 raise Blocked("unterminated backquote in a heredoc")
-            bodies.append(text[index + 1 : end])
-            index = end + 1
+            bodies.append(found.group(1))
+            index = found.end()
             continue
-        index += 1
+        # A step no mutant can make zero, which would loop forever.
+        index += len(char)
     return bodies
 
 
@@ -263,13 +264,13 @@ def matching_close(text: str, start: int, opener: str, closer: str) -> int:
         if char == "\n" and not quote and heredocs:
             index = skip_heredoc_bodies(text, index + 1, heredocs)
             continue
-        if quote == "'":
+        if quote.startswith("'"):
             if char == "'":
                 quote = ""
         elif char == "\\":
             index += 2
             continue
-        elif quote == '"':
+        elif quote.startswith('"'):
             if char == '"':
                 quote = ""
             elif char == "$" and text[index + 1 : index + 2] == "(":
@@ -282,25 +283,27 @@ def matching_close(text: str, start: int, opener: str, closer: str) -> int:
             # must not open a quote that swallows the closing parenthesis.
             match = HEREDOC_OPEN.match(text, index)
             if match is None:
-                index += 2
+                index += len("<<")
                 continue
             delimiter = next(group for group in match.groups()[1:] if group is not None)
-            heredocs.append((delimiter, match.group(1) == "-"))
+            heredocs.append((delimiter, bool(match.group(1))))
             index = match.end()
             continue
         elif char == "`":
-            end = text.find("`", index + 1)
-            if end < 0:
+            found = re.compile(r"`[^`]*`").match(text, index)
+            if found is None:
                 raise Blocked("unterminated backquote")
-            index = end + 1
+            index = found.end()
             continue
-        elif char == opener:
+        elif char in opener:
             depth += 1
-        elif char == closer:
+        elif char in closer:
             depth -= 1
-            if depth == 0:
-                return index + 1
-        index += 1
+        # Past the character with no arithmetic a mutant could turn back,
+        # which would send the lexer round the same text forever.
+        index += len(char)
+        if not depth:
+            return index
     raise Blocked(f"unbalanced '{opener}'")
 
 
@@ -321,13 +324,13 @@ class Lexer:
         self.depth = 0
         # (delimiter, strip tabs, command, body expands: delimiter unquoted)
         self.pending_heredocs: list[tuple[str, bool, Command, bool]] = []
-        self.pipe_next = False
         self.expect: str | None = None  # "redirect" | "heredoc" | "herestring"
-        self.heredoc_strip = False
+        # Set with `expect = "heredoc"`, and read only then.
+        self.heredoc_strip: bool
 
     # -- word assembly -----------------------------------------------------
 
-    def add(self, text: str, *, dynamic: bool = False, quoted: bool = False) -> None:
+    def add(self, text: str, dynamic: bool = False, quoted: bool = False) -> None:
         if (quoted or dynamic) and self.word.first_quoted is None:
             self.word.first_quoted = len(self.word.text)
         if dynamic and self.word.first_dynamic is None:
@@ -366,12 +369,13 @@ class Lexer:
             previous: Command | None = self.current
         else:
             previous = None
-        # A newline after `&&`, `||` or `|` continues the list (`a &&\n b`).
+        # A newline (the only blank operator) after `&&`, `||` or `|`
+        # continues the list (`a &&\n b`).
         follows = operator
         # The pipe's source rolls across the newline with it: in
         # `printf 'git push -f' |\n bash` bash still reads printf's program.
         piped_from: Command | None = None
-        if previous is None and operator == "\n" and self.current.follows in ("&&", "||", "|", "|&"):
+        if previous is None and operator.isspace() and self.current.follows in ("&&", "||", "|", "|&"):
             follows = self.current.follows
             piped_from = self.current.piped_from
         self.current = Command(depth=self.depth, follows=follows, piped_from=piped_from)
@@ -444,31 +448,30 @@ class Lexer:
             # map it to any text (a `+main` refspec included): dynamic. The
             # string itself still lexes as double-quoted for its bodies.
             self.add("", dynamic=True)
-            self.index += 1
+            self.index += len("$")
             return
         if following and (NAME_CHAR.match(following) or following in "@*#?$!-"):
-            end = index + 2
-            if NAME_CHAR.match(following) and not following.isdigit():
-                while end < len(text) and NAME_CHAR.match(text[end]):
-                    end += 1
+            # A name runs over its name characters; a digit or a special
+            # parameter is one character.
+            end = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[\s\S]").match(text, index + 1).end()
             self.add(text[index:end], dynamic=True)
             self.index = end
             return
         self.add("$")
-        self.index += 1
+        self.index += len("$")
 
     def backquote(self) -> None:
-        end = self.text.find("`", self.index + 1)
-        while end > 0 and self.text[end - 1] == "\\":
-            end = self.text.find("`", end + 1)
-        if end < 0:
+        # The first backquote after this one with no backslash before it.
+        found = re.compile(r"(?<!\\)`").search(self.text, self.index + 1)
+        if found is None:
             raise Blocked("unterminated backquote")
+        end, close = found.start(), found.end()
         body = self.text[self.index + 1 : end].replace("\\`", "`")
-        fragment = self.text[self.index : end + 1]
+        fragment = self.text[self.index : close]
         self.hazard(lambda: ("backticks", fragment))
         self.word.bodies.append(body)
-        self.add(self.text[self.index : end + 1], dynamic=True)
-        self.index = end + 1
+        self.add(fragment, dynamic=True)
+        self.index = close
 
     # -- heredocs ------------------------------------------------------------
 

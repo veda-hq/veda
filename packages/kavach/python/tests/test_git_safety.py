@@ -30,15 +30,44 @@ ENV = {
 ENV.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
 
 # Imports git_safety from the folder given first, runs each snippet with the
-# module as `g`, and prints repr() of what it left in `result`, or the type
-# and text of what it raised.
+# module as `g` (and the lexer's readers below), and prints repr() of what it
+# left in `result`, or the type and text of what it raised.
 READER = r"""
 import json, sys
 sys.path.insert(0, sys.argv[1])
 from kavach import git_safety as g
+
+def words(text):
+    # Each word: its text, whether computed, whether quoted, the offsets of
+    # its first quoted and computed characters, its bodies and hazards.
+    return [
+        (w.text, w.dynamic, w.quoted, w.first_quoted, w.first_dynamic, w.bodies, w.hazards)
+        for c in g.parse(text)
+        for w in c.words
+    ]
+
+def commands(text):
+    # Each command: its words, redirect, input and herestring targets,
+    # heredoc bodies, expanded bodies, depth, operator before it, and the
+    # words of the command piped into it.
+    return [
+        (
+            [w.text for w in c.words],
+            [w.text for w in c.redirect_targets],
+            [w.text for w in c.input_targets],
+            [w.text for w in c.herestrings],
+            c.heredocs,
+            c.expanded_bodies,
+            c.depth,
+            c.follows,
+            c.piped_from and [w.text for w in c.piped_from.words],
+        )
+        for c in g.parse(text)
+    ]
+
 out = []
 for snippet in json.loads(sys.argv[2]):
-    scope = {"g": g}
+    scope = {"g": g, "words": words, "commands": commands}
     try:
         exec(snippet, scope)
         out.append(repr(scope.get("result")))
@@ -210,3 +239,293 @@ class Words(Direct):
         }
         got = self.run_snippets(*(f"result = g.Word(text={t!r}, first_quoted={q}).is_assignment()" for t, q in cases))
         self.assertEqual(got, [repr(value) for value in cases.values()])
+
+
+class HeredocSubstitutions(Direct):
+    """``substitutions_in`` lists the ``$(…)`` and backquote bodies an
+    expanding heredoc runs; only a backslash escapes there."""
+
+    def test_each_substitution_body_is_listed(self) -> None:
+        self.returns(
+            "g.substitutions_in",
+            {
+                "x$(a)y$(b)z": ["a", "b"],
+                "x`a`y`b`": ["a", "b"],
+                "``x`y`": ["", "y"],
+                "`ab`c`d`": ["ab", "d"],
+                "`a`$(b)": ["a", "b"],
+                LONG + "`b`$(c)": ["b", "c"],
+            },
+        )
+
+    def test_a_backslash_escapes_the_character_after_it(self) -> None:
+        self.returns("g.substitutions_in", {"\\$(a)$(b)": ["b"], "\\x$(a)": ["a"], "a\\": []})
+
+    def test_arithmetic_is_no_command_but_what_it_nests_is(self) -> None:
+        self.returns("g.substitutions_in", {"$((1+2))$(b)": ["b"], "$((`a`))": ["a"]})
+
+    def test_a_substitution_closes_at_its_balancing_parenthesis(self) -> None:
+        self.returns("g.substitutions_in", {"$('(')": ["'('"]})
+
+    def test_an_unterminated_backquote_is_refused(self) -> None:
+        self.returns("g.substitutions_in", {"x`a": "raised Blocked: unterminated backquote in a heredoc"})
+
+
+class MatchingClose(Direct):
+    """``matching_close`` finds the index past the closer that balances an
+    opener before ``start``, past quotes, escapes, backquotes, nested
+    substitutions and heredoc bodies."""
+
+    def closes(self, cases: dict[object, object]) -> None:
+        self.returns(
+            "g.matching_close",
+            {(case if isinstance(case, tuple) else (case, 0)) + ("(", ")"): value for case, value in cases.items()},
+        )
+
+    def test_the_balancing_closer(self) -> None:
+        self.closes({"a)b)": 2, "((a)))": 6, ("x)", 1): 2})
+        self.returns("g.matching_close", {("{a}}", 0, "{", "}"): 4})
+
+    def test_quoted_and_escaped_closers_do_not_count(self) -> None:
+        # Characters sorting before each quote are text inside it.
+        self.closes({"')')": 4, "' )')": 5, '" ")': 4, '"\\")")': 6, "\\))": 3, "`)`)": 4})
+
+    def test_a_substitution_inside_double_quotes_is_read_through(self) -> None:
+        self.closes(
+            {
+                '"a$(echo ")")")': 15,
+                '"xx$(echo ")")")': 16,
+                '"abcd$(echo ")")")': 18,
+                # A parenthesis after anything but `$` is text.
+                '"x(\')")': 7,
+                '"!(\')")': 7,
+                '"$a\'")': 6,
+                '"$ \'")': 6,
+            }
+        )
+
+    def test_a_heredoc_body_is_data(self) -> None:
+        self.closes(
+            {
+                "cat <<'EOF'\n)\nEOF\n)": 19,
+                "cat <<x\n)\nx\n)": 13,
+                "cat <<x\nAx\n)\nx\n)": 16,
+                "cat <<''\n)\n\n)": 13,
+                "ab <<''\n)\n\n)": 12,
+                "aaaa\nx\n<<x\n)\nx\n)": 16,
+                # The body starts at the next line, and `<<<` opens none.
+                "cat <<EOF\t)\nEOF\n)": 11,
+                "cat <<<x)": 9,
+            }
+        )
+
+    def test_an_unbalanced_opener_is_refused(self) -> None:
+        unbalanced = "raised Blocked: unbalanced '('"
+        self.closes({"'a": unbalanced, "a\\": unbalanced, LONG: unbalanced})
+        self.returns("g.matching_close", {("({)", 0, "{", "}"): "raised Blocked: unbalanced '{'"})
+
+    def test_nested_openers_and_substitutions_in_double_quotes(self) -> None:
+        self.closes({"(()))": 5, "x$((1)))": 8, '"$(a)")': 7, '"$()")': 6})
+        self.returns("g.matching_close", {("{{}}}", 0, "{", "}"): 5})
+
+    def test_a_heredoc_needs_an_end_marker_after_its_operator(self) -> None:
+        # `<<` with no word after it opens none; only `<<-` strips tabs.
+        self.closes({"cat << )": 8, "<<)": 3, "cat <<x\n\tx\n)\nx\n)": 16, "cat <<-x\n\tx\n)": 13})
+
+    def test_a_backquoted_part_is_skipped_whole(self) -> None:
+        self.closes(
+            {
+                "`a`)": 4,
+                "x`ab`)": 6,
+                "x`a`b`c`)": 9,
+                "`)": "raised Blocked: unterminated backquote",
+            }
+        )
+
+
+# A plain word as `words` gives it.
+def plain(text: str) -> tuple:
+    return (text, False, False, None, None, [], [])
+
+
+ECHO = plain("echo")
+
+
+class LexedWords(Direct):
+    """What the lexer makes of each word: its text after quote removal,
+    whether it is computed or quoted, where its first quoted and computed
+    characters are, the programs it runs, and what the shell would replace."""
+
+    def test_the_first_quoted_and_computed_characters(self) -> None:
+        self.returns(
+            "words",
+            {
+                "x'y'z": [("xyz", False, True, 1, None, [], [])],
+                "a\\ b": [("a b", False, True, 1, None, [], [])],
+                "a$x$y": [("a$x$y", True, False, 1, 1, [], [])],
+                "'a'$x": [("a$x", True, True, 0, 1, [], [])],
+                "echo ab$xy": [ECHO, ("ab$xy", True, False, 2, 2, [], [])],
+            },
+        )
+
+    def test_history_expansion_is_noted_where_an_interactive_shell_makes_it(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo !x": [ECHO, ("!x", False, False, None, None, [], [("history", "!x")])],
+                "echo !x;y": [ECHO, ("!x", False, False, None, None, [], [("history", "!x")]), plain("y")],
+                "echo !'a'": [ECHO, ("!a", False, True, 1, None, [], [("history", "!")])],
+                'echo "a!b"': [ECHO, ("a!b", False, True, 0, None, [], [("history", "!b")])],
+                # Not before a blank, `=`, `(`, a closing quote or the end.
+                "echo a!": [ECHO, plain("a!")],
+                "echo !=": [ECHO, plain("!=")],
+                "echo !(": [ECHO, plain("!")],
+                "echo ! x": [ECHO, plain("!"), plain("x")],
+                'echo "!"': [ECHO, ("!", False, True, 0, None, [], [])],
+            },
+        )
+
+    def test_substitutions_and_parameters_are_computed(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo $(a) $((1)) ${a}": [
+                    ECHO,
+                    ("$(a)", True, False, 0, 0, ["a"], [("substitution", "$(a)")]),
+                    ("$((1))", True, False, 0, 0, ["(1)"], []),
+                    ("${a}", True, False, 0, 0, [], []),
+                ],
+                "x ${a}": [plain("x"), ("${a}", True, False, 0, 0, [], [])],
+                "echo ${}": [ECHO, ("${}", True, False, 0, 0, [], [])],
+                "echo ${a}'x'": [ECHO, ("${a}x", True, True, 0, 0, [], [])],
+                "echo ${a})": [ECHO, ("${a}", True, False, 0, 0, [], [])],
+                "echo $1x $ab-c $@x $- $": [
+                    ECHO,
+                    ("$1x", True, False, 0, 0, [], []),
+                    ("$ab-c", True, False, 0, 0, [], []),
+                    ("$@x", True, False, 0, 0, [], []),
+                    ("$-", True, False, 0, 0, [], []),
+                    plain("$"),
+                ],
+                "echo $_a9.b": [ECHO, ("$_a9.b", True, False, 0, 0, [], [])],
+                LONG + " $ab": [plain(LONG), ("$ab", True, False, 0, 0, [], [])],
+            },
+        )
+
+    def test_a_parameter_ends_where_its_name_or_its_one_character_does(self) -> None:
+        # What follows is read on its own: a substitution, or a `!` that
+        # would be history.
+        self.returns(
+            "words",
+            {
+                "echo $1$(a)": [ECHO, ("$1$(a)", True, False, 0, 0, ["a"], [("substitution", "$(a)")])],
+                "echo $a$(b)": [ECHO, ("$a$(b)", True, False, 0, 0, ["b"], [("substitution", "$(b)")])],
+                "echo $!x": [ECHO, ("$!x", True, False, 0, 0, [], [])],
+                "echo a$ $!": [ECHO, plain("a$"), ("$!", True, False, 0, 0, [], [])],
+            },
+        )
+
+    def test_a_dollar_before_anything_else_is_text(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo $~": [ECHO, plain("$~")],
+                "echo $}": [ECHO, plain("$}")],
+                "echo $|": [ECHO, plain("$")],
+                'echo "$" "$x" "$\'a\'"': [
+                    ECHO,
+                    ("$", False, True, None, None, [], []),
+                    ("$x", True, True, 0, 0, [], []),
+                    ("$'a'", False, True, 1, None, [], []),
+                ],
+            },
+        )
+
+    def test_the_programs_inside_a_braced_parameter(self) -> None:
+        # A body the lexer cannot read is kept whole.
+        self.returns(
+            "words",
+            {
+                "echo ${x:-$(b)}": [ECHO, ("${x:-$(b)}", True, False, 0, 0, ["b"], [])],
+                "echo ${$(b)}": [ECHO, ("${$(b)}", True, False, 0, 0, ["b"], [])],
+                "x ${$(b)}": [plain("x"), ("${$(b)}", True, False, 0, 0, ["b"], [])],
+                "echo ${$'a\\'}": [ECHO, ("${$'a\\'}", True, False, 0, 0, ["$'a\\'"], [])],
+                "x ${$'a\\'}": [plain("x"), ("${$'a\\'}", True, False, 0, 0, ["$'a\\'"], [])],
+            },
+        )
+
+    def test_ansi_c_and_locale_quoting(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo $'a'": [ECHO, ("a", False, True, 0, None, [], [])],
+                "x $'a'": [plain("x"), ("a", False, True, 0, None, [], [])],
+                'echo $"a"': [ECHO, ("a", True, True, 0, 0, [], [])],
+            },
+        )
+
+    def test_backquotes_end_at_the_first_unescaped_backquote(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo `a` x`b`y": [
+                    ECHO,
+                    ("`a`", True, False, 0, 0, ["a"], [("backticks", "`a`")]),
+                    ("x`b`y", True, False, 1, 1, ["b"], [("backticks", "`b`")]),
+                ],
+                "echo `A`": [ECHO, ("`A`", True, False, 0, 0, ["A"], [("backticks", "`A`")])],
+                "echo `` x": [ECHO, ("``", True, False, 0, 0, [""], [("backticks", "``")]), plain("x")],
+                "echo `a\\`b`": [ECHO, ("`a\\`b`", True, False, 0, 0, ["a`b"], [("backticks", "`a\\`b`")])],
+                "echo x`a\\`b\\`c`d": [
+                    ECHO,
+                    ("x`a\\`b\\`c`d", True, False, 1, 1, ["a`b`c"], [("backticks", "`a\\`b\\`c`")]),
+                ],
+                "echo \\``a`": [ECHO, ("``a`", True, True, 0, 1, ["a"], [("backticks", "`a`")])],
+                "echo \\\\`a`": [ECHO, ("\\`a`", True, True, 0, 1, ["a"], [("backticks", "`a`")])],
+                "echo `a": "raised Blocked: unterminated backquote",
+                "echo `\\`": "raised Blocked: unterminated backquote",
+            },
+        )
+
+
+class LexedCommands(Direct):
+    """How the lexer splits a script into commands."""
+
+    def test_a_heredoc_body_expands_only_under_an_unquoted_marker(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "cat <<'E'\n$(x)\nE": [(["cat"], [], [], [], ["$(x)"], [], 0, "", None)],
+                "cat <<E\n$(x)\nE": [(["cat"], [], [], [], ["$(x)"], ["x"], 0, "", None)],
+                "cat <<-E\n\t$(x)\n\tE\nls": [
+                    (["cat"], [], [], [], ["$(x)"], ["x"], 0, "", None),
+                    (["ls"], [], [], [], [], [], 0, "\n", None),
+                ],
+            },
+        )
+
+    def test_a_command_of_redirects_alone_is_a_command(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "< in": [([], [], ["in"], [], [], [], 0, "", None)],
+                "<<< s": [([], [], [], ["s"], [], [], 0, "", None)],
+                "> out": [([], ["out"], [], [], [], [], 0, "", None)],
+            },
+        )
+
+    def test_a_newline_after_an_and_or_a_pipe_continues_the_list(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "a &&\n b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "&&", None)],
+                "a |\n b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "|", ["a"])],
+                "a | b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "|", ["a"])],
+                "a |& b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "|&", ["a"])],
+                # Any other operator, or a newline after anything else, starts anew.
+                "a && ; b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, ";", None)],
+                "a ;\n b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "\n", None)],
+                "a\nb": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "\n", None)],
+                "(a) && b": [(["a"], [], [], [], [], [], 1, "(", None), (["b"], [], [], [], [], [], 0, "&&", None)],
+            },
+        )

@@ -3,6 +3,7 @@ reads, how a Bash command is read, and the checkout a command runs in."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import shutil
@@ -284,3 +285,215 @@ class Checkouts(unittest.TestCase):
             self.assertEqual(rules.peer_worktree(os.path.join(inner, "x"), peer), inner)
             self.assertIsNone(rules.peer_worktree(os.path.join(repo, "x"), repo))
             self.assertIsNone(rules.peer_worktree(elsewhere, repo))
+
+
+class CdOutOfWorktree(unittest.TestCase):
+    """cd_out_of_worktree with the checkouts it reads stubbed."""
+
+    def find(self, script: str, checkouts: dict, owned: tuple = (), dirs: bool = False) -> str | None:
+        with contextlib.ExitStack() as stack:
+            for name, stub in (
+                ("session_checkout", checkouts.get),
+                ("ownable", lambda folder, settings: folder in owned),
+                ("recorded_worktree", lambda call: None),
+                ("recorded_main_checkout", lambda call: None),
+                ("git_toplevel", lambda path: "/top"),
+                ("peer_worktree", lambda target, root: None),
+            ):
+                stack.enter_context(mock.patch.object(rules, name, stub))
+            stack.enter_context(mock.patch.object(rules.os.path, "isdir", lambda path: dirs))
+            return rules.cd_out_of_worktree(rules.Call("Bash", {"command": script}, "/w"))
+
+    def test_a_step_that_moves_nothing_is_passed_over(self) -> None:
+        for script in ("(cd /x); cd /out", "ls; cd /out", "cd /w/in; cd /out"):
+            with self.subTest(script=script):
+                found = self.find(script, {"/w": "/w"}, owned=("/w",))
+                self.assertTrue((found or "").startswith("`cd /out` moves the shell to outside this session's checkout"))
+
+    def test_from_a_checkout_no_session_owns_a_cd_into_one_moves_the_root(self) -> None:
+        # Into the checkout that holds the folder, or the folder itself where
+        # no checkout holds it: a later cd inside it stays.
+        self.assertIsNone(self.find("cd /a/sub; cd /a/other", {"/w": "/w", "/a/sub": "/a"}, owned=("/a/sub", "/a"), dirs=True))
+        self.assertIsNone(self.find("cd /a/sub; cd /a/sub/x", {"/w": "/w"}, owned=("/a/sub",), dirs=True))
+
+
+class StrykerInPlace(unittest.TestCase):
+    def find(self, script: str) -> str | None:
+        return rules.stryker_inplace(rules.Call("Bash", {"command": script}, "/"))
+
+    def test_the_option_after_stryker(self) -> None:
+        for script in (
+            "npx stryker run --inPlace",
+            "npx stryker --inPlace",
+            "pnpm exec stryker --inPlace",
+            "ls; npx stryker run --inPlace",
+            "npx stryker run --inPlace=false=x",
+            "npx stryker run --inPlace=1",
+        ):
+            with self.subTest(script=script):
+                self.assertTrue((self.find(script) or "").startswith(rules.IN_PLACE_REASON))
+        for script in (
+            # Before stryker, a word is the runner's, even one whose last path part is stryker.
+            "npx --inPlace=x/stryker run",
+            "pnpm --inPlace stryker run",
+            "npx stryker run --dryRun --inPlace=false",
+            "npx stryker run",
+        ):
+            with self.subTest(script=script):
+                self.assertIsNone(self.find(script))
+
+    def test_a_script_without_both_words_is_not_read(self) -> None:
+        read: list[str] = []
+        with mock.patch.object(rules, "parse", lambda script: read.append(script) or []):
+            for script in ("npx stryker run", "echo inPlace", "npx stryker run --inPlace"):
+                self.assertIsNone(self.find(script))
+        self.assertEqual(read, ["npx stryker run --inPlace"])
+
+    def test_any_other_tool_is_read_by_its_file(self) -> None:
+        call = rules.Call("Agent", {"file_path": "/r/stryker.config.json", "content": '{"inPlace": true}'}, "/")
+        self.assertTrue((rules.stryker_inplace(call) or "").startswith("this sets `inPlace: true` in stryker.config.json."))
+
+
+class Uncommitted(unittest.TestCase):
+    def test_git_status_has_five_seconds_and_must_exit_0(self) -> None:
+        seen: list = []
+
+        def run(argv: list, **options: Any) -> Any:
+            seen.append(options["timeout"])
+            return subprocess.CompletedProcess(argv, status, " M a\0UU b\0", "")
+
+        for status in (-9, 1):
+            with self.subTest(status=status), mock.patch.object(rules.subprocess, "run", run):
+                with self.assertRaises(RuntimeError):
+                    rules.uncommitted(["a"], "/w")
+        status = 0
+        with mock.patch.object(rules.subprocess, "run", run):
+            self.assertEqual(rules.uncommitted(["a", "b"], "/w"), ["a"])
+        self.assertEqual(seen, [5, 5, 5])
+
+
+class CheckoutDiscardsUncommitted(unittest.TestCase):
+    def find(self, script: str, changed: Any = None) -> tuple:
+        seen: list = []
+
+        def uncommitted(paths: Any, cwd: str) -> list[str]:
+            seen.append(list(paths))
+            return [path for path in paths if changed is None or path in changed]
+
+        with mock.patch.object(rules, "uncommitted", uncommitted):
+            return rules.checkout_discards_uncommitted(rules.Call("Bash", {"command": script}, "/")), seen
+
+    def test_the_paths_after_a_double_dash(self) -> None:
+        self.assertEqual(self.find("git checkout -- a")[1], [["a"]])
+        self.assertEqual(self.find("git checkout HEAD -- a b")[1], [["a", "b"]])
+
+    def test_a_step_that_names_no_changed_path_is_passed_over(self) -> None:
+        for script, changed in (
+            ("git checkout $x; git checkout -- a", None),
+            ("git checkout main; git checkout -- a", None),
+            ("git restore --staged a; git restore a", None),
+            ("git restore -s HEAD; git restore a", None),
+            ("git restore b; git restore a", {"a"}),
+        ):
+            with self.subTest(script=script):
+                found, seen = self.find(script, changed)
+                self.assertTrue((found or "").startswith("`git restore` overwrites the whole of each file it names, and a holds")
+                                or (found or "").startswith("`git checkout` overwrites the whole of each file it names, and a holds"))
+        self.assertEqual(self.find("git checkout main"), (None, []))
+
+    def test_the_message_names_five_paths_and_the_side(self) -> None:
+        tail = " holds uncommitted changes that would be lost."
+        self.assertTrue((self.find("git restore a b c d e")[0] or "").startswith(
+            "`git restore` overwrites the whole of each file it names, and a, b, c, d, e" + tail))
+        self.assertTrue((self.find("git restore a b c d e f")[0] or "").startswith(
+            "`git restore` overwrites the whole of each file it names, and a, b, c, d, e and more" + tail))
+        self.assertTrue((self.find("git checkout --ours a")[0] or "").startswith(
+            "`git checkout --ours` overwrites the whole of each file it names, and a" + tail))
+
+
+class CommitMessages(unittest.TestCase):
+    def setUp(self) -> None:
+        self.work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.work)
+        Path(self.work, "+x").write_text("from a file", encoding="utf-8")
+
+    def messages(self, command: str) -> list[str] | None:
+        found = rules.git_subcommand(first(command).words, self.work)
+        assert found is not None
+        return rules.commit_messages(found[1], found[2])
+
+    def test_each_way_a_message_is_given(self) -> None:
+        for command, expected in (
+            ("git commit -m a -m b", ["a", "b"]),
+            ("git commit -m $x -m b", ["", "b"]),
+            ("git commit $x -m a", ["a"]),
+            ("git commit -m a -- -m b", ["a"]),
+            ("git commit -m a - -m b", ["a", "b"]),
+            ("git commit --amend -m a", ["a"]),
+            ("git commit -mabc", ["abc"]),
+            ("git commit -amabc", ["abc"]),
+            ("git commit -am x", ["x"]),
+            ("git commit -mxF file", ["xF"]),
+            ("git commit -c -mx -m y", ["y"]),
+            ("git commit -C HEAD -m a", ["a"]),
+            ("git commit --message=a=b", ["a=b"]),
+            ("git commit -F +x", ["from a file"]),
+            ("git commit --file=+x", ["from a file"]),
+            ("git commit -F+x -m a", ["from a file", "a"]),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.messages(command), expected)
+
+    def test_none_where_the_message_is_not_known(self) -> None:
+        for command in (
+            "git commit -m",
+            "git commit -am",
+            "git commit -F -",
+            "git commit -F $x",
+            "git commit -F missing",
+            "git commit -Fmissing",
+            "git commit --file=missing",
+            "git commit --fixup=a -m b",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.messages(command))
+
+
+LONG = "see #12 " + "x" * 100
+
+
+class CommitBodyRefLineLength(unittest.TestCase):
+    def find(self, script: str) -> str | None:
+        return rules.commit_body_ref_line_length(rules.Call("Bash", {"command": script}, "/"))
+
+    def test_a_long_line_with_a_reference_in_any_commit_of_the_script(self) -> None:
+        for script in (
+            f"git commit -m t -m '{LONG}'",
+            f"echo hi; git commit -m t -m '{LONG}'",
+            f"git commit --fixup=x; git commit -m t -m '{LONG}'",
+            f"git commit -m 'Merge branch x'; git commit -m t -m '{LONG}'",
+            f"git commit -m t -m '# {LONG}' -m '{LONG}'",
+        ):
+            with self.subTest(script=script):
+                self.assertTrue((self.find(script) or "").startswith(
+                    "this commit message has a body line of 108 characters holding `#12`"))
+
+    def test_only_a_commit(self) -> None:
+        for script in (f"git add -m t -m '{LONG}' commit", f"git status -m t -m '{LONG}' commit"):
+            with self.subTest(script=script):
+                self.assertIsNone(self.find(script))
+
+
+class CaseFoldPathCollision(unittest.TestCase):
+    def find(self, path: str, entries: list[str]) -> str | None:
+        with mock.patch.object(rules.os, "listdir", lambda folder: entries):
+            return rules.case_fold_path_collision(rules.Call("Write", {"file_path": path}, "/"))
+
+    def test_a_name_that_differs_only_by_case(self) -> None:
+        self.assertIsNone(self.find("/d/aaa", ["zzz"]))
+        self.assertEqual(
+            self.find("/d/readme", ["README", "Readme"]),
+            "readme differs only by letter case from README, already in /d; on a case-insensitive "
+            "filesystem (macOS APFS) this Write overwrites README. Name the file so it differs by more "
+            "than case: key per-item files by index or a numeric id, not by a case-sensitive id.",
+        )

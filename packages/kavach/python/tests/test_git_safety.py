@@ -1083,6 +1083,9 @@ class BraceExpansion(Direct):
                 "{c..a}": ["c", "b", "a"],
                 "{1..a}": None,
                 "{1..3..0}": None,
+                # A later group that cannot expand refuses the whole word.
+                "{a,b}{1..a}": None,
+                "{1..2}x{1..3..0}": None,
             },
         )
 
@@ -1483,6 +1486,19 @@ class CommandKinds(Direct):
             },
         )
 
+    def test_a_closing_word_ends_its_compound_and_find_runs_its_exec(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "if true; then git push --force; fi": FORCE,
+                "for x in a b; do git push --force; done": FORCE,
+                "for x in a b; do true; done": None,
+                "if true; then true; fi": None,
+                "find . -exec git push --force ';'": FORCE,
+                "find . -name x": None,
+            },
+        )
+
     def test_only_gh_is_read_as_gh(self) -> None:
         self.returns(
             "expansions",
@@ -1517,6 +1533,7 @@ class WrittenOperands(Direct):
                 "cp a b -t .git/hooks c": on,
                 "cp --target-directory .git/hooks x": on,
                 "cp -t out .git/config": None,
+                "cp --target-directory=out .git/config": None,
                 "cp .git/config -t out y": None,
                 # With nothing after it, -t is no target.
                 "cp -t": None,

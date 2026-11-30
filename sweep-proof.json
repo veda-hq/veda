@@ -1,0 +1,13 @@
+{
+ "slice": 539,
+ "module": "git_safety",
+ "first": 49,
+ "last": 207,
+ "expect": [
+  {
+   "text": "while cursor < len(text):",
+   "operator": "ReplaceComparisonOperator_Lt_LtE",
+   "nth": 1
+  }
+ ]
+}

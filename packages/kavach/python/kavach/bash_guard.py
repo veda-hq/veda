@@ -675,11 +675,11 @@ def command_env(tokens, i, exported):
             in_env = True
         elif in_env and tok in ENV_CLEAR_OPTS:
             env = {}
-        elif in_env and tok in ("-u", "--unset") and k + 1 < i:
+        elif in_env and tok in ("-u", "--unset"):
             env.pop(tokens[k + 1], None)
             k += 1
         elif in_env and tok.startswith(("--unset=", "-u")):
-            env.pop(tok.split("=", 1)[1] if tok.startswith("--") else tok[2:], None)
+            env.pop(tok.partition("=")[2] if tok.startswith("--") else tok[2:], None)
         k += 1
     return {name: val for name, val in env.items() if name in GIT_REPO_ENV}
 
@@ -687,12 +687,12 @@ def command_env(tokens, i, exported):
 def cd_path(tokens, i, env):
     """CDPATH for the `cd` at tokens[i]: its own prefix (`CDPATH=x cd y`), else
     the exported or inherited value."""
-    k = i - 1
-    while k >= 0 and (tokens[k] in ("builtin", "command") or ENV_ASSIGN.match(tokens[k])):
-        m = ENV_ASSIGN.match(tokens[k])
+    for tok in reversed(tokens[:i]):
+        m = ENV_ASSIGN.match(tok)
+        if not m and tok not in ("builtin", "command"):
+            break
         if m and m.group(1) == "CDPATH":
             return m.group(2)
-        k -= 1
     return env.get("CDPATH", "")
 
 
@@ -739,12 +739,14 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
     matching real shell behaviour.
     """
     # Start from the variables this shell inherited, like git and cd would.
-    i, cwd = 0, None
+    cwd, skip_to = None, None
     env = {k: os.environ[k] for k in TRACKED_ENV if k in os.environ}
     scope_stack, dir_stack, restore_at, uncertain_at, settle_at = [], [], {}, {}, {}
     control_stack, case_pattern = [], False
-    while i < len(tokens):
-        tok = tokens[i]
+    for i, tok in enumerate(tokens):
+        if skip_to is not None and i < skip_to:
+            # A word the step before took (an operand, a value, a git call).
+            continue
         # The `&` closing a backgrounded list: its cds and exports end here.
         if i in restore_at:
             cwd, env, dir_stack = restore_at.pop(i)
@@ -770,7 +772,6 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                 case_pattern = False
             else:
                 case_pattern = tok != ")"
-                i += 1
                 continue
         if tok in CONTROL_OPENERS and at_command_start(tokens, i):
             control_stack.append(Branches(tok, cwd, env, dir_stack))
@@ -800,21 +801,19 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
         # `( cd other && git push )` must not leak its cd to later commands.
         if tok == "(":
             scope_stack.append((cwd, dict(env), list(dir_stack)))
-            i += 1
             continue
         if tok == ")":
             if scope_stack:
                 cwd, env, dir_stack = scope_stack.pop()
-            i += 1
             continue
         shell_word = tok in ("cd", "pushd", "popd", "export", "unset") or assignment_only(tokens, i)
         if shell_word and at_command_start(tokens, i):
             saved, j = (cwd, dict(env), list(dir_stack)), i + 1
             if tok in ("cd", "pushd"):
                 physical = False
-                while j < len(tokens) and tokens[j] in CD_OPTS:
-                    if tokens[j] in ("-L", "-P"):
-                        physical = tokens[j] == "-P"
+                for opt in itertools.takewhile(lambda word: word in CD_OPTS, tokens[j:]):
+                    # The last of -L and -P wins; -e and -@ change nothing here.
+                    physical = {"-L": False, "-P": True}.get(opt, physical)
                     j += 1
                 # `cd -- dir`: the option terminator, not a destination.
                 if j < len(tokens) and tokens[j] == "--":
@@ -831,11 +830,10 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                     j += 1
                     while j < len(tokens) and is_redirect(tokens[j]):
                         j += 2
-                    if j < len(tokens) and tokens[j] not in SEPARATORS:
+                    if j < len(tokens) and tokens[j] not in SEPARATORS:  # a second operand
                         # `cd a b`: bash refuses it, zsh swaps a for b in $PWD.
                         cwd = Unresolved(f"{tok} with more than one operand")
-                        while j < len(tokens) and tokens[j] not in SEPARATORS:
-                            j += 1
+                        j = next((k for k in range(j, len(tokens)) if tokens[k] in SEPARATORS), len(tokens))
                 else:
                     # Bare `cd` goes to $HOME; bare `pushd` swaps the top two.
                     cwd = Unresolved("~" if tok == "cd" else "pushd")
@@ -902,18 +900,22 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                             # over, the cd must have worked. `cd x || true`
                             # proves nothing, so that stays unknown.
                             settle_at[end] = (cwd, dict(env), list(dir_stack))
-            i = j
+            skip_to = j
             continue
         if not is_git(tok) or is_argument(tokens, i):
-            i += 1
             continue
         call_env = command_env(tokens, i, env)
         # Collect global options WITHOUT judging them: everything here is only
         # relevant if this invocation is one the caller inspects, so an
         # unresolvable path on `git -C $D status` must not be blocked.
-        j, raw_cds, raw_git_dir, raw_work_tree, overrides = i + 1, [], None, None, []
-        while j < len(tokens) and tokens[j].startswith("-"):
-            opt, val = tokens[j], None
+        raw_cds, raw_git_dir, raw_work_tree, overrides, value_at = [], None, None, [], None
+        for j, word in enumerate(tokens[i + 1:], i + 1):
+            if j == value_at:
+                # The value the option before took, whatever it looks like.
+                continue
+            if not word.startswith("-"):
+                break
+            opt, val = word, None
             if "=" in opt:
                 opt, val = opt.split("=", 1)
             if opt in GIT_GLOBAL_VALUE_OPTS:
@@ -921,9 +923,7 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                 # `git --attr-source && git commit` must still see the commit.
                 if val is None and j + 1 < len(tokens) and tokens[j + 1] not in SEPARATORS:
                     val = tokens[j + 1]
-                    j += 2
-                else:
-                    j += 1
+                    value_at = j + 1
                 if val is not None:
                     if opt == "-C":
                         # Cumulative: verified that `git -C outer -C inner` lands
@@ -935,18 +935,26 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                         raw_work_tree = val
                     elif opt in ("-c", "--config-env"):
                         overrides.append((opt, val))
-            else:
-                j += 1
+        else:
+            # Options to the end: no subcommand.
+            j = len(tokens)
         if j < len(tokens) and tokens[j] in wanted:
-            args, k = [], j + 1
-            while k < len(tokens) and tokens[k] not in SEPARATORS:
+            args, target = [], None
+            # At most len(tokens) steps, so no mutant keeps it going: it ends
+            # one past the last word, or two past it when a redirection's
+            # file is missing.
+            for k in itertools.islice(itertools.count(j + 1), len(tokens)):
+                if k == target:
+                    # A redirection's file, whatever it looks like.
+                    continue
+                if k >= len(tokens) or tokens[k] in SEPARATORS:
+                    break
                 if is_redirect(tokens[k]):
                     # `> log`, `>&1`, `2>&1`: the shell's, not git's — and read
                     # as a pathspec it would narrow the commit check to nothing.
-                    k += 2
+                    target = k + 1
                     continue
                 args.append(tokens[k])
-                k += 1
             inv_cwd = cwd
             for raw_cd in raw_cds:
                 inv_cwd = step_dir(raw_cd, inv_cwd)
@@ -959,7 +967,7 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                 # A `soft` call only informs a later check; the caller decides
                 # what an unknown repository means instead of blocking here.
                 yield GitCall(tokens[j], args, Unresolved(tokens[j]), None, None, {}, overrides, i, k)
-                i = k
+                skip_to = k
                 continue
             inv_cwd = settle(inv_cwd)
             git_dir = resolve_dir(raw_git_dir, inv_cwd) if raw_git_dir is not None else None
@@ -971,9 +979,16 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                         f"resolve ('{val}').\n" + AMBIGUOUS_REMEDY
                     )
             yield GitCall(tokens[j], args, inv_cwd, git_dir, work_tree, call_env, overrides, i, k)
-            i = k
+            skip_to = k
         else:
-            i = j + 1
+            skip_to = j + 1
+
+
+DANGER_REFUSALS = {
+    "--mirror": "BLOCKED: 'git push --mirror' force-updates and deletes remote refs.\n",
+    "--force-with-lease": "BLOCKED: 'git push --force-with-lease' is forbidden.\n",
+    "--force": "BLOCKED: 'git push --force' is forbidden.\n",
+}
 
 
 def check_push_args(args):
@@ -986,17 +1001,10 @@ def check_push_args(args):
             skip_next = True
             continue
         danger = is_dangerous_long(arg)
-        if danger == "--mirror":
-            block(
-                "BLOCKED: 'git push --mirror' force-updates and deletes remote "
-                "refs.\n" + FORCE_REMEDY
-            )
-        if danger == "--force-with-lease":
-            block("BLOCKED: 'git push --force-with-lease' is forbidden.\n" + FORCE_REMEDY)
-        if danger == "--force":
-            block("BLOCKED: 'git push --force' is forbidden.\n" + FORCE_REMEDY)
+        if danger:
+            block(DANGER_REFUSALS[danger] + FORCE_REMEDY)
         # Bundled short flags, e.g. -uf / -fu
-        if re.fullmatch(r"-[a-zA-Z]+", arg) and "f" in arg[1:]:
+        if re.fullmatch(r"-[a-zA-Z]+", arg) and "f" in arg:
             block("BLOCKED: 'git push -f' is forbidden.\n" + FORCE_REMEDY)
         if arg.startswith("-"):
             continue
@@ -1025,12 +1033,12 @@ ANSI_SIMPLE = {
 
 def ansi_char(m):
     s = m.group(1)
-    if s[0] in "xuU" and len(s) > 1:
+    if s[0] in "xuU" and s[1:]:
         code = int(s[1:], 16)
-        return chr(code) if code <= 0x10FFFF else "�"
+        return chr(code) if code <= 0x10FFFF else "\ufffd"
     if s[0] in "01234567":
         return chr(int(s, 8) & 0xFF)
-    if s[0] == "c" and len(s) > 1:
+    if s.startswith("c") and s[1:]:
         return chr(ord(s[1]) & 0x1F)
     return ANSI_SIMPLE.get(s, "\\" + s)
 
@@ -1066,7 +1074,7 @@ def git_strict(args, call):
     The commit check must not read a failed query as "nothing staged".
     """
     result = git_run(args, call)
-    if result is None or result.returncode != 0:
+    if result is None or result.returncode:
         why = "timed out or could not start" if result is None else (
             (result.stderr.strip().splitlines() or ["no output"])[0]
         )
@@ -1147,11 +1155,11 @@ COMMIT_ATTACHED_SHORT = set("Su")
 
 
 def commit_long(arg):
-    base = arg.split("=", 1)[0]
+    base = arg.partition("=")[0]
     if base in COMMIT_LONG:
         return base
     matches = [o for o in COMMIT_LONG if o.startswith(base)]
-    return matches[0] if len(matches) == 1 else None
+    return matches.pop() if len(matches) == 1 else None
 
 
 def parse_commit_args(args):

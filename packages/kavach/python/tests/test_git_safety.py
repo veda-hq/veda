@@ -93,7 +93,7 @@ class Direct(unittest.TestCase):
             env=ENV,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=10,
             check=False,
         )
         # A warning on loading counts: Python warns of `is` against a literal.
@@ -777,3 +777,271 @@ class Globs(Direct):
                 "echo {,a}": [("echo", False, False, False), ("{,a}", True, True, True)],
             },
         )
+
+
+class InsideDoubleQuotes(Direct):
+    def test_substitutions_parameters_and_text_inside_double_quotes(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo "`a`" "a$b" "a\\b"': [
+                    ECHO,
+                    ("`a`", True, True, 0, 0, ["a"], [("backticks", "`a`")]),
+                    ("a$b", True, True, 0, 1, [], []),
+                    ("a\\b", False, True, 0, None, [], []),
+                ],
+                'ab "cd"': [plain("ab"), ("cd", False, True, 0, None, [], [])],
+            },
+        )
+
+
+class SubstitutionBodies(Direct):
+    def test_the_programs_inside_braced_parameter_text(self) -> None:
+        # Text the lexer cannot read is one program, whole.
+        self.returns("g.substitution_bodies", {"$(a) `b`": ["a", "b"], "x": [], "$'a\\'": ["$'a\\'"]})
+
+
+class HeredocMessages(Direct):
+    """``heredoc_message``: a `$(...)` body that is one plain `cat` reading
+    one heredoc whose body runs nothing."""
+
+    def test_the_idiom(self) -> None:
+        self.returns("g.heredoc_message", {"cat <<'E'\nx\nE": True, "cat <<E\nx\nE": True})
+
+    def test_anything_else(self) -> None:
+        self.returns(
+            "g.heredoc_message",
+            {
+                "cat <<E\n$(x)\nE": False,
+                "cat <<'E'\nx\nE\nls": False,
+                "": False,
+                "'": False,
+                "cat": False,
+                "dog <<'E'\nx\nE": False,
+                "bat <<'E'\nx\nE": False,
+                "$cat <<'E'\nx\nE": False,
+                "'cat' <<'E'\nx\nE": False,
+                "cat x <<'E'\nx\nE": False,
+                "cat <<'A' <<'B'\nA\nB": False,
+                "cat <<'E' >x\nx\nE": False,
+                "cat <<'E' <x\nx\nE": False,
+                "cat <<'E' <<<x\nx\nE": False,
+            },
+        )
+
+
+class Options(Direct):
+    def test_no_verify_and_its_abbreviations(self) -> None:
+        self.returns(
+            "g.is_no_verify",
+            {
+                "--no-verify": True,
+                "--no-v": True,
+                "--no-verify=1": True,
+                "--no-ver=x": True,
+                "--no-": False,
+                "--no-vx": False,
+                "--no-verifyx": False,
+                "-n": False,
+            },
+        )
+
+    def test_the_history_rewriting_options_and_their_abbreviations(self) -> None:
+        self.returns(
+            "g.dangerous_long",
+            {
+                "--force": "--force",
+                "--f": "--force",
+                "--fo=x": "--force",
+                "--force-w": "--force-with-lease",
+                "--force-with-lease=a": "--force-with-lease",
+                "--mi": "--mirror",
+                "--m": "--mirror",
+                "--": None,
+                "-f": None,
+                "--x": None,
+                "--forcex": None,
+            },
+        )
+
+    def test_message_and_its_abbreviations(self) -> None:
+        self.returns(
+            "g.is_message_option",
+            {
+                "--message": True,
+                "--m": True,
+                "--mes": True,
+                "--": False,
+                "-": False,
+                "-m": False,
+                "--messages": False,
+                "--x": False,
+            },
+        )
+
+
+def expansion(program: str, flag: str, kind: str, fragment: str, quoted: bool = True) -> str:
+    return f"g.Expansion({program!r}, {flag!r}, {kind!r}, {fragment!r}, {quoted})"
+
+
+class ShellExpansionMessages(Direct):
+    """``shell_expansion_message`` names each expansion of the first option
+    found, and the remedy for its program."""
+
+    def message(self, *found: str) -> str:
+        (got,) = self.run_snippets(f"result = g.shell_expansion_message([{', '.join(found)}])")
+        return got
+
+    def test_an_expansion_is_hashable_and_immutable(self) -> None:
+        one = expansion("git commit", "-m", "backticks", "`a`")
+        self.assertEqual(self.run_snippets(f"result = hash({one}) == hash({one})"), ["True"])
+
+    def test_one_expansion_and_the_commit_remedy(self) -> None:
+        self.assertEqual(
+            self.message(expansion("git commit", "-m", "backticks", "`a`")),
+            repr(
+                "the shell expands the backticks `a` inside this double-quoted -m before git sees it, so that "
+                "text silently disappears from the message. Write the message to a file and use "
+                "`git commit -F <file>` (or `gh ... --body-file <file>`)."
+            ),
+        )
+
+    def test_two_expansions_unquoted_and_the_tag_remedy(self) -> None:
+        self.assertEqual(
+            self.message(
+                expansion("git tag", "-m", "substitution", "$(a)", False),
+                expansion("git tag", "-m", "history", "!x", False),
+            ),
+            repr(
+                "the shell expands the command substitution $(a) and the history expansion !x inside this "
+                "unquoted -m before git sees it, so that text silently disappears from the message. Write the "
+                "message to a file and use `git tag -F <file>`."
+            ),
+        )
+
+    def test_only_the_first_options_expansions_are_named(self) -> None:
+        self.assertEqual(
+            self.message(
+                expansion("gh pr create", "--body", "backticks", "`a`"),
+                expansion("git commit", "-m", "history", "!x"),
+                expansion("gh pr create", "--body", "history", "!y"),
+                expansion("gh pr create", "--title", "history", "!t"),
+                expansion("gh pr create", "--body", "substitution", "$(z)"),
+            ),
+            repr(
+                "the shell expands the backticks `a`, the history expansion !y and the command substitution $(z) "
+                "inside this double-quoted --body before gh sees it, so that text silently disappears from the "
+                "message. Write the body to a file and use `gh pr create --body-file <file>`."
+            ),
+        )
+        # Options sorting before and after the first one.
+        self.assertEqual(
+            self.message(expansion("git tag", "-m", "history", "!a"), expansion("git commit", "-m", "history", "!b")),
+            repr(
+                "the shell expands the history expansion !a inside this double-quoted -m before git sees it, so "
+                "that text silently disappears from the message. Write the message to a file and use "
+                "`git tag -F <file>`."
+            ),
+        )
+        self.assertIn(
+            "expands the history expansion !a inside",
+            self.message(expansion("git commit", "-m", "history", "!a"), expansion("gh pr create", "--body", "history", "!b")),
+        )
+        self.assertIn(
+            "expands the history expansion !a and the history expansion !c inside this double-quoted --message",
+            self.message(
+                expansion("git commit", "--message", "history", "!a"),
+                expansion("git commit", "-m", "history", "!b"),
+                expansion("git commit", "--message", "history", "!c"),
+            ),
+        )
+
+    def test_names_are_listed_with_commas_and_a_last_and(self) -> None:
+        self.assertIn(
+            "expands the history expansion !a and the history expansion !b inside",
+            self.message(*(expansion("git commit", "-m", "history", "!" + c) for c in "ab")),
+        )
+        self.assertIn(
+            "expands the history expansion !a, the history expansion !b, the history expansion !c and the "
+            "history expansion !d inside",
+            self.message(*(expansion("git commit", "-m", "history", "!" + c) for c in "abcd")),
+        )
+
+    def test_a_fragment_is_one_line_cut_past_sixty_characters(self) -> None:
+        self.assertIn(
+            "expands the history expansion !" + "x" * 59 + ", the history expansion !" + "y" * 56 + "... and the "
+            "backticks `a b` inside",
+            self.message(
+                expansion("git commit", "-m", "history", "!" + "x" * 59),
+                expansion("git commit", "-m", "history", "!" + "y" * 60),
+                expansion("git commit", "-m", "backticks", "`a\nb`"),
+            ),
+        )
+
+    def test_any_other_program_writes_its_body_to_a_file(self) -> None:
+        self.assertEqual(
+            self.message(expansion("gh issue create", "--body", "history", "!x", False)),
+            repr(
+                "the shell expands the history expansion !x inside this unquoted --body before gh sees it, so "
+                "that text silently disappears from the message. Write the body to a file and use "
+                "`gh issue create --body-file <file>`."
+            ),
+        )
+
+
+class BraceExpansion(Direct):
+    """``brace_alternatives``: the words bash's brace expansion makes."""
+
+    def test_lists(self) -> None:
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "a{b,c}d": ["abd", "acd"],
+                "{a,b}": ["a", "b"],
+                "{a,b,c}": ["a", "b", "c"],
+                "{a+b,c}": ["a+b", "c"],
+                "{a,b~}": ["a", "b~"],
+                "{a,{b,c}}": ["a", "b", "c"],
+                "{a,b}{c,d}": ["ac", "ad", "bc", "bd"],
+                "x{a,b}y{c,d}": ["xayc", "xayd", "xbyc", "xbyd"],
+                "pre{,x}": ["pre", "prex"],
+                "{a,b}$": ["a$", "b$"],
+            },
+        )
+
+    def test_what_is_not_a_list(self) -> None:
+        # A parameter's braces, an unclosed brace, a group without commas
+        # (a later one may still expand).
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "${a,b}": ["${a,b}"],
+                "x${a,b}": ["x${a,b}"],
+                "xx${a,b}": ["xx${a,b}"],
+                "a{b,c": ["a{b,c"],
+                "x{y}z": ["x{y}z"],
+                "{x}{a,b}": ["{x}a", "{x}b"],
+            },
+        )
+
+    def test_sequences(self) -> None:
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "{1..3}": ["1", "2", "3"],
+                "x{1..3}": ["x1", "x2", "x3"],
+                "{1..5..2}": ["1", "3", "5"],
+                "{1..9..-3}": ["1", "4", "7"],
+                "{5..1}": ["5", "4", "3", "2", "1"],
+                "{-1..1}": ["-1", "0", "1"],
+                "{a..c}": ["a", "b", "c"],
+                "{c..a}": ["c", "b", "a"],
+                "{1..a}": None,
+                "{1..3..0}": None,
+            },
+        )
+
+    def test_at_most_256_words(self) -> None:
+        cases = ["{1..256}", "{0..255}", "{1..512..2}", "{1..257}", "{1..513..2}", "{a,b}" * 8, "{a,b}" * 9]
+        got = self.run_snippets(*(f"result = len(g.brace_alternatives({case!r}) or [])" for case in cases))
+        self.assertEqual(got, ["256", "256", "256", "0", "0", "256", "0"])

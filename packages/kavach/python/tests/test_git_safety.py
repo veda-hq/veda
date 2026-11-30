@@ -30,15 +30,104 @@ ENV = {
 ENV.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
 
 # Imports git_safety from the folder given first, runs each snippet with the
-# module as `g`, and prints repr() of what it left in `result`, or the type
-# and text of what it raised.
+# module as `g` (and the lexer's readers below), and prints repr() of what it
+# left in `result`, or the type and text of what it raised.
 READER = r"""
 import json, sys
 sys.path.insert(0, sys.argv[1])
 from kavach import git_safety as g
+
+def words(text):
+    # Each word: its text, whether computed, whether quoted, the offsets of
+    # its first quoted and computed characters, its bodies and hazards.
+    return [
+        (w.text, w.dynamic, w.quoted, w.first_quoted, w.first_dynamic, w.bodies, w.hazards)
+        for c in g.parse(text)
+        for w in c.words
+    ]
+
+def globs(text):
+    # Each word: its text, whether it globs, starts with a glob, or expands braces.
+    return [(w.text, w.glob, w.glob_leading, w.braces) for c in g.parse(text) for w in c.words]
+
+def braced(text):
+    # The first command's words after brace expansion: text, computed,
+    # started, first computed character, glob, leading glob, bodies, hazards.
+    return [
+        (w.text, w.dynamic, w.started, w.first_dynamic, w.glob, w.glob_leading, w.bodies, w.hazards)
+        for w in g.expand_braces(g.parse(text)[0].words)
+    ]
+
+def expansions(command):
+    # What the shell-expansion rule finds, as (program, flag, kind, fragment, quoted).
+    return [tuple(vars(e).values()) for e in g.analyse(command, "/", read_config=False)[1]]
+
+def with_env(env, run):
+    # run() with git's variables only as given, then the environment put back.
+    import os
+    saved = dict(os.environ)
+    for key in [key for key in os.environ if key.startswith("GIT_")]:
+        del os.environ[key]
+    os.environ.update(dict(env or ()))
+    try:
+        return run()
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+def refused(text, env=None):
+    # check()'s reason for the command run from /w, git config unread.
+    return with_env(env, lambda: g.check(text, "/w", read_config=False))
+
+def checked(text, cwd, env=None, paired=False):
+    # check()'s reason from cwd, reading git's configuration there (and with
+    # a paired change: schema.sql needs a path with changesets/).
+    import types
+    pairs = (types.SimpleNamespace(changes="schema.sql", requires="changesets/", reason="it needs a changeset."),)
+    quiet = (("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"))
+    return with_env(
+        tuple(env or ()) + quiet,
+        lambda: g.check(text, cwd, read_config=True, paired_changes=pairs if paired else ()),
+    )
+
+def scoped(text, env=None):
+    # What a script leaves in its caller's scope: its directory, injected
+    # variables, `set -a`, dropped variables; or its refusal.
+    def run():
+        analyzer = g.Analyzer("/w", read_config=False, paired_changes=(), tolerate_detection=False)
+        scope = g.Scope(cwd="/w")
+        try:
+            analyzer.script(text, "/w", 0, scope)
+        except g.Blocked as error:
+            return "blocked: " + str(error)
+        return (scope.cwd, sorted(scope.env_injected), scope.allexport, sorted(scope.env_dropped))
+    return with_env(env, run)
+
+def commands(text):
+    # Each command: its words, redirect, input and herestring targets,
+    # heredoc bodies, expanded bodies, depth, operator before it, and the
+    # words of the command piped into it.
+    return [
+        (
+            [w.text for w in c.words],
+            [w.text for w in c.redirect_targets],
+            [w.text for w in c.input_targets],
+            [w.text for w in c.herestrings],
+            c.heredocs,
+            c.expanded_bodies,
+            c.depth,
+            c.follows,
+            c.piped_from and [w.text for w in c.piped_from.words],
+        )
+        for c in g.parse(text)
+    ]
+
 out = []
 for snippet in json.loads(sys.argv[2]):
-    scope = {"g": g}
+    scope = {
+        "g": g, "words": words, "globs": globs, "braced": braced, "expansions": expansions,
+        "commands": commands, "refused": refused, "scoped": scoped, "checked": checked,
+    }
     try:
         exec(snippet, scope)
         out.append(repr(scope.get("result")))
@@ -60,7 +149,7 @@ class Direct(unittest.TestCase):
             env=ENV,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=10,
             check=False,
         )
         # A warning on loading counts: Python warns of `is` against a literal.
@@ -293,3 +382,1980 @@ class MatchingClose(Direct):
     def test_an_unbalanced_opener_is_refused(self) -> None:
         unbalanced = "raised Blocked: unbalanced '('"
         self.closes({"'a": unbalanced, "a\\": unbalanced, LONG: unbalanced})
+        self.returns("g.matching_close", {("({)", 0, "{", "}"): "raised Blocked: unbalanced '{'"})
+
+    def test_nested_openers_and_substitutions_in_double_quotes(self) -> None:
+        self.closes({"(()))": 5, "x$((1)))": 8, '"$(a)")': 7, '"$()")': 6})
+        self.returns("g.matching_close", {("{{}}}", 0, "{", "}"): 5})
+
+    def test_a_heredoc_needs_an_end_marker_after_its_operator(self) -> None:
+        # `<<` with no word after it opens none; only `<<-` strips tabs.
+        self.closes({"cat << )": 8, "<<)": 3, "cat <<x\n\tx\n)\nx\n)": 16, "cat <<-x\n\tx\n)": 13})
+
+    def test_a_backquoted_part_is_skipped_whole(self) -> None:
+        self.closes(
+            {
+                "`a`)": 4,
+                "x`ab`)": 6,
+                "x`a`b`c`)": 9,
+                "`)": "raised Blocked: unterminated backquote",
+            }
+        )
+
+
+# A plain word as `words` gives it.
+def plain(text: str) -> tuple:
+    return (text, False, False, None, None, [], [])
+
+
+ECHO = plain("echo")
+
+
+class LexedWords(Direct):
+    """What the lexer makes of each word: its text after quote removal,
+    whether it is computed or quoted, where its first quoted and computed
+    characters are, the programs it runs, and what the shell would replace."""
+
+    def test_the_first_quoted_and_computed_characters(self) -> None:
+        self.returns(
+            "words",
+            {
+                "x'y'z": [("xyz", False, True, 1, None, [], [])],
+                "a\\ b": [("a b", False, True, 1, None, [], [])],
+                "a$x$y": [("a$x$y", True, False, 1, 1, [], [])],
+                "'a'$x": [("a$x", True, True, 0, 1, [], [])],
+                "echo ab$xy": [ECHO, ("ab$xy", True, False, 2, 2, [], [])],
+            },
+        )
+
+    def test_history_expansion_is_noted_where_an_interactive_shell_makes_it(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo !x": [ECHO, ("!x", False, False, None, None, [], [("history", "!x")])],
+                "echo !x;y": [ECHO, ("!x", False, False, None, None, [], [("history", "!x")]), plain("y")],
+                "echo !'a'": [ECHO, ("!a", False, True, 1, None, [], [("history", "!")])],
+                'echo "a!b"': [ECHO, ("a!b", False, True, 0, None, [], [("history", "!b")])],
+                # Not before a blank, `=`, `(`, a closing quote or the end.
+                "echo a!": [ECHO, plain("a!")],
+                "echo !=": [ECHO, plain("!=")],
+                "echo !(": [ECHO, plain("!")],
+                "echo ! x": [ECHO, plain("!"), plain("x")],
+                'echo "!"': [ECHO, ("!", False, True, 0, None, [], [])],
+            },
+        )
+
+    def test_substitutions_and_parameters_are_computed(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo $(a) $((1)) ${a}": [
+                    ECHO,
+                    ("$(a)", True, False, 0, 0, ["a"], [("substitution", "$(a)")]),
+                    ("$((1))", True, False, 0, 0, ["(1)"], []),
+                    ("${a}", True, False, 0, 0, [], []),
+                ],
+                "x ${a}": [plain("x"), ("${a}", True, False, 0, 0, [], [])],
+                "echo ${}": [ECHO, ("${}", True, False, 0, 0, [], [])],
+                "echo ${a}'x'": [ECHO, ("${a}x", True, True, 0, 0, [], [])],
+                "echo ${a})": [ECHO, ("${a}", True, False, 0, 0, [], [])],
+                "echo $1x $ab-c $@x $- $": [
+                    ECHO,
+                    ("$1x", True, False, 0, 0, [], []),
+                    ("$ab-c", True, False, 0, 0, [], []),
+                    ("$@x", True, False, 0, 0, [], []),
+                    ("$-", True, False, 0, 0, [], []),
+                    plain("$"),
+                ],
+                "echo $_a9.b": [ECHO, ("$_a9.b", True, False, 0, 0, [], [])],
+                LONG + " $ab": [plain(LONG), ("$ab", True, False, 0, 0, [], [])],
+            },
+        )
+
+    def test_a_parameter_ends_where_its_name_or_its_one_character_does(self) -> None:
+        # What follows is read on its own: a substitution, or a `!` that
+        # would be history.
+        self.returns(
+            "words",
+            {
+                "echo $1$(a)": [ECHO, ("$1$(a)", True, False, 0, 0, ["a"], [("substitution", "$(a)")])],
+                "echo $a$(b)": [ECHO, ("$a$(b)", True, False, 0, 0, ["b"], [("substitution", "$(b)")])],
+                "echo $!x": [ECHO, ("$!x", True, False, 0, 0, [], [])],
+                "echo a$ $!": [ECHO, plain("a$"), ("$!", True, False, 0, 0, [], [])],
+            },
+        )
+
+    def test_a_dollar_before_anything_else_is_text(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo $~": [ECHO, plain("$~")],
+                "echo $}": [ECHO, plain("$}")],
+                "echo $|": [ECHO, plain("$")],
+                'echo "$" "$x" "$\'a\'"': [
+                    ECHO,
+                    ("$", False, True, None, None, [], []),
+                    ("$x", True, True, 0, 0, [], []),
+                    ("$'a'", False, True, 1, None, [], []),
+                ],
+            },
+        )
+
+    def test_the_programs_inside_a_braced_parameter(self) -> None:
+        # A body the lexer cannot read is kept whole.
+        self.returns(
+            "words",
+            {
+                "echo ${x:-$(b)}": [ECHO, ("${x:-$(b)}", True, False, 0, 0, ["b"], [])],
+                "echo ${$(b)}": [ECHO, ("${$(b)}", True, False, 0, 0, ["b"], [])],
+                "x ${$(b)}": [plain("x"), ("${$(b)}", True, False, 0, 0, ["b"], [])],
+                "echo ${$'a\\'}": [ECHO, ("${$'a\\'}", True, False, 0, 0, ["$'a\\'"], [])],
+                "x ${$'a\\'}": [plain("x"), ("${$'a\\'}", True, False, 0, 0, ["$'a\\'"], [])],
+            },
+        )
+
+    def test_ansi_c_and_locale_quoting(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo $'a'": [ECHO, ("a", False, True, 0, None, [], [])],
+                "x $'a'": [plain("x"), ("a", False, True, 0, None, [], [])],
+                'echo $"a"': [ECHO, ("a", True, True, 0, 0, [], [])],
+            },
+        )
+
+    def test_backquotes_end_at_the_first_unescaped_backquote(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo `a` x`b`y": [
+                    ECHO,
+                    ("`a`", True, False, 0, 0, ["a"], [("backticks", "`a`")]),
+                    ("x`b`y", True, False, 1, 1, ["b"], [("backticks", "`b`")]),
+                ],
+                "echo `A`": [ECHO, ("`A`", True, False, 0, 0, ["A"], [("backticks", "`A`")])],
+                "echo `` x": [ECHO, ("``", True, False, 0, 0, [""], [("backticks", "``")]), plain("x")],
+                "echo `a\\`b`": [ECHO, ("`a\\`b`", True, False, 0, 0, ["a`b"], [("backticks", "`a\\`b`")])],
+                "echo x`a\\`b\\`c`d": [
+                    ECHO,
+                    ("x`a\\`b\\`c`d", True, False, 1, 1, ["a`b`c"], [("backticks", "`a\\`b\\`c`")]),
+                ],
+                "echo \\``a`": [ECHO, ("``a`", True, True, 0, 1, ["a"], [("backticks", "`a`")])],
+                "echo \\\\`a`": [ECHO, ("\\`a`", True, True, 0, 1, ["a"], [("backticks", "`a`")])],
+                "echo `a": "raised Blocked: unterminated backquote",
+                "echo `\\`": "raised Blocked: unterminated backquote",
+            },
+        )
+
+
+class LexedCommands(Direct):
+    """How the lexer splits a script into commands."""
+
+    def test_a_heredoc_body_expands_only_under_an_unquoted_marker(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "cat <<'E'\n$(x)\nE": [(["cat"], [], [], [], ["$(x)"], [], 0, "", None)],
+                "cat <<E\n$(x)\nE": [(["cat"], [], [], [], ["$(x)"], ["x"], 0, "", None)],
+                "cat <<-E\n\t$(x)\n\tE\nls": [
+                    (["cat"], [], [], [], ["$(x)"], ["x"], 0, "", None),
+                    (["ls"], [], [], [], [], [], 0, "\n", None),
+                ],
+            },
+        )
+
+    def test_a_command_of_redirects_alone_is_a_command(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "< in": [([], [], ["in"], [], [], [], 0, "", None)],
+                "<<< s": [([], [], [], ["s"], [], [], 0, "", None)],
+                "> out": [([], ["out"], [], [], [], [], 0, "", None)],
+            },
+        )
+
+    def test_a_newline_after_an_and_or_a_pipe_continues_the_list(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "a &&\n b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "&&", None)],
+                "a |\n b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "|", ["a"])],
+                "a | b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "|", ["a"])],
+                "a |& b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "|&", ["a"])],
+                # Any other operator, or a newline after anything else, starts anew.
+                "a && ; b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, ";", None)],
+                "a ;\n b": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "\n", None)],
+                "a\nb": [(["a"], [], [], [], [], [], 0, "", None), (["b"], [], [], [], [], [], 0, "\n", None)],
+                "(a) && b": [(["a"], [], [], [], [], [], 1, "(", None), (["b"], [], [], [], [], [], 0, "&&", None)],
+            },
+        )
+
+
+def cmd(
+    words: list[str],
+    *,
+    redirects: tuple[str, ...] = (),
+    inputs: tuple[str, ...] = (),
+    herestrings: tuple[str, ...] = (),
+    heredocs: tuple[str, ...] = (),
+    expanded: tuple[str, ...] = (),
+    depth: int = 0,
+    follows: str = "",
+) -> tuple:
+    """A command as `commands` gives it, with nothing piped into it."""
+    return (words, [*redirects], [*inputs], [*herestrings], [*heredocs], [*expanded], depth, follows, None)
+
+
+class HeredocBodiesRead(Direct):
+    """At a newline, the lexer reads each pending heredoc's body up to its
+    end marker's line, or to the text's end."""
+
+    def test_a_body_ends_at_its_marker_line(self) -> None:
+        self.returns(
+            "commands",
+            {
+                # Lines sorting before and after the marker are body.
+                "cat <<E\nAAA\nzzz\nE\nls": [cmd(["cat"], heredocs=("AAA\nzzz",)), cmd(["ls"], follows="\n")],
+                "cat <<EOF\nx\nEOF\nls": [cmd(["cat"], heredocs=("x",)), cmd(["ls"], follows="\n")],
+                "cat <<E\n\tE\nE": [cmd(["cat"], heredocs=("\tE",))],
+                "cat <<-E\n\tx\n\tE": [cmd(["cat"], heredocs=("x",))],
+                "cat <<A <<B\nA\nb\nB\nls": [cmd(["cat"], heredocs=("", "b")), cmd(["ls"], follows="\n")],
+                "cat <<''\n\nls": [cmd(["cat"], heredocs=("",)), cmd(["ls"], follows="\n")],
+                LONG + " <<E\nb\nE": [cmd([LONG], heredocs=("b",))],
+            },
+        )
+
+    def test_a_body_with_no_marker_runs_to_the_end(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "cat <<E\nx": [cmd(["cat"], heredocs=("x",))],
+                "cat <<E\n": [cmd(["cat"], heredocs=("",))],
+                "cat <<A\nA\n": [cmd(["cat"], heredocs=("",))],
+                "cat <<E": [cmd(["cat"], heredocs=("",))],
+                "cat <<A <<B": [cmd(["cat"], heredocs=("", ""))],
+            },
+        )
+
+    def test_a_body_is_read_at_the_newline_and_its_substitutions_expand(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "cat <<E; x\nbody\nE": [cmd(["cat"], heredocs=("body",)), cmd(["x"], follows=";")],
+                "cat <<E\n$(x)\n`y`\nE": [cmd(["cat"], heredocs=("$(x)\n`y`",), expanded=("x", "y"))],
+            },
+        )
+
+
+class Escapes(Direct):
+    """A backslash quotes the character after it; before a newline it joins
+    the lines."""
+
+    def test_a_backslash_quotes_the_next_character(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo a\\;b": [ECHO, ("a;b", False, True, 1, None, [], [])],
+                "a\\\tb": [("a\tb", False, True, 1, None, [], [])],
+                "\\$x": [("$x", False, True, 0, None, [], [])],
+                "ab\\cd\\ef": [("abcdef", False, True, 2, None, [], [])],
+            },
+        )
+
+    def test_a_backslash_newline_joins_the_lines(self) -> None:
+        self.returns(
+            "words",
+            {"ab\\\ncd": [plain("abcd")], "echo \\\nx": [ECHO, plain("x")], "x\\\n\\\ny": [plain("xy")]},
+        )
+        self.returns("commands", {"a\\\nb": [cmd(["ab"])]})
+
+    def test_a_trailing_backslash_is_refused(self) -> None:
+        self.returns("words", {"a\\": "raised Blocked: trailing backslash", "abc\\": "raised Blocked: trailing backslash"})
+
+
+class Quotes(Direct):
+    def test_single_quotes(self) -> None:
+        self.returns(
+            "words",
+            {
+                "echo '' x": [ECHO, ("", False, True, 0, None, [], []), plain("x")],
+                "ab'cd'ef'gh'": [("abcdefgh", False, True, 2, None, [], [])],
+                "''''": [("", False, True, 0, None, [], [])],
+                "echo 'a": "raised Blocked: unterminated single quote",
+            },
+        )
+
+    def test_double_quotes(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo ""': [ECHO, ("", False, True, None, None, [], [])],
+                'echo "a"': [ECHO, ("a", False, True, 0, None, [], [])],
+                'echo "abc': "raised Blocked: unterminated double quote",
+                'echo "' + LONG: "raised Blocked: unterminated double quote",
+            },
+        )
+
+    def test_inside_double_quotes_a_backslash_escapes_only_five_characters(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo "a\\$b"': [ECHO, ("a$b", False, True, 0, None, [], [])],
+                'echo "ab\\"c"': [ECHO, ('ab"c', False, True, 0, None, [], [])],
+                'echo "\\\\"': [ECHO, ("\\", False, True, 0, None, [], [])],
+                'echo "a\\`b"': [ECHO, ("a`b", False, True, 0, None, [], [])],
+                'echo "a\\\nb"': [ECHO, ("ab", False, True, 0, None, [], [])],
+                'echo "abc\\$d\\\ne"': [ECHO, ("abc$de", False, True, 0, None, [], [])],
+                'echo "\\x"': [ECHO, ("\\x", False, True, 0, None, [], [])],
+                'echo "\\ x"': [ECHO, ("\\ x", False, True, 0, None, [], [])],
+            },
+        )
+
+    def test_a_backslash_before_a_bang_stays_and_stops_history(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo "x\\!y"': [ECHO, ("x\\!y", False, True, 0, None, [], [])],
+                'echo "\\!x"': [ECHO, ("\\!x", False, True, 0, None, [], [])],
+                'echo "A!b"': [ECHO, ("A!b", False, True, 0, None, [], [("history", "!b")])],
+            },
+        )
+
+
+class Comments(Direct):
+    def test_a_comment_starts_a_word_and_runs_to_its_newline(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "#x\nls": [cmd(["ls"], follows="\n")],
+                "ls # a\nb": [cmd(["ls"]), cmd(["b"], follows="\n")],
+                "ls #": [cmd(["ls"])],
+            },
+        )
+        self.returns("words", {"echo a#b": [ECHO, plain("a#b")], "'a'#b": [("a#b", False, True, 0, None, [], [])]})
+
+    def test_a_carriage_return_is_text(self) -> None:
+        self.returns("words", {"echo a\rb": [ECHO, plain("a\rb")]})
+
+
+class ProcessSubstitutions(Direct):
+    def test_a_process_substitution_is_a_computed_word_that_runs_its_body(self) -> None:
+        self.returns(
+            "words",
+            {
+                "x <(a)": [plain("x"), ("<(a)", True, False, 0, 0, ["a"], [])],
+                "xy <(a) >(b)": [plain("xy"), ("<(a)", True, False, 0, 0, ["a"], []), (">(b)", True, False, 0, 0, ["b"], [])],
+                "cat <(a b)": [plain("cat"), ("<(a b)", True, False, 0, 0, ["a b"], [])],
+                "cat <('x)')": [plain("cat"), ("<('x)')", True, False, 0, 0, ["'x)'"], [])],
+                "<(a)": [("<(a)", True, False, 0, 0, ["a"], [])],
+            },
+        )
+        # With a blank before the parenthesis it is a redirect and a subshell.
+        self.returns("commands", {"x < (a)": [cmd(["x"]), cmd([], inputs=("a",), depth=1, follows="(")]})
+
+
+class Redirects(Direct):
+    def test_a_digit_word_before_a_redirect_is_its_descriptor(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "2>err ls": [cmd(["ls"], redirects=("err",))],
+                "echo 12>x": [cmd(["echo"], redirects=("x",))],
+                "'2'>x ls": [cmd(["2", "ls"], redirects=("x",))],
+                "a2>x": [cmd(["a2"], redirects=("x",))],
+                "2 >x": [cmd(["2"], redirects=("x",))],
+            },
+        )
+
+    def test_each_redirect_names_what_it_reads_or_writes(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "ls <x": [cmd(["ls"], inputs=("x",))],
+                "ls <&3": [cmd(["ls"], inputs=("3",))],
+                "ls <<<x": [cmd(["ls"], herestrings=("x",))],
+                "ls &>>x": [cmd(["ls"], redirects=("x",))],
+                "ls >&2": [cmd(["ls"], redirects=("2",))],
+                "ls <>x": [cmd(["ls"], redirects=("x",))],
+                "ls >|x": [cmd(["ls"], redirects=("x",))],
+                "ls &>x": [cmd(["ls"], redirects=("x",))],
+                "ls >>x": [cmd(["ls"], redirects=("x",))],
+            },
+        )
+
+
+class Subshells(Direct):
+    def test_each_command_has_its_subshell_depth(self) -> None:
+        self.returns(
+            "commands",
+            {
+                "((a) b) c": [cmd(["a"], depth=2, follows="("), cmd(["b"], depth=1, follows=")"), cmd(["c"], follows=")")],
+                "(((a) b) c) d": [
+                    cmd(["a"], depth=3, follows="("),
+                    cmd(["b"], depth=2, follows=")"),
+                    cmd(["c"], depth=1, follows=")"),
+                    cmd(["d"], follows=")"),
+                ],
+                "(((a))) b": [cmd(["a"], depth=3, follows="("), cmd(["b"], follows=")")],
+                "((a) ; b) c": [cmd(["a"], depth=2, follows="("), cmd(["b"], depth=1, follows=";"), cmd(["c"], follows=")")],
+                "((a) && b) || c": [cmd(["a"], depth=2, follows="("), cmd(["b"], depth=1, follows="&&"), cmd(["c"], follows="||")],
+                "(a) ; b": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows=";")],
+                "(a)& b": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows="&")],
+                "(a);; b": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows=";;")],
+                "(a)\nb": [cmd(["a"], depth=1, follows="("), cmd(["b"], follows="\n")],
+                # A stray closer goes no lower than the top.
+                ") a": [cmd(["a"], follows=")")],
+            },
+        )
+
+
+class Globs(Direct):
+    def test_a_glob_or_brace_expansion_marks_its_word(self) -> None:
+        self.returns(
+            "globs",
+            {
+                "echo a* ?b [c] {a,b} ~a,b} x{y} {a, b} {1..3} {a {a,b": [
+                    ("echo", False, False, False),
+                    ("a*", True, False, False),
+                    ("?b", True, True, False),
+                    ("[c]", True, True, False),
+                    ("{a,b}", True, True, True),
+                    ("~a,b}", False, False, False),
+                    ("x{y}", False, False, False),
+                    ("{a,", False, False, False),
+                    ("b}", False, False, False),
+                    ("{1..3}", True, True, True),
+                    ("{a", False, False, False),
+                    ("{a,b", False, False, False),
+                ],
+                "*x x*": [("*x", True, True, False), ("x*", True, False, False)],
+                "echo }a{b,c}": [("echo", False, False, False), ("}a{b,c}", True, False, True)],
+                "echo {,a}": [("echo", False, False, False), ("{,a}", True, True, True)],
+            },
+        )
+
+
+class InsideDoubleQuotes(Direct):
+    def test_substitutions_parameters_and_text_inside_double_quotes(self) -> None:
+        self.returns(
+            "words",
+            {
+                'echo "`a`" "a$b" "a\\b"': [
+                    ECHO,
+                    ("`a`", True, True, 0, 0, ["a"], [("backticks", "`a`")]),
+                    ("a$b", True, True, 0, 1, [], []),
+                    ("a\\b", False, True, 0, None, [], []),
+                ],
+                'ab "cd"': [plain("ab"), ("cd", False, True, 0, None, [], [])],
+            },
+        )
+
+
+class SubstitutionBodies(Direct):
+    def test_the_programs_inside_braced_parameter_text(self) -> None:
+        # Text the lexer cannot read is one program, whole.
+        self.returns("g.substitution_bodies", {"$(a) `b`": ["a", "b"], "x": [], "$'a\\'": ["$'a\\'"]})
+
+
+class HeredocMessages(Direct):
+    """``heredoc_message``: a `$(...)` body that is one plain `cat` reading
+    one heredoc whose body runs nothing."""
+
+    def test_the_idiom(self) -> None:
+        self.returns("g.heredoc_message", {"cat <<'E'\nx\nE": True, "cat <<E\nx\nE": True})
+
+    def test_anything_else(self) -> None:
+        self.returns(
+            "g.heredoc_message",
+            {
+                "cat <<E\n$(x)\nE": False,
+                "cat <<'E'\nx\nE\nls": False,
+                "": False,
+                "'": False,
+                "cat": False,
+                "dog <<'E'\nx\nE": False,
+                "bat <<'E'\nx\nE": False,
+                "$cat <<'E'\nx\nE": False,
+                "'cat' <<'E'\nx\nE": False,
+                "cat x <<'E'\nx\nE": False,
+                "cat <<'A' <<'B'\nA\nB": False,
+                "cat <<'E' >x\nx\nE": False,
+                "cat <<'E' <x\nx\nE": False,
+                "cat <<'E' <<<x\nx\nE": False,
+            },
+        )
+
+
+class Options(Direct):
+    def test_no_verify_and_its_abbreviations(self) -> None:
+        self.returns(
+            "g.is_no_verify",
+            {
+                "--no-verify": True,
+                "--no-v": True,
+                "--no-verify=1": True,
+                "--no-ver=x": True,
+                "--no-": False,
+                "--no-vx": False,
+                "--no-verifyx": False,
+                "-n": False,
+            },
+        )
+
+    def test_the_history_rewriting_options_and_their_abbreviations(self) -> None:
+        self.returns(
+            "g.dangerous_long",
+            {
+                "--force": "--force",
+                "--f": "--force",
+                "--fo=x": "--force",
+                "--force-w": "--force-with-lease",
+                "--force-with-lease=a": "--force-with-lease",
+                "--mi": "--mirror",
+                "--m": "--mirror",
+                "--": None,
+                "-f": None,
+                "--x": None,
+                "--forcex": None,
+            },
+        )
+
+    def test_message_and_its_abbreviations(self) -> None:
+        self.returns(
+            "g.is_message_option",
+            {
+                "--message": True,
+                "--m": True,
+                "--mes": True,
+                "--": False,
+                "-": False,
+                "-m": False,
+                "--messages": False,
+                "--x": False,
+            },
+        )
+
+
+def expansion(program: str, flag: str, kind: str, fragment: str, quoted: bool = True) -> str:
+    return f"g.Expansion({program!r}, {flag!r}, {kind!r}, {fragment!r}, {quoted})"
+
+
+class ShellExpansionMessages(Direct):
+    """``shell_expansion_message`` names each expansion of the first option
+    found, and the remedy for its program."""
+
+    def message(self, *found: str) -> str:
+        (got,) = self.run_snippets(f"result = g.shell_expansion_message([{', '.join(found)}])")
+        return got
+
+    def test_an_expansion_is_hashable_and_immutable(self) -> None:
+        one = expansion("git commit", "-m", "backticks", "`a`")
+        self.assertEqual(self.run_snippets(f"result = hash({one}) == hash({one})"), ["True"])
+
+    def test_one_expansion_and_the_commit_remedy(self) -> None:
+        self.assertEqual(
+            self.message(expansion("git commit", "-m", "backticks", "`a`")),
+            repr(
+                "the shell expands the backticks `a` inside this double-quoted -m before git sees it, so that "
+                "text silently disappears from the message. Write the message to a file and use "
+                "`git commit -F <file>` (or `gh ... --body-file <file>`)."
+            ),
+        )
+
+    def test_two_expansions_unquoted_and_the_tag_remedy(self) -> None:
+        self.assertEqual(
+            self.message(
+                expansion("git tag", "-m", "substitution", "$(a)", False),
+                expansion("git tag", "-m", "history", "!x", False),
+            ),
+            repr(
+                "the shell expands the command substitution $(a) and the history expansion !x inside this "
+                "unquoted -m before git sees it, so that text silently disappears from the message. Write the "
+                "message to a file and use `git tag -F <file>`."
+            ),
+        )
+
+    def test_only_the_first_options_expansions_are_named(self) -> None:
+        self.assertEqual(
+            self.message(
+                expansion("gh pr create", "--body", "backticks", "`a`"),
+                expansion("git commit", "-m", "history", "!x"),
+                expansion("gh pr create", "--body", "history", "!y"),
+                expansion("gh pr create", "--title", "history", "!t"),
+                expansion("gh pr create", "--body", "substitution", "$(z)"),
+            ),
+            repr(
+                "the shell expands the backticks `a`, the history expansion !y and the command substitution $(z) "
+                "inside this double-quoted --body before gh sees it, so that text silently disappears from the "
+                "message. Write the body to a file and use `gh pr create --body-file <file>`."
+            ),
+        )
+        # Options sorting before and after the first one.
+        self.assertEqual(
+            self.message(expansion("git tag", "-m", "history", "!a"), expansion("git commit", "-m", "history", "!b")),
+            repr(
+                "the shell expands the history expansion !a inside this double-quoted -m before git sees it, so "
+                "that text silently disappears from the message. Write the message to a file and use "
+                "`git tag -F <file>`."
+            ),
+        )
+        self.assertIn(
+            "expands the history expansion !a inside",
+            self.message(expansion("git commit", "-m", "history", "!a"), expansion("gh pr create", "--body", "history", "!b")),
+        )
+        self.assertIn(
+            "expands the history expansion !a and the history expansion !c inside this double-quoted --message",
+            self.message(
+                expansion("git commit", "--message", "history", "!a"),
+                expansion("git commit", "-m", "history", "!b"),
+                expansion("git commit", "--message", "history", "!c"),
+            ),
+        )
+
+    def test_names_are_listed_with_commas_and_a_last_and(self) -> None:
+        self.assertIn(
+            "expands the history expansion !a and the history expansion !b inside",
+            self.message(*(expansion("git commit", "-m", "history", "!" + c) for c in "ab")),
+        )
+        self.assertIn(
+            "expands the history expansion !a, the history expansion !b, the history expansion !c and the "
+            "history expansion !d inside",
+            self.message(*(expansion("git commit", "-m", "history", "!" + c) for c in "abcd")),
+        )
+
+    def test_a_fragment_is_one_line_cut_past_sixty_characters(self) -> None:
+        self.assertIn(
+            "expands the history expansion !" + "x" * 59 + ", the history expansion !" + "y" * 56 + "... and the "
+            "backticks `a b` inside",
+            self.message(
+                expansion("git commit", "-m", "history", "!" + "x" * 59),
+                expansion("git commit", "-m", "history", "!" + "y" * 60),
+                expansion("git commit", "-m", "backticks", "`a\nb`"),
+            ),
+        )
+
+    def test_any_other_program_writes_its_body_to_a_file(self) -> None:
+        self.assertEqual(
+            self.message(expansion("gh issue create", "--body", "history", "!x", False)),
+            repr(
+                "the shell expands the history expansion !x inside this unquoted --body before gh sees it, so "
+                "that text silently disappears from the message. Write the body to a file and use "
+                "`gh issue create --body-file <file>`."
+            ),
+        )
+
+
+class BraceExpansion(Direct):
+    """``brace_alternatives``: the words bash's brace expansion makes."""
+
+    def test_lists(self) -> None:
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "a{b,c}d": ["abd", "acd"],
+                "{a,b}": ["a", "b"],
+                "{a,b,c}": ["a", "b", "c"],
+                "{a+b,c}": ["a+b", "c"],
+                "{a,b~}": ["a", "b~"],
+                "{a,{b,c}}": ["a", "b", "c"],
+                "{a,b}{c,d}": ["ac", "ad", "bc", "bd"],
+                "x{a,b}y{c,d}": ["xayc", "xayd", "xbyc", "xbyd"],
+                "pre{,x}": ["pre", "prex"],
+                "{a,b}$": ["a$", "b$"],
+            },
+        )
+
+    def test_what_is_not_a_list(self) -> None:
+        # A parameter's braces, an unclosed brace, a group without commas
+        # (a later one may still expand).
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "${a,b}": ["${a,b}"],
+                "x${a,b}": ["x${a,b}"],
+                "xx${a,b}": ["xx${a,b}"],
+                "a{b,c": ["a{b,c"],
+                "x{y}z": ["x{y}z"],
+                "{x}{a,b}": ["{x}a", "{x}b"],
+            },
+        )
+
+    def test_sequences(self) -> None:
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "{1..3}": ["1", "2", "3"],
+                "x{1..3}": ["x1", "x2", "x3"],
+                "{1..5..2}": ["1", "3", "5"],
+                "{1..9..-3}": ["1", "4", "7"],
+                "{5..1}": ["5", "4", "3", "2", "1"],
+                "{-1..1}": ["-1", "0", "1"],
+                "{a..c}": ["a", "b", "c"],
+                "{c..a}": ["c", "b", "a"],
+                "{1..a}": None,
+                "{1..3..0}": None,
+            },
+        )
+
+    def test_at_most_256_words(self) -> None:
+        cases = ["{1..256}", "{0..255}", "{1..512..2}", "{1..257}", "{1..513..2}", "{a,b}" * 8, "{a,b}" * 9]
+        got = self.run_snippets(*(f"result = len(g.brace_alternatives({case!r}) or [])" for case in cases))
+        self.assertEqual(got, ["256", "256", "256", "0", "0", "256", "0"])
+
+    def test_a_sequence_of_more_than_256_words_is_refused_however_it_runs(self) -> None:
+        cases = ["{256..1}", "{1..255}", "{257..1}", "{1..1000000000}"]
+        got = self.run_snippets(*(f"result = len(g.brace_alternatives({case!r}) or [])" for case in cases))
+        self.assertEqual(got, ["256", "255", "0", "0"])
+
+    def test_sequence_bounds_and_steps(self) -> None:
+        self.returns(
+            "g.brace_alternatives",
+            {
+                "{1..1}": ["1"],
+                "{a..a}": ["a"],
+                "{9..1..2}": ["9", "7", "5", "3", "1"],
+                "{c..a..2}": ["c", "a"],
+                "{a..e..2}": ["a", "c", "e"],
+                "{A..C}": ["A", "B", "C"],
+                "{1..10..3}": ["1", "4", "7", "10"],
+                "{10..1..3}": ["10", "7", "4", "1"],
+                "{-3..-1}": ["-3", "-2", "-1"],
+                "{3..-1..2}": ["3", "1", "-1"],
+                "{a..1}": None,
+            },
+        )
+
+
+class BracedWords(Direct):
+    """``expand_braces`` turns a brace word into the words bash makes of it."""
+
+    def test_a_list_becomes_its_words(self) -> None:
+        word = ("{a,b}", False, True, None, False, False, [], [])
+        self.returns(
+            "braced",
+            {
+                "echo {a,b}": [
+                    ("echo", False, True, None, False, False, [], []),
+                    ("a", False, True, None, False, False, [], []),
+                    ("b", False, True, None, False, False, [], []),
+                ],
+                # A quoted brace expands nothing; a later word still does.
+                "echo '{'a,b} {c,d}": [
+                    ("echo", False, True, None, False, False, [], []),
+                    word,
+                    ("c", False, True, None, False, False, [], []),
+                    ("d", False, True, None, False, False, [], []),
+                ],
+            },
+        )
+
+    def test_only_the_first_word_keeps_the_hazards(self) -> None:
+        self.returns(
+            "braced",
+            {
+                "echo {a,b}!x": [
+                    ("echo", False, True, None, False, False, [], []),
+                    ("a!x", False, True, None, False, False, [], [("history", "!x")]),
+                    ("b!x", False, True, None, False, False, [], []),
+                ],
+            },
+        )
+
+    def test_each_word_globs_by_its_own_text(self) -> None:
+        self.returns(
+            "braced",
+            {
+                "echo {*a,b} {?a,[b} {a,b*}": [
+                    ("echo", False, True, None, False, False, [], []),
+                    ("*a", False, True, None, True, True, [], []),
+                    ("b", False, True, None, False, False, [], []),
+                    ("?a", False, True, None, True, True, [], []),
+                    ("[b", False, True, None, True, True, [], []),
+                    ("a", False, True, None, False, False, [], []),
+                    ("b*", False, True, None, True, False, [], []),
+                ],
+            },
+        )
+
+    def test_a_word_this_reader_cannot_expand_is_computed(self) -> None:
+        echo = ("echo", False, True, None, False, False, [], [])
+        self.returns(
+            "braced",
+            {
+                "echo {a,'b'} {c,d}": [
+                    echo,
+                    ("{a,b}", True, True, 0, False, False, [], []),
+                    ("c", False, True, None, False, False, [], []),
+                    ("d", False, True, None, False, False, [], []),
+                ],
+                "echo {1..300}": [echo, ("{1..300}", True, True, 0, False, False, [], [])],
+                "echo {a,b}$(x)": [echo, ("{a,b}$(x)", True, True, 0, False, False, ["x"], [("substitution", "$(x)")])],
+                "echo $x{a,b}": [echo, ("$x{a,b}", True, True, 0, False, False, [], [])],
+                # An assignment's braces stay as they are.
+                "echo x={a,b}": [echo, ("x={a,b}", False, True, None, True, False, [], [])],
+            },
+        )
+
+
+class MessageExpansions(Direct):
+    """What the shell-expansion rule notes in a message value."""
+
+    def test_a_value_that_is_wholly_one_substitution_loses_nothing(self) -> None:
+        self.returns("expansions", {'git commit -m "$(b)"': [], 'git commit -m "`b`"': []})
+
+    def test_a_substitution_inside_other_text_is_noted_once(self) -> None:
+        self.returns(
+            "expansions",
+            {
+                'git commit -m " $(b)"': [("git commit", "-m", "substitution", "$(b)", True)],
+                'git commit -m "x$(b)"': [("git commit", "-m", "substitution", "$(b)", True)],
+                'git commit -m "x`b`"': [("git commit", "-m", "backticks", "`b`", True)],
+                'git commit -m "!x"': [("git commit", "-m", "history", "!x", True)],
+                'git commit -m "a!x" -m "a!x"': [("git commit", "-m", "history", "!x", True)],
+                'git commit -m "$(a)$(b)"': [
+                    ("git commit", "-m", "substitution", "$(a)", True),
+                    ("git commit", "-m", "substitution", "$(b)", True),
+                ],
+            },
+        )
+
+
+FORCE = (
+    "'git push --force' is forbidden.\nNever rewrite a pushed branch. To refresh it against main, merge instead:\n"
+    "  git fetch origin main && git merge origin/main\nthen resolve any conflicts, commit, and `git push` normally.\n"
+    "If a history rewrite is genuinely unavoidable, stop and ask the user to run it."
+)
+HOOKS = " Hooks auto-validate every commit and push; fix what they report instead of bypassing them."
+COMPUTED = " is computed at run time and its arguments run git or override hooks or pushes." + HOOKS
+TOO_DEEP = "nested shell programs too deep to verify"
+LOST = (
+    "'GIT_DIR' is set for this guard, and the command runs git without it, so git would read a repository or "
+    "configuration the guard did not check." + HOOKS
+)
+
+
+def nested_heredocs(depth: int) -> str:
+    """`cat <<E1` whose body runs `$(cat <<E2 …)`, ``depth`` deep."""
+    body = "true"
+    for n in range(1, depth + 1):
+        body = f"cat <<E{n}\n$({body}\n)\nE{n}"
+    return body
+
+
+class Scripts(Direct):
+    """``Analyzer.script``: an unparseable script, subshell directories, and
+    the programs a command runs."""
+
+    def test_an_unparseable_script_is_refused_only_when_it_runs_git(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo 'x": None,
+                "git push 'x": "the command cannot be parsed (unterminated single quote) and runs git or mentions a hook or push override",
+                "echo --force 'x": "the command cannot be parsed (unterminated single quote) and runs git or mentions a hook or push override",
+            },
+        )
+
+    def test_a_subshell_restores_the_directory_it_started_in(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "cd /a": ("/a", [], False, []),
+                "(cd /a) ; cd b": ("/w/b", [], False, []),
+                "(cd /a ; (cd /b) ; cd c) ; cd d": ("/w/d", [], False, []),
+                "((cd /a) ; cd b) ; cd c": ("/w/c", [], False, []),
+                "cd /a ; ( ( cd /b ) ) ; cd c": ("/a/c", [], False, []),
+                "( cd /a ; ( cd /b ) ; cd c )": ("/a/c", [], False, []),
+                "(true ; (cd /q ; (cd /r) ; true))": ("/q", [], False, []),
+                "(true ; ((cd /q) ; true))": ("/w", [], False, []),
+                # Nothing after the last subshell restores it.
+                "(cd /a ; (cd /b ; (cd /c)))": ("/c", [], False, []),
+                "cd $X ; cd b": ("\0unresolved", [], False, []),
+                "cd": ("/w", [], False, []),
+                "cd /a b": ("/a", [], False, []),
+            },
+        )
+
+    def test_the_programs_a_command_runs_are_read(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo $(git push --force)": FORCE,
+                "echo x > $(git push --force)": FORCE,
+                "cat < $(git push --force)": FORCE,
+                "cat <<< $(git push --force)": FORCE,
+                "cat <<E\n$(git push --force)\nE": FORCE,
+            },
+        )
+
+    def test_each_nested_program_counts_towards_the_limit(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo " + "$(echo " * 6 + "true" + ")" * 6: None,
+                "echo " + "$(echo " * 7 + "true" + ")" * 7: TOO_DEEP,
+                "cat <<E\n" + "$(echo " * 6 + "true" + ")" * 6 + "\nE": None,
+                "cat <<E\n" + "$(echo " * 7 + "true" + ")" * 7 + "\nE": TOO_DEEP,
+                nested_heredocs(6): None,
+                nested_heredocs(7): TOO_DEEP,
+                "eval " * 6 + "true": None,
+                "eval " * 7 + "true": TOO_DEEP,
+            },
+        )
+
+    def test_a_redirect_into_git_config_or_hooks_is_refused(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo x > .git/config": "writing '.git/config' directly can disable the repository hooks." + HOOKS,
+                "echo x > .git/hooks/pre-commit": "writing '.git/hooks/pre-commit' directly can disable the repository hooks." + HOOKS,
+                "echo x > $X": None,
+                "echo x > out": None,
+            },
+        )
+
+
+class CommandPrefixes(Direct):
+    """Assignments, wrappers, `function` and `coproc` before the command."""
+
+    def test_wrappers_and_assignments_are_read_past(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "env nice git push --force": FORCE,
+                "env FOO=1 git push --force": FORCE,
+                "FOO=1 BAR=2 env nice FOO=3 git push --force": FORCE,
+                "/usr/bin/env git push --force": FORCE,
+                "env -C $D git push --force": FORCE,
+                "env -C /a git status": None,
+                "A=1 " * 300: None,
+            },
+        )
+
+    def test_function_and_coproc(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "function f { git push --force; }": FORCE,
+                "function f git push --force": FORCE,
+                "function": None,
+                "git function x": None,
+                "coproc git push --force": FORCE,
+                "coproc { git push --force; }": FORCE,
+                "coproc NAME { git push --force; }": FORCE,
+                "A=1 coproc NAME { git push --force; }": FORCE,
+                "A=1 B=2 coproc NAME { git push --force; }": FORCE,
+                # `coproc NAME cmd` runs NAME; a NAME is skipped only before a group.
+                "coproc NAME git push --force": None,
+                "{ coproc NAME git push --force": None,
+                "coproc '(' git push --force": None,
+                "coproc NAME '(' git push --force": None,
+                "cat x y": None,
+            },
+        )
+
+    def test_a_computed_command_whose_arguments_run_git_is_refused(self) -> None:
+        self.returns(
+            "refused",
+            {
+                '$"coproc" git status': "'coproc'" + COMPUTED,
+                '$"function" git status': "'function'" + COMPUTED,
+                "$D/env git status": "'$D/env'" + COMPUTED,
+                "$X push --force": "'$X'" + COMPUTED,
+                "$X --no-ver": "'$X'" + COMPUTED,
+                "$X git": "'$X'" + COMPUTED,
+                "$X a git": "'$X'" + COMPUTED,
+                "$(echo git) status": None,
+                "$X status": None,
+            },
+        )
+
+
+class GitVariables(Direct):
+    """How assignments, `export`, `unset` and their kin carry git's
+    configuration variables to later commands."""
+
+    def test_an_assignment_alone_is_exported_only_when_it_already_is(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "set -a ; GIT_DIR=x": ("/w", ["GIT_DIR"], True, []),
+                "GIT_DIR=x": ("/w", [], False, []),
+                ("GIT_DIR=x", (("GIT_DIR", "/h"),)): ("/w", ["GIT_DIR"], False, []),
+                "export GIT_DIR=x ; GIT_DIR=y": ("/w", ["GIT_DIR"], False, []),
+            },
+        )
+
+    def test_export_and_export_n(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "export GIT_DIR ; export GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "export FOO GIT_WORK_TREE=1 9x": ("/w", ["GIT_WORK_TREE"], False, []),
+                "export -n GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "export -an GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "export -n $X GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "export GIT_DIR ; export -n GIT_DIR ; export -n GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                # Only `export` takes -n; any other declaration reads as an export.
+                "local -n GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "declare -n GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "typeset GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+                "readonly GIT_DIR": ("/w", ["GIT_DIR"], False, []),
+            },
+        )
+
+    def test_unset(self) -> None:
+        self.returns(
+            "scoped",
+            {
+                "unset GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "unset GIT_DIR GIT_DIR": ("/w", [], False, ["GIT_DIR"]),
+                "unset FOO GIT_CONFIG_COUNT": ("/w", [], False, ["GIT_CONFIG_COUNT"]),
+                "unset $X": ("/w", [], False, ["*"]),
+                "unset $X $Y": ("/w", [], False, ["*"]),
+                "xargs GIT_DIR": ("/w", [], False, []),
+            },
+        )
+
+    def test_an_injected_variable_reaches_nested_programs(self) -> None:
+        injected = "'GIT_CONFIG_COUNT' was set earlier in this command and injects git configuration through the environment." + HOOKS
+        self.returns(
+            "refused",
+            {
+                "GIT_DIR=x git status": "'GIT_DIR' injects git configuration or repository selection through the environment, which this guard cannot verify." + HOOKS,
+                "GIT_DIR=x ls": None,
+                "GIT_CONFIG_COUNT=1 bash -c 'git status'": injected,
+                # The variable the nested program inherited comes first.
+                "GIT_CONFIG_COUNT=1 bash -c 'export GIT_DIR ; git status'": injected,
+            },
+        )
+
+    def test_a_hook_selector_dropped_for_a_program_that_runs_git(self) -> None:
+        hook = (("GIT_DIR", "/h"),)
+        self.returns(
+            "refused",
+            {
+                ("env -u GIT_DIR bash -c 'git status'", hook): LOST,
+                ("unset GIT_DIR ; env -u GIT_DIR bash -c 'git status'", hook): LOST,
+                ("env -u GIT_DIR bash -c x", hook): None,
+                ("env -u GIT_DIR ls", hook): None,
+            },
+        )
+
+
+class CommandKinds(Direct):
+    def test_eval(self) -> None:
+        self.returns(
+            "refused",
+            {"eval $x": "eval of a computed string cannot be verified", "eval x $y": "eval of a computed string cannot be verified"},
+        )
+
+    def test_an_inline_interpreter_program_is_read_for_the_telltale_words(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "python3 -c 'x --force'": "an inline python3 program mentions a hook or push override." + HOOKS,
+                "python3.12 -c 'x --force'": "an inline python3.12 program mentions a hook or push override." + HOOKS,
+                "python3 --no-verify": "an inline python3 program mentions a hook or push override." + HOOKS,
+                "ruby -e x --no-verify": "an inline ruby program mentions a hook or push override." + HOOKS,
+                # The program's own path is not its text.
+                "/x/--force/python3 -c x": None,
+                "yes git push --force": None,
+                "zip git push --force": None,
+            },
+        )
+
+    def test_a_writer_on_git_config_or_hooks_is_refused(self) -> None:
+        def on(name: str, target: str) -> str:
+            return f"'{name}' on '{target}' can disable the repository hooks." + HOOKS
+
+        self.returns(
+            "refused",
+            {
+                "tee .git/config": on("tee", ".git/config"),
+                "mv x .git/config": on("mv", ".git/config"),
+                "dd of=.git/config": on("dd", "of=.git/config"),
+                "ln -s x .git/hooks/pre-push": on("ln", ".git/hooks/pre-push"),
+                "tee out.txt": None,
+                "tee $X": None,
+                # The writer's own path is not a target.
+                "./.git/hooks/tee x": None,
+                # sed writes only in place.
+                "sed -i s/a/b/ .git/config": on("sed", ".git/config"),
+                "sed -i s/a/b/ .git/config x": on("sed", ".git/config"),
+                "sed --in-place s/a/b/ .git/config": on("sed", ".git/config"),
+                "sed -e s/a/b/ -i .git/config": on("sed", ".git/config"),
+                "sed s/a/b/ .git/config": None,
+                # cp, ln and install write only their destination.
+                "cp .git/config out": None,
+                "cp out .git/config": on("cp", ".git/config"),
+                "cp -t .git/hooks x": on("cp", ".git/hooks"),
+                "cp x -t .git/hooks y": on("cp", ".git/hooks"),
+            },
+        )
+
+    def test_only_gh_is_read_as_gh(self) -> None:
+        self.returns(
+            "expansions",
+            {
+                'gh pr create --body "a`b`"': [("gh pr create", "--body", "backticks", "`b`", True)],
+                'ls pr create --body "a`b`"': [],
+                'cat pr create --body "a`b`"': [],
+            },
+        )
+
+
+HOOK = (("GIT_DIR", "/h"),)
+INJECTS = "'GIT_DIR' injects git configuration or repository selection through the environment, which this guard cannot verify." + HOOKS
+SPLITS = "env -S splits a string into a command that cannot be verified"
+
+
+def unknown(option: str) -> str:
+    return f"'{option}' is an option this guard does not know, so the command it runs cannot be verified"
+
+
+class WrittenOperands(Direct):
+    """cp, ln and install write only their destination: `-t DIR`, or the
+    last operand that is no option."""
+
+    def test_the_target_directory(self) -> None:
+        on = "'cp' on '.git/hooks' can disable the repository hooks." + HOOKS
+        self.returns(
+            "refused",
+            {
+                "cp -t .git/hooks x": on,
+                "cp x -t .git/hooks y": on,
+                "cp a b -t .git/hooks c": on,
+                "cp --target-directory .git/hooks x": on,
+                "cp -t out .git/config": None,
+                "cp .git/config -t out y": None,
+                # With nothing after it, -t is no target.
+                "cp -t": None,
+                "cp .git/config -t": "'cp' on '.git/config' can disable the repository hooks." + HOOKS,
+                "cp a b .git/config -t": "'cp' on '.git/config' can disable the repository hooks." + HOOKS,
+            },
+        )
+
+    def test_the_last_operand(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "cp .git/config a b": None,
+                "cp a .git/config b": None,
+                "cp .git/config b": None,
+                "cp -r a .git/hooks": "'cp' on '.git/hooks' can disable the repository hooks." + HOOKS,
+                "cp -r": None,
+                "install -m 755 x .git/hooks/pre-push": "'install' on '.git/hooks/pre-push' can disable the repository hooks." + HOOKS,
+                # A computed operand may be the destination: all are judged.
+                "cp x $Y .git/config": "'cp' on '.git/config' can disable the repository hooks." + HOOKS,
+            },
+        )
+
+
+class Wrappers(Direct):
+    """``skip_wrapper`` reads a wrapper's own options to find the command
+    it runs."""
+
+    def test_env_assignments_and_env_dash(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "env - git push --force": FORCE,
+                "env FOO=1 BAR=2 git push --force": FORCE,
+                "env 'GIT_DIR=x' git status": INJECTS,
+                "env 'FOO=1' 'GIT_DIR=x' git status": INJECTS,
+                "env GIT_DIR=$X git status": INJECTS,
+                "env $X=1 git status": "'$X=1'" + COMPUTED,
+                "env =x git status": None,
+                "env + git push --force": None,
+                "env - -S x": SPLITS,
+                # Only env reads them so.
+                "nice - git push --force": None,
+                "doas - git push --force": None,
+                "nice 'GIT_DIR=x' git status": None,
+                "doas 'GIT_DIR=x' git status": None,
+            },
+        )
+
+    def test_options_and_their_values(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "nice -n 5 git push --force": FORCE,
+                "nice -n5 git push --force": FORCE,
+                "nice -5 git push --force": FORCE,
+                "nice -- git push --force": FORCE,
+                "env --chdir /a git push --force": FORCE,
+                "env --chdir=/a git push --force": FORCE,
+                "timeout 5 git push --force": FORCE,
+                "timeout -k 1 5 git push --force": FORCE,
+                "timeout -s KILL 5 git push --force": FORCE,
+                "caffeinate -t 60 git push --force": FORCE,
+                "time -p git push --force": FORCE,
+                "stdbuf -oL git push --force": FORCE,
+                "exec -a x git push --force": FORCE,
+                "command -v git push --force": FORCE,
+                "if git push --force": FORCE,
+                "sudo -C 3 git push --force": FORCE,
+                "doas -C /a git push --force": FORCE,
+                "sudo -u root git push --force": FORCE,
+                "env --chdir": None,
+                "env -u": None,
+                "timeout": None,
+                "env -C /a -C b git status": None,
+                "env -uXY git status": None,
+            },
+        )
+
+    def test_an_option_after_another_is_read_too(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "env --chdir /a -S x": SPLITS,
+                "env --null -S x": SPLITS,
+                "env -C /a -S x": SPLITS,
+                "env -S 'git push --force'": SPLITS,
+                "env --split-string='x'": SPLITS,
+                "nice -5 --frob git status": unknown("nice --frob"),
+                # After `--` comes the command.
+                "env -- -S x": None,
+            },
+        )
+
+    def test_an_unknown_option_before_git_is_refused(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "sudo -5 git push --force": unknown("sudo -5"),
+                "env -5 git push --force": unknown("env -5"),
+                "nice -+ git push --force": unknown("nice -+"),
+                "nice -! git push --force": unknown("nice -!"),
+                "env --frob git status": unknown("env --frob"),
+                "env -X git status": unknown("env -X"),
+                "env -X --no-verify": unknown("env -X"),
+                "env -ab git status": unknown("env -ab"),
+                "env --frob ls": None,
+            },
+        )
+
+    def test_the_hook_selectors_env_drops(self) -> None:
+        self.returns(
+            "refused",
+            {
+                ("env -u GIT_DIR bash -c 'git status'", HOOK): LOST,
+                ("env -uGIT_DIR bash -c 'git status'", HOOK): LOST,
+                ("env -vuGIT_DIR bash -c 'git status'", HOOK): LOST,
+                ("env --unset=GIT_DIR bash -c 'git status'", HOOK): LOST,
+                ("env -u $X bash -c 'git status'", HOOK): LOST,
+                ("env - bash -c 'git status'", HOOK): LOST,
+                ("env -i bash -c 'git status'", HOOK): LOST,
+                ("env -iu GIT_DIR bash -c 'git status'", HOOK): LOST,
+                ("env --ignore-environment bash -c 'git status'", HOOK): LOST,
+                ("env -u GIT_DIR ls git", HOOK): LOST,
+                ("env -u GIT_DIR $X", HOOK): LOST,
+                ("env -vuX GIT_DIR bash -c 'git status'", HOOK): None,
+                ("env -vu GIT_DIR ls", HOOK): None,
+                ("env -Xi $X", HOOK): None,
+                ("env --null bash -c 'git status'", HOOK): None,
+                ("env --debug bash -c 'git status'", HOOK): None,
+                ("env -v bash -c 'git status'", HOOK): None,
+                ("env -0 bash -c 'git status'", HOOK): None,
+                ("env -C GIT_DIR bash -c 'git status'", HOOK): None,
+                ("env ls git", HOOK): None,
+                ("env -u GIT_DIR", HOOK): None,
+                # git itself is refused where its configuration is read.
+                ("env -u GIT_DIR git status", HOOK): None,
+                ("env -u GIT_DIR git $X", HOOK): None,
+                # sudo's and doas's -u name a user, and their -i is no env -i.
+                ("sudo -u GIT_DIR bash -c 'git status'", HOOK): None,
+                ("doas -u GIT_DIR bash -c 'git status'", HOOK): None,
+                ("sudo -u root bash -c 'git status'", HOOK): None,
+                ("sudo -i bash -c 'git status'", HOOK): None,
+                ("caffeinate -i bash -c 'git status'", HOOK): None,
+            },
+        )
+
+    def test_env_dash_c_moves_the_push(self) -> None:
+        cases = {
+            "env -C $D git push origin main": "cannot statically resolve the directory this push runs in.",
+            "env -u $D -C $D git push origin main": "cannot statically resolve the directory this push runs in.",
+            "sudo -C $D git push origin main": "the push configuration this push would follow could not be read.",
+            "doas -C $D git push origin main": "the push configuration this push would follow could not be read.",
+        }
+        got = self.run_snippets(
+            *(f"result = g.check({case!r}, __import__('os').getcwd(), read_config=True).splitlines()[0]" for case in cases)
+        )
+        self.assertEqual(got, [repr(value) for value in cases.values()])
+
+
+class SetOptions(Direct):
+    def test_allexport_on_and_off(self) -> None:
+        on, off = ("/w", [], True, []), ("/w", [], False, [])
+        self.returns(
+            "scoped",
+            {
+                "set -a": on,
+                "set +a": off,
+                "set -a ; set +a": off,
+                "set -e -a": on,
+                "set $X": on,
+                "set -o allexport": on,
+                "set -eo allexport": on,
+                "set -o $X": on,
+                "set +o allexport": off,
+                "set -a +o allexport": off,
+                "set -a -o pipefail": on,
+                "set -o pipefail -a": on,
+                "set -o pipefail": off,
+                "set -o a": off,
+                "set -o": off,
+                # Options end at `--`, `-` or an operand.
+                "set -- -a": off,
+                "set - -a": off,
+                "set x -a": off,
+            },
+        )
+
+
+class Injection(Direct):
+    def test_an_injected_variable_is_refused_before_git_or_a_computed_command(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "GIT_DIR=x git": INJECTS,
+                "GIT_DIR=x /usr/bin/git status": INJECTS,
+                "GIT_DIR=x $X": INJECTS,
+                "GIT_DIR=x ls git": None,
+                "GIT_DIR=x ls $X": None,
+                "GIT_DIR=x cat": None,
+            },
+        )
+
+
+class ShellOptions(Direct):
+    """``shell`` reads a shell's options up to its first operand."""
+
+    def test_dash_c_makes_the_operand_the_program(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "bash -c 'git push --force'": FORCE,
+                "bash -ec 'git push --force'": FORCE,
+                "bash -s -c 'git push --force'": FORCE,
+                "bash -c -- 'git push --force'": FORCE,
+                "bash -o pipefail -c 'git push --force'": FORCE,
+                "bash +o pipefail -c 'git push --force'": FORCE,
+                "bash -O extglob -c 'git push --force'": FORCE,
+                "bash --rcfile x -c 'git push --force'": FORCE,
+                "bash --init-file x -c 'git push --force'": FORCE,
+                "bash --norc -c 'git push --force'": FORCE,
+                LONG + " ; bash " + "-x " * 300 + "-c 'git push --force'": FORCE,
+                "bash +c 'git push --force'": None,
+                "bash -- -c 'git push --force'": None,
+                "bash -c": None,
+                "bash -o": None,
+                "bash x": None,
+                "bash -s": None,
+            },
+        )
+
+    def test_stdin_is_the_program_without_an_operand_or_with_dash_s(self) -> None:
+        program = "echo 'git push --force' | "
+        self.returns(
+            "refused",
+            {
+                program + "bash": FORCE,
+                program + "bash -s": FORCE,
+                program + "bash -x": FORCE,
+                program + "bash +s": FORCE,
+                program + "bash -s x": FORCE,
+                program + "bash +s x": None,
+                program + "bash -c ls": None,
+                program + "bash -- x": None,
+            },
+        )
+
+    def test_a_computed_option_before_git_is_refused(self) -> None:
+        computed = "a shell whose options are computed at run time cannot be verified"
+        self.returns(
+            "refused",
+            {
+                "bash $X -c 'git push --force'": computed,
+                "bash $X git": computed,
+                "bash $X ls": None,
+                "bash $X": None,
+                "bash $(echo git) x": None,
+            },
+        )
+
+
+def chain(depth: int, wrap) -> str:
+    """``true`` inside ``depth`` programs, each built by ``wrap(inner, n)``."""
+    program = "true"
+    for n in range(1, depth + 1):
+        program = wrap(program, n)
+    return program
+
+
+PIPE = "a shell reading its program from a pipe cannot be verified"
+SUBSTITUTED = "a shell running a process substitution's output cannot be verified"
+HOOKS_PATH = "'-c core.hooksPath=...' repoints the repository hooks." + HOOKS
+NO_VERIFY = "--no-verify is forbidden on all git commands." + HOOKS
+
+
+class ShellPrograms(Direct):
+    """``source`` and ``shell_program``: what a shell runs, and where."""
+
+    def test_source_runs_stdin_in_this_shell(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "source /dev/stdin <<E\ngit push --force\nE": FORCE,
+                ". /dev/stdin <<E\ngit push --force\nE": FORCE,
+                "source -- /dev/stdin <<E\ngit push --force\nE": FORCE,
+                "source /dev/stdin <<< 'git push --force'": FORCE,
+                "source /dev/fd/0 <<< 'git push --force'": FORCE,
+                "source <(echo x)": SUBSTITUTED,
+                "source -- <(echo x)": SUBSTITUTED,
+                # `source -` reads a file named "-"; only the first operand counts.
+                "source - <<E\ngit push --force\nE": None,
+                "source -- <<E\ngit push --force\nE": None,
+                "source - /dev/stdin <<E\ngit push --force\nE": None,
+                "source + /dev/stdin <<E\ngit push --force\nE": None,
+                "source x /dev/stdin <<E\ngit push --force\nE": None,
+                "source x <(echo x)": None,
+                "source file": None,
+                "source": None,
+            },
+        )
+        self.returns(
+            "scoped",
+            {
+                "source /dev/stdin <<E\ncd /a\nE": ("/a", [], False, []),
+                "source /dev/stdin <<< 'export GIT_DIR'": ("/w", ["GIT_DIR"], False, []),
+                "bash <<E\ncd /a\nE": ("/w", [], False, []),
+            },
+        )
+
+    def test_what_a_shell_runs(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "bash -c 'git push --force' x": FORCE,
+                'bash -c "$(git push --force)"': FORCE,
+                'bash -c "x$(git push --force)"': FORCE,
+                'bash -c "$X"': "a nested shell program built at run time cannot be verified",
+                "bash <<E\ngit push --force\nE": FORCE,
+                "bash <<< 'git push --force'": FORCE,
+                "bash <<< $X": "a shell reading a computed here-string cannot be verified",
+                "bash <(echo x)": SUBSTITUTED,
+                "echo 'git push --force' | bash - x": FORCE,
+                "echo 'git push --force' | bash /dev/stdin x": FORCE,
+                # A script file is committed code.
+                "bash -c x 'git push --force'": None,
+                "bash x <(echo x)": None,
+                "echo 'git push --force' | bash x -": None,
+            },
+        )
+
+    def test_what_echo_or_printf_pipe_into_a_shell(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo 'git push --force' | bash": FORCE,
+                "echo -e 'git push \\x2d-force' | bash": FORCE,
+                "echo -n 'git push --force' | bash": FORCE,
+                "printf 'git push --force' | bash": FORCE,
+                "printf '%s' 'git push --force' | bash": FORCE,
+                '$"echo" ls | bash': None,
+                "printf '%q' x | bash": "a shell reading printf output in a format this guard cannot render cannot be verified",
+                "echo $X | bash": PIPE,
+                "cat x | bash": PIPE,
+                "ls | bash": PIPE,
+            },
+        )
+
+    def test_each_kind_of_nested_program_counts_towards_the_limit(self) -> None:
+        def quoted(prefix: str, suffix: str = ""):
+            return lambda inner, n: prefix + shlex.quote(inner) + suffix
+
+        def heredoc(head: str):
+            return lambda inner, n: f"{head} <<E{n}\n{inner}\nE{n}"
+
+        cases = {}
+        for wrap in (
+            quoted("bash -c "),
+            quoted("bash <<< "),
+            quoted("echo ", " | bash"),
+            quoted("printf %s ", " | bash"),
+            heredoc("bash"),
+            heredoc("source /dev/stdin"),
+        ):
+            cases[chain(6, wrap)] = None
+            cases[chain(7, wrap)] = TOO_DEEP
+        cases["xargs " * 5 + "bash -c true"] = None
+        cases["xargs " * 6 + "bash -c true"] = TOO_DEEP
+        cases["find . " + "-exec find . " * 4 + "-exec bash -c true"] = None
+        cases["find . " + "-exec find . " * 5 + "-exec bash -c true"] = TOO_DEEP
+        self.returns("refused", cases)
+
+
+class XargsAndFind(Direct):
+    def test_xargs_runs_the_command_after_its_options(self) -> None:
+        computed = (
+            "the refspec '$XARGS' is computed at run time and could carry a forcing '+'. Push a literal refspec "
+            "(e.g. HEAD).\n" + FORCE.split("\n", 1)[1]
+        )
+        self.returns(
+            "refused",
+            {
+                "xargs git push --force": FORCE,
+                "xargs -n 1 git push --force": FORCE,
+                "xargs -n1 git push --force": FORCE,
+                "xargs -0 git push --force": FORCE,
+                "xargs -I {} git push --force": FORCE,
+                "xargs --max-args 1 git push --force": FORCE,
+                "xargs env git push --force": FORCE,
+                # Words from stdin are appended, computed.
+                "xargs git push": computed,
+                "xargs git status": None,
+                "xargs -n": None,
+                "xargs": None,
+            },
+        )
+
+    def test_find_runs_each_exec_up_to_its_terminator(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "find . -exec git push --force \\;": FORCE,
+                "find . -execdir git push --force +": FORCE,
+                "find . -ok git push --force \\;": FORCE,
+                "find . -okdir git push --force \\;": FORCE,
+                "find . -exec ls \\; -exec git push --force \\;": FORCE,
+                "find . -exec git status \\; --no-verify": None,
+                "find . -exec \\;": None,
+                "find . -name x": None,
+            },
+        )
+
+
+class Directories(Direct):
+    def test_resolve_dir(self) -> None:
+        unresolved = ("\0unresolved", [], False, [])
+        self.returns(
+            "scoped",
+            {
+                "cd a": ("/w/a", [], False, []),
+                "cd /a ; cd b": ("/a/b", [], False, []),
+                "cd ~x": unresolved,
+                "cd $X": unresolved,
+                "cd $X ; cd b": unresolved,
+                "cd $X ; cd /b": ("/b", [], False, []),
+            },
+        )
+
+    def test_a_relative_directory_with_no_base_is_read_from_the_guards_own(self) -> None:
+        analyzer = "g.Analyzer({base!r}, read_config=False, paired_changes=(), tolerate_detection=False)"
+        got = self.run_snippets(
+            f"scope = g.Scope(cwd=None); {analyzer.format(base='/w')}.script('cd x', None, 0, scope); result = scope.cwd",
+            f"import os; scope = g.Scope(cwd=None); {analyzer.format(base=None)}.script('cd x', None, 0, scope); "
+            "result = scope.cwd == os.path.join(os.getcwd(), 'x')",
+        )
+        self.assertEqual(got, ["'/w/x'", "True"])
+
+
+class GitOptions(Direct):
+    """git's own options before its subcommand, with their values."""
+
+    def test_config_overrides(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git -ccore.hooksPath=/dev/null commit": HOOKS_PATH,
+                "git -c core.hooksPath=/dev/null commit": HOOKS_PATH,
+                "git -ccore.hooksPath": HOOKS_PATH,
+                "git -cx=y -c core.hooksPath=/dev/null commit": HOOKS_PATH,
+                "git -C /a -c core.hooksPath=x commit": HOOKS_PATH,
+                "git -p -c alias.x=y status": "'-c alias.x=...' defines an alias this guard cannot see through." + HOOKS,
+                "git --config-env=core.hooksPath=X commit": "'--config-env core.hooksPath=...' repoints the repository hooks." + HOOKS,
+                "git --config-env core.hooksPath=X commit": "'--config-env core.hooksPath=...' repoints the repository hooks." + HOOKS,
+                "git -c$K=x status": "'-c $K=x' computes its configuration key in the shell, so it cannot be verified." + HOOKS,
+                "git -c -C /a commit": None,
+                "git -cX": None,
+                "git -c": None,
+                "git --config-env": None,
+            },
+        )
+
+    def test_the_subcommand_comes_after_every_option_and_value(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git -cuser.name=x commit --no-verify": NO_VERIFY,
+                "git -c user.name=x commit --no-verify": NO_VERIFY,
+                "git --config-env= commit --no-verify": NO_VERIFY,
+                "git -C /a commit --no-verify": NO_VERIFY,
+                "git -C=/a commit --no-verify": NO_VERIFY,
+                "git --git-dir=/a commit --no-verify": NO_VERIFY,
+                "git --git-dir /a commit --no-verify": NO_VERIFY,
+                "git --bare commit --no-verify": NO_VERIFY,
+                "git -C": None,
+                "git --git-dir": None,
+            },
+        )
+
+
+RUNTIME = (
+    "a word expanded at run time sits in an option position of git commit, where it could become --no-verify. "
+    "Write the flags literally." + HOOKS
+)
+DASH_N = "'git commit -n' is --no-verify." + HOOKS
+CHOSEN = "may be an alias of a repository chosen at run time, which cannot be read." + HOOKS
+REMEDY = (
+    " Stage the required change with it, running git from inside that repository. If this change truly needs "
+    "none, ask the user before committing it alone."
+)
+
+
+class GitSubcommands(Direct):
+    """``git``'s dispatch once its options are read: overrides, a computed
+    subcommand, and --no-verify on the rest."""
+
+    def test_the_subcommands_and_their_checks(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git $X --force": "a computed git subcommand with hook or push overrides cannot be verified." + HOOKS,
+                "git $X --no-ver": "a computed git subcommand with hook or push overrides cannot be verified." + HOOKS,
+                "git $X status": None,
+                "git config core.hooksPath /dev/null": "changing core.hooksPath repoints the repository hooks." + HOOKS,
+                "git status --no-verify": NO_VERIFY,
+                "git log - --no-verify": NO_VERIFY,
+                "git log -- --no-verify": None,
+                "git log x -- --no-verify": None,
+                # Only commit reads -n as --no-verify.
+                "git add -n x": None,
+                "git clone -n x": None,
+                "git am -n": None,
+            },
+        )
+        self.returns(
+            "expansions",
+            {
+                'git tag -m "a`b`"': [("git tag", "-m", "backticks", "`b`", True)],
+                'git worktree -m "a`b`"': [],
+                'git status -m "a`b`"': [],
+            },
+        )
+
+    def test_configuration_overrides(self) -> None:
+        def why(option: str, key: str, what: str) -> str:
+            return f"'{option} {key}=...' {what}." + HOOKS
+
+        self.returns(
+            "refused",
+            {
+                "git -c $K=x status": "'-c $K=x' computes its configuration key in the shell, so it cannot be verified." + HOOKS,
+                "git -c 'X$K=x' status": None,
+                "git -c core.hookspath=x status": why("-c", "core.hookspath", "repoints the repository hooks"),
+                "git -c CORE.HOOKSPATH=x status": why("-c", "CORE.HOOKSPATH", "repoints the repository hooks"),
+                "git -c ' core.hooksPath'=x status": why("-c", " core.hooksPath", "repoints the repository hooks"),
+                "git -c alias.x=y status": why("-c", "alias.x", "defines an alias this guard cannot see through"),
+                "git -c ALIAS.x=y status": why("-c", "ALIAS.x", "defines an alias this guard cannot see through"),
+                "git -c include.path=x status": why("-c", "include.path", "includes configuration this guard cannot read"),
+                "git -c includeIf.gitdir:x.path=y status": why(
+                    "-c", "includeIf.gitdir:x.path", "includes configuration this guard cannot read"
+                ),
+                "git -c includeIf.x status": None,
+                "git -c x.path=y status": None,
+            },
+        )
+
+    def test_push_refspec_overrides(self) -> None:
+        unread = "sets a push refspec from a value this guard cannot read, so it cannot be proven non-forcing.\n"
+        rest = FORCE.split("\n", 1)[1]
+        self.returns(
+            "refused",
+            {
+                "git -c remote.origin.push=+HEAD:main push origin": "'-c remote.origin.push=+HEAD:main' sets a forcing '+' push refspec.\n" + rest,
+                "git -c 'remote.origin.push= +HEAD' push origin main": "'-c remote.origin.push= +HEAD' sets a forcing '+' push refspec.\n" + rest,
+                "git --config-env=remote.origin.push=X push origin main": "'--config-env remote.origin.push=...' " + unread + rest,
+                "git -c remote.origin.push=$X push origin main": "'-c remote.origin.push=...' " + unread + rest,
+                "git -c remote.origin.push=HEAD:main push origin main": None,
+                "git -c remote.origin.pushx=+a push origin main": None,
+            },
+        )
+
+
+class Commit(Direct):
+    """``commit``: a hook bypass among git commit's options, past their values."""
+
+    def test_dash_n_anywhere_among_the_flags(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git commit -n": DASH_N,
+                "git commit -an": DASH_N,
+                "git commit -m x -n": DASH_N,
+                "git commit - -n": DASH_N,
+                "git commit -m$X -n": DASH_N,
+                "git commit -S -n": DASH_N,
+                "git commit -u -n": DASH_N,
+                "git commit -v -n": DASH_N,
+                "git commit --author=x -n": DASH_N,
+                "git commit --author x -n": DASH_N,
+                "git commit x -n": DASH_N,
+                # A value, or past `--`, is no flag.
+                "git commit -m -n": None,
+                "git commit -mn": None,
+                "git commit -F -n": None,
+                "git commit -C -n": None,
+                "git commit -c -n": None,
+                "git commit -t -n": None,
+                "git commit -Sn": None,
+                "git commit -un": None,
+                "git commit --message -n": None,
+                "git commit --mes -n": None,
+                "git commit --m -n": None,
+                "git commit -- -n": None,
+                "git commit -m": None,
+                "git commit --message": None,
+                "git commit -": None,
+            },
+        )
+
+    def test_long_no_verify(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git commit --no-verify": NO_VERIFY,
+                "git commit --no-ver": NO_VERIFY,
+                "git commit --message=x --no-verify": NO_VERIFY,
+                "git commit --no-verify=$X": NO_VERIFY,
+                "git commit --message=$X": None,
+                "git commit -- --no-verify": None,
+            },
+        )
+
+    def test_a_computed_word_in_an_option_position(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git commit -$X": RUNTIME,
+                "git commit -x$X": RUNTIME,
+                "git commit $X": RUNTIME,
+                "git commit $X -- -n": RUNTIME,
+                'git commit $"--" -n': RUNTIME,
+                "git commit -m$X": None,
+                "git commit -S$X": None,
+            },
+        )
+
+    def test_whether_tracked_changes_are_staged_too(self) -> None:
+        cases = ["-a", "--all", "--al", "-m -a", "", "-- -a", "-Sa", "--amend", "--author=y"]
+        got = self.run_snippets(
+            *(
+                f"result = g.Analyzer('/w', read_config=False, paired_changes=(), tolerate_detection=False)"
+                f".commit(g.parse({('x ' + case)!r})[0].words[1:])"
+                for case in cases
+            )
+        )
+        self.assertEqual(got, ["True", "True", "False", "False", "False", "False", "False", "False", "False"])
+
+    def test_the_messages_it_reads(self) -> None:
+        def noted(flag: str) -> list:
+            return [("git commit", flag, "backticks", "`b`", True)]
+
+        self.returns(
+            "expansions",
+            {
+                'git commit -m "a`b`"': noted("-m"),
+                'git commit -m"a`b`"': noted("-m"),
+                'git commit -am"a`b`"': noted("-m"),
+                'git commit -am "a`b`"': noted("-m"),
+                'git commit -vam"x`b`"': noted("-m"),
+                'git commit -m x -m "a`b`"': noted("-m"),
+                'git commit --message "a`b`"': noted("--message"),
+                'git commit --mes "a`b`"': noted("--message"),
+                'git commit --message="a`b`"': noted("--message"),
+                'git commit --mess="a`b`"': noted("--message"),
+                # A whole substitution loses nothing; other options carry no message.
+                'git commit -m"`b`"': [],
+                'git commit -vam"`b`"': [],
+                'git commit --message="`b`"': [],
+                'git commit -mX "a`b`"': [],
+                'git commit --amend="a`b`"': [],
+                'git commit -F "a`b`"': [],
+                'git commit -F"a`b`"': [],
+                'git commit -t "a`b`"': [],
+                'git commit -t"a`b`"': [],
+                'git commit --author "a`b`"': [],
+                'git commit -- -m "a`b`"': [],
+            },
+        )
+
+
+class Tag(Direct):
+    """``tag``: the expansions in git tag's message values."""
+
+    def test_the_messages_it_reads(self) -> None:
+        def noted(flag: str, fragment: str = "`b`") -> list:
+            return [("git tag", flag, "backticks", fragment, True)]
+
+        self.returns(
+            "expansions",
+            {
+                'git tag -m"a`b`"': noted("-m"),
+                'git tag -am"a`b`"': noted("-m"),
+                'git tag -asm"x`b`"': noted("-m"),
+                'git tag -xm "a`b`"': noted("-m"),
+                'git tag -m$X"a`b`"': noted("-m"),
+                'git tag - -m "a`b`"': noted("-m"),
+                'git tag -m x -m "a`b`"': noted("-m"),
+                'git tag --message "a`b`"': noted("--message"),
+                'git tag --message "a`b`" x': noted("--message"),
+                'git tag --message="a`b`"': noted("--message"),
+                'git tag --mes "a`b`"': noted("--message"),
+                'git tag --$X -m "a`b`"': noted("-m"),
+                'git tag --file=x -m "a`b`"': noted("-m"),
+                'git tag -u "a`b`" -m "c`d`"': noted("-m", "`d`"),
+                'git tag --file "a`b`" -m "c`d`"': noted("-m", "`d`"),
+                'git tag --fi "a`b`" -m "c`d`"': noted("-m", "`d`"),
+                'git tag -m"`b`"': [],
+                'git tag -asm"`b`"': [],
+                'git tag --message="`b`"': [],
+                'git tag -mX "a`b`"': [],
+                'git tag -mxm "a`b`"': [],
+                'git tag -$Xm "a`b`"': [],
+                'git tag -u"a`b`"': [],
+                'git tag -F"a`b`"': [],
+                'git tag -F "a`b`"': [],
+                'git tag --f -m "a`b`"': [],
+                'git tag --x "a`b`"': [],
+                'git tag -- -m "a`b`"': [],
+                "git tag --file": [],
+                "git tag -m": [],
+                "git tag --message": [],
+                "git tag --message=$X": [],
+            },
+        )
+
+
+def git_here(where: Path, *args: str) -> None:
+    env = dict(ENV, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    subprocess.run(["git", *args], cwd=where, env=env, check=True, capture_output=True, timeout=60)
+
+
+class Aliases(Direct):
+    """``alias``: a git alias is read from the repository git will use, and
+    its expansion is judged."""
+
+    def setUp(self) -> None:
+        self.root = outside(self)
+        self.repo = self.root / "aliases"
+        (self.repo / "sub").mkdir(parents=True)
+        git_here(self.repo, "init", "-q", ".")
+        aliases = {
+            "pub": "push --force", "bang": "!git push --force", "st": "status", "nv": "commit --no-verify",
+            "say": "!echo", "cm": "!git commit",
+            **{f"a{n}": f"a{n + 1}" for n in range(1, 7)}, "a7": "status",
+            **{f"b{n}": f"b{n + 1}" for n in range(1, 6)}, "b6": "status",
+        }
+        for name, value in aliases.items():
+            git_here(self.repo, "config", f"alias.{name}", value)
+
+    def judged(self, cases: dict) -> None:
+        self.returns("checked", {(text, str(self.repo if where is None else where), *more): value for (text, where, *more), value in cases.items()})
+
+    def test_an_alias_is_expanded_and_judged(self) -> None:
+        self.judged(
+            {
+                ("git pub", None): FORCE,
+                ("git bang", None): FORCE,
+                ("git nv", None): NO_VERIFY,
+                ("git st", None): None,
+                ("git nope", None): None,
+                ("git -c remote.origin.push=+HEAD:main pub", None): "'-c remote.origin.push=+HEAD:main' sets a forcing '+' push refspec.\n" + FORCE.split("\n", 1)[1],
+            },
+        )
+
+    def test_an_alias_chain_counts_towards_the_limit(self) -> None:
+        self.judged({("git a1", None): TOO_DEEP, ("git b1", None): None})
+
+    def test_arguments_that_could_be_flags_stay_computed(self) -> None:
+        self.judged(
+            {
+                ("git cm -*", None): RUNTIME,
+                ("git cm $X", None): RUNTIME,
+                ("git say --force", None): None,
+                ("git say *x", None): None,
+            },
+        )
+
+    def test_the_repository_is_the_one_git_will_use(self) -> None:
+        self.judged(
+            {
+                ("git -C aliases pub", self.root): FORCE,
+                ("git -C ./aliases/sub pub", self.root): FORCE,
+                ("git -C sub pub", None): FORCE,
+                ("git --git-dir=aliases/.git pub", self.root): FORCE,
+                ("git --git-dir=.git pub", None): FORCE,
+                ("cd sub && git pub", None): FORCE,
+                ("cd $X && git pub", None): FORCE,
+                ("git -C $D pub", None): "'git pub' " + CHOSEN,
+                ("git -C ~x pub", None): "'git pub' " + CHOSEN,
+                ("git --git-dir=$D pub", None): "'git pub' " + CHOSEN,
+                ("git --git-dir=~x pub", None): "'git pub' " + CHOSEN,
+                ("env -u GIT_DIR git pub", None, (("GIT_DIR", "/h"),)): LOST,
+            },
+        )
+
+
+class EnvChdirPairedChanges(Direct):
+    """``env_chdir_paired``: a commit `env -C` moves is judged in the
+    repository git will really use."""
+
+    def setUp(self) -> None:
+        self.root = outside(self)
+        self.repo = self.root / "paired"
+        (self.repo / "db" / "changesets").mkdir(parents=True)
+        (self.root / "other").mkdir()
+        git_here(self.root / "other", "init", "-q", ".")
+        git_here(self.repo, "init", "-q", ".")
+        (self.repo / "db" / "schema.sql").write_text("x\n", encoding="utf-8")
+        (self.repo / "db" / "changesets" / "1.sql").write_text("x\n", encoding="utf-8")
+        git_here(self.repo, "add", "db/changesets/1.sql")
+        git_here(self.repo, "commit", "-q", "-m", "init")
+        # A tracked changeset changed but unstaged, and the schema staged alone.
+        (self.repo / "db" / "changesets" / "1.sql").write_text("y\n", encoding="utf-8")
+        git_here(self.repo, "add", "db/schema.sql")
+
+    def judged(self, cases: dict) -> None:
+        self.returns("checked", {(text, str(where), None, paired): value for (text, where, paired), value in cases.items()})
+
+    def test_the_index_of_the_repository_it_moves_into(self) -> None:
+        unpaired = (
+            "'schema.sql' is staged without a path containing 'changesets/' in the repository 'env -C' moves this "
+            "commit into: it needs a changeset." + REMEDY
+        )
+        chosen = "'env -C' runs this commit in a repository chosen at run time, whose index cannot be read." + REMEDY
+        unread = "the index of the repository 'env -C' moves this commit into could not be read." + REMEDY
+        self.judged(
+            {
+                ("env -C . git commit -m x", self.repo, True): unpaired,
+                ("env -C . git --git-dir=.git commit -m x", self.repo, True): unpaired,
+                # -a stages the tracked changeset too.
+                ("env -C . git commit -a -m x", self.repo, True): None,
+                ("env -C ../other git commit -m x", self.repo, True): None,
+                ("env -C . git -C ../other commit -m x", self.repo, True): None,
+                ("env -C $D git commit -m x", self.repo, True): chosen,
+                ("env -C . git -C $D commit -m x", self.repo, True): chosen,
+                ("env -C . git --git-dir=$D commit -m x", self.repo, True): chosen,
+                ("env -C .. git commit -m x", self.repo, True): unread,
+                ("env -C nonexistent-sub git commit -m x", self.repo, True): unread,
+                # No paired change, or no env -C: the rule is bash_guard.py's.
+                ("env -C . git commit -m x", self.repo, False): None,
+                ("git commit -m x", self.repo, True): None,
+            },
+        )

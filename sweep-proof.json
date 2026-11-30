@@ -1,0 +1,118 @@
+{
+ "slice": 509,
+ "module": "bash_guard",
+ "first": 667,
+ "last": 965,
+ "expect": [
+  {
+   "text": "while k < i:",
+   "operator": "ReplaceComparisonOperator_Lt_LtE",
+   "nth": 1
+  },
+  {
+   "text": "case_pattern = tok != \")\"",
+   "operator": "ReplaceComparisonOperator_NotEq_IsNot",
+   "nth": 1
+  },
+  {
+   "text": "elif top and top.kind == \"case\" and tok == \"in\" and top.start is None:",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 1
+  },
+  {
+   "text": "elif top and top.kind == \"case\" and tok == \"in\" and top.start is None:",
+   "operator": "ReplaceComparisonOperator_Eq_GtE",
+   "nth": 2
+  },
+  {
+   "text": "elif top and top.kind == \"case\" and tok == \"in\" and top.start is None:",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 2
+  },
+  {
+   "text": "elif top and top.kind == \"case\" and tok == \"in\" and top.start is None:",
+   "operator": "ReplaceComparisonOperator_Eq_NotEq",
+   "nth": 2
+  },
+  {
+   "text": "or (top.kind == \"case\" and tok in CASE_ENDS)",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 1
+  },
+  {
+   "text": "if tok == \";&\":",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 1
+  },
+  {
+   "text": "case_pattern = top.kind == \"case\"",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 1
+  },
+  {
+   "text": "if j < len(tokens) and tokens[j] == \"--\":",
+   "operator": "ReplaceComparisonOperator_Lt_NotEq",
+   "nth": 1
+  },
+  {
+   "text": "if j < len(tokens) and tokens[j] not in SEPARATORS:",
+   "operator": "ReplaceComparisonOperator_Lt_NotEq",
+   "nth": 1
+  },
+  {
+   "text": "if tok == \"pushd\":",
+   "operator": "ReplaceComparisonOperator_Eq_GtE",
+   "nth": 1
+  },
+  {
+   "text": "cwd = Unresolved(\"~\" if tok == \"cd\" else \"pushd\")",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 1
+  },
+  {
+   "text": "while j < len(tokens) and tokens[j] not in SEPARATORS:",
+   "operator": "ReplaceComparisonOperator_Lt_NotEq",
+   "nth": 1
+  },
+  {
+   "text": "if tok == \"export\" and re.fullmatch(r\"-[fnp]+\", tokens[j]):",
+   "operator": "ReplaceComparisonOperator_Eq_GtE",
+   "nth": 1
+  },
+  {
+   "text": "if tok == \"export\" and re.fullmatch(r\"-[fnp]+\", tokens[j]):",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 1
+  },
+  {
+   "text": "elif name in env or name == \"CDPATH\":",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 1
+  },
+  {
+   "text": "stops = alt + 1 < len(tokens) and tokens[alt + 1] in (\"exit\", \"return\")",
+   "operator": "NumberReplacer",
+   "nth": 1
+  },
+  {
+   "text": "stops = alt + 1 < len(tokens) and tokens[alt + 1] in (\"exit\", \"return\")",
+   "operator": "ReplaceComparisonOperator_Lt_NotEq",
+   "nth": 1
+  },
+  {
+   "text": "while j < len(tokens) and tokens[j].startswith(\"-\"):",
+   "operator": "ReplaceComparisonOperator_Lt_NotEq",
+   "nth": 1
+  },
+  {
+   "text": "if val is None and j + 1 < len(tokens) and tokens[j + 1] not in SEPARATORS:",
+   "operator": "ReplaceComparisonOperator_Lt_NotEq",
+   "nth": 1
+  },
+  {
+   "text": "if j < len(tokens) and tokens[j] in wanted:",
+   "operator": "ReplaceComparisonOperator_Lt_NotEq",
+   "nth": 1
+  }
+ ]
+}

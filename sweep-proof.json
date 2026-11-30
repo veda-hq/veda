@@ -1,73 +1,7 @@
 {
- "slice": 507,
+ "slice": 508,
  "module": "bash_guard",
- "first": 46,
- "last": 454,
- "expect": [
-  {
-   "text": "return chr(code) if code <= 0x10FFFF else \"�\"",
-   "operator": "ReplaceComparisonOperator_LtE_Lt",
-   "nth": 1
-  },
-  {
-   "text": "return chr(code) if code <= 0x10FFFF else \"�\"",
-   "operator": "NumberReplacer",
-   "nth": 2
-  },
-  {
-   "text": "while i < len(text):",
-   "operator": "ReplaceComparisonOperator_Lt_NotEq",
-   "nth": 1
-  },
-  {
-   "text": "if ch == \"\\\\\" and quote == '\"' and i + 1 < len(text):",
-   "operator": "ReplaceComparisonOperator_Eq_LtE",
-   "nth": 2
-  },
-  {
-   "text": "if ch == \"\\\\\" and quote == '\"' and i + 1 < len(text):",
-   "operator": "NumberReplacer",
-   "nth": 1
-  },
-  {
-   "text": "if ch == \"\\\\\" and quote == '\"' and i + 1 < len(text):",
-   "operator": "ReplaceComparisonOperator_Lt_NotEq",
-   "nth": 1
-  },
-  {
-   "text": "if ch == quote:",
-   "operator": "ReplaceComparisonOperator_Eq_Is",
-   "nth": 1
-  },
-  {
-   "text": "elif ch == \"\\\\\" and i + 1 < len(text):",
-   "operator": "ReplaceComparisonOperator_Lt_NotEq",
-   "nth": 1
-  },
-  {
-   "text": "elif ch == \"#\" and (i == 0 or text[i - 1] in \" \\t\\n;&|()\"):",
-   "operator": "ReplaceComparisonOperator_Eq_LtE",
-   "nth": 2
-  },
-  {
-   "text": "elif ch.isdigit() and (i == 0 or text[i - 1] in \" \\t\\n;&|()\"):",
-   "operator": "ReplaceComparisonOperator_Eq_LtE",
-   "nth": 1
-  },
-  {
-   "text": "while j < len(text) and text[j].isdigit():",
-   "operator": "ReplaceComparisonOperator_Lt_NotEq",
-   "nth": 1
-  },
-  {
-   "text": "if j < len(text) and text[j] in \"<>\":",
-   "operator": "ReplaceComparisonOperator_Lt_NotEq",
-   "nth": 1
-  },
-  {
-   "text": "if opt == \"--config-env\" or VALUE_UNRESOLVABLE.search(cval):",
-   "operator": "ReplaceComparisonOperator_Eq_LtE",
-   "nth": 1
-  }
- ]
+ "first": 458,
+ "last": 666,
+ "expect": []
 }

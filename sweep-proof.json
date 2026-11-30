@@ -1,0 +1,18 @@
+{
+ "slice": 547,
+ "module": "git_safety",
+ "first": 1500,
+ "last": 1640,
+ "expect": [
+  {
+   "text": "for body in program.bodies:",
+   "operator": "ZeroIterationForLoop",
+   "nth": 1
+  },
+  {
+   "text": "if head == \"echo\":",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 1
+  }
+ ]
+}

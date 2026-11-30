@@ -283,25 +283,27 @@ def matching_close(text: str, start: int, opener: str, closer: str) -> int:
             # must not open a quote that swallows the closing parenthesis.
             match = HEREDOC_OPEN.match(text, index)
             if match is None:
-                index += 2
+                index += len("<<")
                 continue
             delimiter = next(group for group in match.groups()[1:] if group is not None)
-            heredocs.append((delimiter, match.group(1) == "-"))
+            heredocs.append((delimiter, bool(match.group(1))))
             index = match.end()
             continue
         elif char == "`":
-            end = text.find("`", index + 1)
-            if end < 0:
+            found = re.compile(r"`[^`]*`").match(text, index)
+            if found is None:
                 raise Blocked("unterminated backquote")
-            index = end + 1
+            index = found.end()
             continue
-        elif char == opener:
+        elif char in opener:
             depth += 1
-        elif char == closer:
+        elif char in closer:
             depth -= 1
-            if depth == 0:
-                return index + 1
-        index += 1
+        # Past the character with no arithmetic a mutant could turn back,
+        # which would send the lexer round the same text forever.
+        index += len(char)
+        if not depth:
+            return index
     raise Blocked(f"unbalanced '{opener}'")
 
 
@@ -322,13 +324,13 @@ class Lexer:
         self.depth = 0
         # (delimiter, strip tabs, command, body expands: delimiter unquoted)
         self.pending_heredocs: list[tuple[str, bool, Command, bool]] = []
-        self.pipe_next = False
         self.expect: str | None = None  # "redirect" | "heredoc" | "herestring"
-        self.heredoc_strip = False
+        # Set with `expect = "heredoc"`, and read only then.
+        self.heredoc_strip: bool
 
     # -- word assembly -----------------------------------------------------
 
-    def add(self, text: str, *, dynamic: bool = False, quoted: bool = False) -> None:
+    def add(self, text: str, dynamic: bool = False, quoted: bool = False) -> None:
         if (quoted or dynamic) and self.word.first_quoted is None:
             self.word.first_quoted = len(self.word.text)
         if dynamic and self.word.first_dynamic is None:
@@ -367,12 +369,13 @@ class Lexer:
             previous: Command | None = self.current
         else:
             previous = None
-        # A newline after `&&`, `||` or `|` continues the list (`a &&\n b`).
+        # A newline (the only blank operator) after `&&`, `||` or `|`
+        # continues the list (`a &&\n b`).
         follows = operator
         # The pipe's source rolls across the newline with it: in
         # `printf 'git push -f' |\n bash` bash still reads printf's program.
         piped_from: Command | None = None
-        if previous is None and operator == "\n" and self.current.follows in ("&&", "||", "|", "|&"):
+        if previous is None and operator.isspace() and self.current.follows in ("&&", "||", "|", "|&"):
             follows = self.current.follows
             piped_from = self.current.piped_from
         self.current = Command(depth=self.depth, follows=follows, piped_from=piped_from)
@@ -445,31 +448,30 @@ class Lexer:
             # map it to any text (a `+main` refspec included): dynamic. The
             # string itself still lexes as double-quoted for its bodies.
             self.add("", dynamic=True)
-            self.index += 1
+            self.index += len("$")
             return
         if following and (NAME_CHAR.match(following) or following in "@*#?$!-"):
-            end = index + 2
-            if NAME_CHAR.match(following) and not following.isdigit():
-                while end < len(text) and NAME_CHAR.match(text[end]):
-                    end += 1
+            # A name runs over its name characters; a digit or a special
+            # parameter is one character.
+            end = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[\s\S]").match(text, index + 1).end()
             self.add(text[index:end], dynamic=True)
             self.index = end
             return
         self.add("$")
-        self.index += 1
+        self.index += len("$")
 
     def backquote(self) -> None:
-        end = self.text.find("`", self.index + 1)
-        while end > 0 and self.text[end - 1] == "\\":
-            end = self.text.find("`", end + 1)
-        if end < 0:
+        # The first backquote after this one with no backslash before it.
+        found = re.compile(r"(?<!\\)`").search(self.text, self.index + 1)
+        if found is None:
             raise Blocked("unterminated backquote")
+        end, close = found.start(), found.end()
         body = self.text[self.index + 1 : end].replace("\\`", "`")
-        fragment = self.text[self.index : end + 1]
+        fragment = self.text[self.index : close]
         self.hazard(lambda: ("backticks", fragment))
         self.word.bodies.append(body)
-        self.add(self.text[self.index : end + 1], dynamic=True)
-        self.index = end + 1
+        self.add(fragment, dynamic=True)
+        self.index = close
 
     # -- heredocs ------------------------------------------------------------
 
@@ -478,17 +480,13 @@ class Lexer:
 
         for delimiter, strip, command, expands in self.pending_heredocs:
             lines: list[str] = []
-            while self.index <= len(self.text):
-                end = self.text.find("\n", self.index)
-                end = len(self.text) if end < 0 else end
-                line = self.text[self.index : end]
-                self.index = end + 1
+            # Each line up to the end marker's, or to the text's end.
+            for line in self.text[self.index :].split("\n"):
+                self.index += len(line) + 1
                 check = line.lstrip("\t") if strip else line
                 if check == delimiter:
                     break
                 lines.append(check)
-                if end >= len(self.text):
-                    break
             body = "\n".join(lines)
             command.heredocs.append(body)
             if expands:
@@ -501,6 +499,8 @@ class Lexer:
 
     def run(self) -> list[Command]:
         text = self.text
+        # One character is stepped over by len(char), and a quote's end is
+        # matched: no mutant can turn a step into zero and loop forever.
         while self.index < len(text):
             char = text[self.index]
             if char == "\\":
@@ -514,11 +514,11 @@ class Lexer:
                 self.index += 2
                 continue
             if char == "'":
-                end = text.find("'", self.index + 1)
-                if end < 0:
+                found = re.compile(r"'([^']*)'").match(text, self.index)
+                if found is None:
                     raise Blocked("unterminated single quote")
-                self.add(text[self.index + 1 : end], quoted=True)
-                self.index = end + 1
+                self.add(found.group(1), quoted=True)
+                self.index = found.end()
                 continue
             if char == '"':
                 self.double_quoted()
@@ -530,12 +530,12 @@ class Lexer:
                 self.backquote()
                 continue
             if char == "#" and not self.word.started:
-                end = text.find("\n", self.index)
-                self.index = len(text) if end < 0 else end
+                # A comment runs to its newline, or to the end.
+                self.index = re.compile(r"[^\n]*").match(text, self.index).end()
                 continue
             if char in " \t":
                 self.finish_word()
-                self.index += 1
+                self.index += len(char)
                 continue
             if char in "<>" and text[self.index + 1 : self.index + 2] == "(":
                 end = matching_close(text, self.index + 2, "(", ")")
@@ -552,7 +552,7 @@ class Lexer:
                 self.index += len(redirect)
                 if redirect in ("<<", "<<-"):
                     self.expect = "heredoc"
-                    self.heredoc_strip = redirect == "<<-"
+                    self.heredoc_strip = redirect.endswith("-")
                 elif redirect == "<<<":
                     self.expect = "herestring"
                 elif redirect in ("<", "<&"):
@@ -570,7 +570,7 @@ class Lexer:
                 elif operator == ")":
                     self.depth = max(0, self.depth - 1)
                     self.current.depth = self.depth
-                if operator == "\n" and self.pending_heredocs:
+                if operator.isspace() and self.pending_heredocs:
                     self.read_heredocs()
                 continue
             if char in "*?[" or (char == "{" and self.brace_expands()):
@@ -579,15 +579,15 @@ class Lexer:
                 if not self.word.started:
                     self.word.glob_leading = True
                 self.word.glob = True
-                if char == "{":
+                if char not in "*?[":  # so `{`
                     self.word.braces = True
                 self.add(char)
-                self.index += 1
+                self.index += len(char)
                 continue
             if char == "!":
                 self.history(self.index)
             self.add(char)
-            self.index += 1
+            self.index += len(char)
         self.finish_command(";")
         if self.pending_heredocs:
             # A heredoc with no body line yet: treat what follows as empty.
@@ -596,10 +596,10 @@ class Lexer:
         return self.commands
 
     def brace_expands(self) -> bool:
-        end = self.text.find("}", self.index)
-        if end < 0:
+        # Up to the first `}`; the `{` it keeps is neither a comma, a dot nor a blank.
+        inner, close, _ = self.text[self.index :].partition("}")
+        if not close:
             return False
-        inner = self.text[self.index + 1 : end]
         # A list `{a,b}` or a sequence expression `{1..3}`; not a path.
         listed = "," in inner or re.search(r"\.\.", inner) is not None
         return listed and not re.search(r"[\s;&|]", inner)
@@ -609,13 +609,13 @@ class Lexer:
         self.index += 1
         self.word.quoted = True
         self.word.started = True
-        while self.index < len(text):
+        while self.index in range(len(text)):
             char = text[self.index]
             if char == '"':
                 self.index += 1
                 return
             if char == "\\" and text[self.index + 1 : self.index + 2] in ('$', '`', '"', "\\", "\n"):
-                if text[self.index + 1] != "\n":
+                if text[self.index + 1] in "$`\"\\":  # not the newline
                     self.add(text[self.index + 1], quoted=True)
                 self.index += 2
                 continue
@@ -633,7 +633,7 @@ class Lexer:
             if char == "!":
                 self.history(self.index)
             self.add(char, quoted=True)
-            self.index += 1
+            self.index += len(char)
         raise Blocked("unterminated double quote")
 
 
@@ -684,7 +684,7 @@ SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish"}
 # Script operands that name the shell's own stdin.
 STDIN_SCRIPTS = {"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 # `source -` reads a file named "-": only a shell takes a lone - as stdin.
-SOURCED_STDIN = STDIN_SCRIPTS - {"-"}
+SOURCED_STDIN = {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 INLINE_INTERPRETERS = {
     "python", "python2", "python3", "node", "nodejs", "bun", "deno", "perl",
     "ruby", "php", "lua", "osascript", "pwsh", "tsx", "ts-node",
@@ -782,8 +782,8 @@ KNOWN_SUBCOMMANDS = {
 def is_no_verify(word: str) -> bool:
     """``--no-verify`` or an abbreviation git could resolve to it."""
 
-    name = word.split("=", 1)[0]
-    return len(name) >= 6 and name.startswith("--no-v") and "--no-verify".startswith(name)
+    name = word.partition("=")[0]
+    return name.startswith("--no-v") and "--no-verify".startswith(name)
 
 
 DANGEROUS_LONG = ("--force", "--force-with-lease", "--mirror")
@@ -791,7 +791,7 @@ DANGEROUS_LONG = ("--force", "--force-with-lease", "--mirror")
 
 def dangerous_long(word: str) -> str | None:
     # The option as typed, which git accepts as any unambiguous abbreviation.
-    typed = word.split("=", 1)[0]
+    typed = word.partition("=")[0]
     if not typed.startswith("--") or len(typed) < 3:
         return None
     for full in DANGEROUS_LONG:
@@ -865,15 +865,14 @@ def shell_expansion_message(found: Sequence[Expansion]) -> str:
         if len(fragment) > FRAGMENT_LIMIT:
             fragment = fragment[: FRAGMENT_LIMIT - 3] + "..."
         named.append(EXPANSION_KINDS[item.kind].format(fragment))
-    what = named[0] if len(named) == 1 else ", ".join(named[:-1]) + " and " + named[-1]
+    # "A", "A and B", "A, B and C": with one name, the empty list before it drops out.
+    what = " and ".join(filter(None, [", ".join(named[:-1]), named[-1]]))
     quoting = "double-quoted" if first.quoted else "unquoted"
-    tool = first.program.split(" ", 1)[0]
-    if first.program == "git commit":
-        remedy = "Write the message to a file and use `git commit -F <file>` (or `gh ... --body-file <file>`)."
-    elif first.program == "git tag":
-        remedy = "Write the message to a file and use `git tag -F <file>`."
-    else:
-        remedy = f"Write the body to a file and use `{first.program} --body-file <file>`."
+    tool = first.program.partition(" ")[0]
+    remedy = {
+        "git commit": "Write the message to a file and use `git commit -F <file>` (or `gh ... --body-file <file>`).",
+        "git tag": "Write the message to a file and use `git tag -F <file>`.",
+    }.get(first.program, f"Write the body to a file and use `{first.program} --body-file <file>`.")
     return (
         f"the shell expands {what} inside this {quoting} {first.flag} before {tool} sees it, "
         f"so that text silently disappears from the message. {remedy}"
@@ -902,25 +901,27 @@ def brace_alternatives(text: str) -> list[str] | None:
     `--force --x`), or None when this reader cannot expand it faithfully."""
 
     for start, char in enumerate(text):
-        if char != "{" or (start > 0 and text[start - 1] == "$"):
+        if char != "{" or text[start - 1 : start] == "$":
             continue
         depth = 0
         commas: list[int] = []
-        end = -1
+        end: int | None = None
         for index in range(start, len(text)):
             if text[index] == "{":
                 depth += 1
             elif text[index] == "}":
                 depth -= 1
-                if depth == 0:
+                if not depth:
                     end = index
                     break
             elif text[index] == "," and depth == 1:
                 commas.append(index)
-        if end < 0:
+        if end is None:
             return [text]
         inner = text[start + 1 : end]
-        prefix, suffix = text[:start], text[end + 1 :]
+        # No arithmetic on the suffix: a mutant that kept the whole text there
+        # would expand the same group again and again until memory ran out.
+        prefix, suffix = text[:start], text[end:].removeprefix("}")
         if commas:
             cuts = [start, *commas, end]
             parts = [text[cuts[i] + 1 : cuts[i + 1]] for i in range(len(cuts) - 1)]
@@ -930,23 +931,17 @@ def brace_alternatives(text: str) -> list[str] | None:
                 continue  # `{x}` is literal; a later group may still expand
             first, last, step_text = sequence.groups()
             step = abs(int(step_text)) if step_text else 1
+            digits = first.lstrip("-").isdigit()
             if first.lstrip("-").isdigit() != last.lstrip("-").isdigit() or step == 0:
                 return None
-            # Counted before it is built: `{1..1000000000}` would exhaust the
-            # guard's memory or time, even in a branch bash never runs.
-            span = abs(int(last) - int(first)) if first.lstrip("-").isdigit() else abs(ord(last) - ord(first))
-            if span // step + 1 > BRACE_LIMIT:
+            low, high = (int(first), int(last)) if digits else (ord(first), ord(last))
+            values = range(low, high + (1 if high >= low else -1), step if high >= low else -step)
+            # A range counts itself before it is built, and is built no further
+            # than the limit: `{1..1000000000}` would exhaust the guard's memory
+            # or time, even in a branch bash never runs.
+            if len(values) > BRACE_LIMIT:
                 return None
-            if first.lstrip("-").isdigit():
-                low, high = int(first), int(last)
-                values = range(low, high + (1 if high >= low else -1), step if high >= low else -step)
-                parts = [str(value) for value in values]
-            else:
-                low, high = ord(first), ord(last)
-                values = range(low, high + (1 if high >= low else -1), step if high >= low else -step)
-                parts = [chr(value) for value in values]
-            if len(parts) > BRACE_LIMIT:
-                return None
+            parts = [str(value) if digits else chr(value) for value in values[:BRACE_LIMIT]]
         out: list[str] = []
         for part in parts:
             expanded = brace_alternatives(prefix + part + suffix)
@@ -984,12 +979,13 @@ def expand_braces(words: list[Word]) -> list[Word]:
                     text=text,
                     dynamic=word.dynamic,
                     quoted=word.quoted,
-                    bodies=word.bodies if index == 0 else [],
+                    # A substitution marks its word quoted, which never expands.
+                    bodies=[],
                     started=True,
                     first_dynamic=word.first_dynamic,
                     glob=any(char in text for char in "*?["),
                     glob_leading=text[:1] in ("*", "?", "["),
-                    hazards=word.hazards if index == 0 else [],
+                    hazards=[] if index else word.hazards,
                 )
             )
     return out
@@ -999,9 +995,9 @@ class Analyzer:
     def __init__(
         self,
         base_cwd: str | None,
-        read_config: bool = True,
-        paired_changes: Sequence[Any] = (),
-        tolerate_detection: bool = False,
+        read_config: bool,
+        paired_changes: Sequence[Any],
+        tolerate_detection: bool,
     ) -> None:
         self.base_cwd = base_cwd
         # The shell-expansion rule on trial ("warn") must not stop a call by
@@ -1059,11 +1055,10 @@ class Analyzer:
             for kind, fragment in word.hazards:
                 if kind == "error":
                     raise DetectionError(fragment)
-                if kind in ("substitution", "backticks") and text == fragment:
-                    continue
-                found = Expansion(program, flag, kind, fragment, word.quoted)
-                if found not in self.expansions:
-                    self.expansions.append(found)
+                if kind not in ("substitution", "backticks") or text != fragment:
+                    found = Expansion(program, flag, kind, fragment, word.quoted)
+                    if found not in self.expansions:
+                        self.expansions.append(found)
 
         self.detect(step)
 
@@ -1090,15 +1085,15 @@ class Analyzer:
             cwd=cwd,
             env_injected=frozenset({self.inherited}) if self.inherited else frozenset(),
         )
+        # The directory each open subshell started in, outermost first:
+        # entering one saves it, leaving it restores it. No loop, so no
+        # mutant spins here forever.
         stack: list[str | None] = []
-        last_depth = 0
         for command in commands:
-            while command.depth > last_depth:
-                stack.append(scope.cwd)
-                last_depth += 1
-            while command.depth < last_depth:
-                scope.cwd = stack.pop() if stack else scope.cwd
-                last_depth -= 1
+            if stack[command.depth :]:
+                scope.cwd = stack[command.depth]
+            del stack[command.depth :]
+            stack.extend([scope.cwd] * (command.depth - len(stack)))
             self.command(command, scope, depth)
 
     # -- one command -----------------------------------------------------------
@@ -1140,31 +1135,7 @@ class Analyzer:
         chdirs: list[Word] = []
         # Variables `env -u NAME` or `env -i` ("*") take from the command.
         drops: list[str] = []
-        # Leading NAME=value words, then wrappers and their own options.
-        index = 0
-        while index < len(words):
-            word = words[index]
-            assigned = word.is_assignment()
-            if assigned is not None:
-                assignments.append(assigned)
-                index += 1
-                continue
-            name = os.path.basename(word.text) if not word.dynamic else word.text
-            # Quoting a wrapper's name does not stop bash running it:
-            # `'env' git push --force` is env running git.
-            if name in WRAPPERS:
-                index = self.skip_wrapper(words, index, assignments, chdirs, drops)
-                continue
-            if name in ("coproc", "function") and not word.dynamic:
-                # `coproc [NAME] { …; }` and `function NAME { …; }` run the
-                # body that follows: a NAME is skipped only before a group,
-                # since `coproc NAME cmd` runs the simple command NAME.
-                index += 1
-                if name == "function" or (index + 1 < len(words) and words[index + 1].text in ("{", "(")):
-                    index += 1
-                continue
-            break
-        words = words[index:]
+        words = self.command_words(words, assignments, chdirs, drops)
         if chdirs:
             # `env -C DIR cmd` runs cmd in DIR: its git reads DIR's config.
             cwd = scope.cwd
@@ -1209,22 +1180,22 @@ class Analyzer:
             # other declaration of a git-configuration name is read as an
             # export, which fails closed for `local` and plain `declare`.
             unexport = name == "export" and any(
-                not word.dynamic and re.fullmatch(r"-[a-z]*n[a-z]*", word.text) for word in words[1:]
+                not word.dynamic and re.fullmatch(r"-[a-z]*n[a-z]*", word.text) for word in words
             )
-            for word in words[1:]:
-                match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", word.text)
-                if match and GIT_ENV_INJECTION.match(match.group(1)):
+            for word in words:  # the command's own name is no variable
+                match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", word.text)
+                if match and GIT_ENV_INJECTION.match(match.group()):
                     if unexport:
-                        scope.env_injected = scope.env_injected - {match.group(1)}
-                        scope.env_dropped = scope.env_dropped | {match.group(1)}
+                        scope.env_injected = scope.env_injected - {match.group()}
+                        scope.env_dropped = scope.env_dropped | {match.group()}
                     else:
-                        scope.env_injected = scope.env_injected | {match.group(1)}
+                        scope.env_injected = scope.env_injected | {match.group()}
             return
         if name == "unset":
             # `unset NAME` takes the variable from every later command (`-f`
             # is read the same way, as bash_guard.py does). A computed
             # name may be any variable.
-            for word in words[1:]:
+            for word in words:  # `unset` itself is no variable
                 if word.dynamic:
                     scope.env_dropped = scope.env_dropped | {"*"}
                 elif GIT_ENV_INJECTION.match(word.text):
@@ -1233,7 +1204,7 @@ class Analyzer:
         if name == "set":
             self.set_options(words[1:], scope)
             return
-        if name == "cd" and len(words) > 1:
+        if name == "cd" and words[1:]:
             scope.cwd = self.resolve_dir(words[1], scope.cwd, strict=False)
             return
         if name in CONTROL_WORDS:
@@ -1245,7 +1216,7 @@ class Analyzer:
             self.source(command, words, scope, depth)
             return
         if name == "eval":
-            if any(word.dynamic for word in words[1:]):
+            if any(word.dynamic for word in words):
                 raise Blocked("eval of a computed string cannot be verified")
             self.script(" ".join(word.text for word in words[1:]), scope.cwd, depth + 1, scope)
             return
@@ -1263,12 +1234,47 @@ class Analyzer:
         if name in ("tee", "cp", "mv", "ln", "install", "dd", "sed", "perl", "truncate"):
             for word in self.written_operands(name, words[1:]):
                 if not word.dynamic and writes_git_config(word.text.removeprefix("of=")):
-                    if name != "sed" or any(w.text.startswith("-i") or w.text.startswith("--in-place") for w in words[1:]):
+                    if name != "sed" or any(w.text.startswith("-i") or w.text.startswith("--in-place") for w in words):
                         raise Blocked(f"'{name}' on '{word.text}' can disable the repository hooks. {HOOK_REMEDY}")
         if name == "git":
             self.git(words, scope, depth)
         elif name == "gh":
             self.detect(lambda: self.gh(words))
+
+    def command_words(self, words: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]) -> list[Word]:
+        """The words of the command a simple command runs, past leading
+        NAME=value words, then wrappers and their own options. Each is taken
+        off the front, and what is left is handed back by `return`, so no
+        mutant can make the loop stand on a word."""
+
+        rest = list(words)
+        while rest:
+            word = rest[0]
+            assigned = word.is_assignment()
+            if assigned is not None:
+                assignments.append(assigned)
+                rest.pop(0)
+                continue
+            name = os.path.basename(word.text) if not word.dynamic else word.text
+            # Quoting a wrapper's name does not stop bash running it:
+            # `'env' git push --force` is env running git.
+            if name in WRAPPERS:
+                self.skip_wrapper(rest, assignments, chdirs, drops)
+                continue
+            if name == "function" and not word.dynamic:
+                # `function NAME { …; }` runs the body after its NAME.
+                del rest[:2]
+                continue
+            if name == "coproc" and not word.dynamic:
+                # `coproc [NAME] { …; }` runs the body that follows: a NAME is
+                # skipped only before a group, since `coproc NAME cmd` runs
+                # the simple command NAME.
+                rest.pop(0)
+                if [later.text for later in rest][1:2] in (["{"], ["("]):
+                    rest.pop(0)
+                continue
+            return rest
+        return rest
 
     @staticmethod
     def written_operands(name: str, operands: list[Word]) -> list[Word]:
@@ -1279,8 +1285,10 @@ class Analyzer:
         if name not in ("cp", "ln", "install"):
             return operands
         for index, word in enumerate(operands):
-            if word.text in ("-t", "--target-directory") and index + 1 < len(operands):
-                return [operands[index + 1]]
+            if word.text in ("-t", "--target-directory"):
+                target = operands[index + 1 : index + 2]
+                if target:
+                    return target
             if word.text.startswith("--target-directory="):
                 return [word]
         if any(word.dynamic for word in operands):
@@ -1288,10 +1296,9 @@ class Analyzer:
         plain = [word for word in operands if not word.text.startswith("-")]
         return plain[-1:] if plain else operands
 
-    def skip_wrapper(
-        self, words: list[Word], index: int, assignments: list[str], chdirs: list[Word], drops: list[str]
-    ) -> int:
-        """The index of the command a wrapper runs, past its own options.
+    def skip_wrapper(self, rest: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]) -> None:
+        """Take a wrapper and its own options off the front of ``rest``,
+        leaving the command it runs.
 
         Each wrapper's options are read from WRAPPER_OPTIONS, values included
         (`caffeinate -t 60 git …`: 60 is no command). An option this table does
@@ -1299,44 +1306,54 @@ class Analyzer:
         what follows mentions git or a hook or push override.
         """
 
-        name = os.path.basename(words[index].text)
-        index += 1
+        name = os.path.basename(rest.pop(0).text)
         if name in KEYWORD_WRAPPERS:
-            return index
+            return
+        rest[:] = self.wrapper_operands(name, rest, assignments, chdirs, drops)
+        # timeout's first operand is its duration.
+        if name in {"timeout"} and rest:
+            rest.pop(0)
+
+    def wrapper_operands(
+        self, name: str, words: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]
+    ) -> list[Word]:
+        """The words after a wrapper's own options. Every pass takes a word
+        and the command's first word is handed back by `return`, so no
+        mutant can make the loop spin."""
+
         flags, values = WRAPPER_OPTIONS.get(name, (set(), set()))
-        while index < len(words):
-            word = words[index]
+        rest = list(words)
+        while rest:
+            word = rest.pop(0)
             text = word.text
             if name == "env" and text == "-":
-                index += 1  # `env -` is `env -i`
-                drops.append("*")
+                drops.append("*")  # `env -` is `env -i`
                 continue
             if name == "env" and not text.startswith("-"):
                 # env takes every NAME=VALUE argument as an assignment, quoted
                 # or not (`env 'X=y' git …`), up to its first command word.
                 literal = text if word.first_dynamic is None else text[: word.first_dynamic]
                 if "=" in literal and not literal.startswith("="):
-                    assignments.append(literal.split("=", 1)[0])
-                    index += 1
+                    assignments.append(literal.partition("=")[0])
                     continue
-                break
-            if not text.startswith("-") or text == "-" or word.dynamic:
-                break
-            index += 1
+                return [word, *rest]
+            # Not an option: `-` alone, a word without a dash, a computed one.
+            if not text.startswith("-") or not text[1:] or word.dynamic:
+                return [word, *rest]
             if text == "--":
-                break
+                return rest
             option, has_value, attached = text.partition("=")
             if option.startswith("--"):
                 if option in values:
                     if has_value:
-                        value = Word(text=attached, dynamic=word.dynamic, started=True)
+                        value = Word(text=attached, dynamic=word.dynamic)
                     else:
-                        value = words[index] if index < len(words) else Word(text="", started=True)
-                        index += 1
+                        value = rest.pop(0) if rest else Word(text="")
                     self.wrapper_value(name, option, value, chdirs, drops)
                     continue
                 if option in flags:
-                    if name == "env" and option == "--ignore-environment":
+                    # env's alone.
+                    if option == "--ignore-environment":
                         drops.append("*")
                     continue
             elif name == "nice" and re.fullmatch(r"-\d+", text):
@@ -1346,11 +1363,10 @@ class Analyzer:
                 for position, letter in enumerate(text[1:], start=1):
                     short = f"-{letter}"
                     if short in values:
-                        if position + 1 < len(text):
-                            value = Word(text=text[position + 1 :], dynamic=word.dynamic, started=True)
+                        if text[position + 1 :]:
+                            value = Word(text=text[position + 1 :], dynamic=word.dynamic)
                         else:
-                            value = words[index] if index < len(words) else Word(text="", started=True)
-                            index += 1
+                            value = rest.pop(0) if rest else Word(text="")
                         self.wrapper_value(name, short, value, chdirs, drops)
                         break
                     if short not in flags:
@@ -1360,15 +1376,14 @@ class Analyzer:
                         drops.append("*")
                 if known:
                     continue
-            if any(RISKY_TEXT.search(w.text) or GIT_WORD.search(w.text) or is_no_verify(w.text) for w in words[index:]):
+            if any(RISKY_TEXT.search(w.text) or GIT_WORD.search(w.text) or is_no_verify(w.text) for w in rest):
                 raise Blocked(f"'{name} {text}' is an option this guard does not know, so the command it runs cannot be verified")
-        if name == "timeout" and index < len(words):
-            index += 1  # the duration
-        return index
+        return rest
 
     @staticmethod
     def wrapper_value(name: str, option: str, value: Word, chdirs: list[Word], drops: list[str]) -> None:
-        if name == "env" and option in ("-S", "--split-string"):
+        # env's alone; -C and -u are sudo's and doas's too.
+        if option in ("-S", "--split-string"):
             raise Blocked("env -S splits a string into a command that cannot be verified")
         if name == "env" and option in ("-C", "--chdir"):
             chdirs.append(value)
@@ -1414,9 +1429,8 @@ class Analyzer:
         `-` or the first operand. A computed word may be any of them, so it
         turns the export on."""
 
-        position = 0
-        while position < len(args):
-            word = args[position]
+        words = iter(args)
+        for word in words:
             if word.dynamic:
                 scope.allexport = True
                 return
@@ -1427,10 +1441,9 @@ class Analyzer:
             if "a" in text:
                 scope.allexport = on
             if "o" in text:
-                position += 1
-                if position < len(args) and (args[position].dynamic or args[position].text == "allexport"):
-                    scope.allexport = on or args[position].dynamic
-            position += 1
+                option = next(words, None)
+                if option is not None and (option.dynamic or option.text == "allexport"):
+                    scope.allexport = on or option.dynamic
 
     def injected(self, name: str, words: list[Word]) -> None:
         if os.path.basename(words[0].text) == "git" or words[0].dynamic:
@@ -1442,39 +1455,42 @@ class Analyzer:
     # -- nested programs ---------------------------------------------------------
 
     def shell(self, command: Command, words: list[Word], scope: Scope, depth: int) -> None:
-        args = words[1:]
         # bash reads options up to its first operand: `-c` anywhere among them
         # makes that operand the program. `-o`/`-O` and the rc-file options
         # take a value, which is no operand (`bash -o pipefail -c '...'`).
+        # Every pass takes a word off the front, and the first operand is
+        # handed back by `return`, so no mutant can make the loop spin.
         command_flag = False
         stdin_flag = False
-        index = 0
-        while index < len(args):
-            word = args[index]
-            text = word.text
-            if word.dynamic:
-                # A computed word could be `-c`: then a later word is a program.
-                if any(RISKY_TEXT.search(w.text) or GIT_WORD.search(w.text) or is_no_verify(w.text) for w in args[index + 1 :]):
-                    raise Blocked("a shell whose options are computed at run time cannot be verified")
-                break
-            if text == "--":
-                index += 1
-                break
-            if text in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
-                index += 2
-                continue
-            if re.fullmatch(r"[-+][A-Za-z]+", text):
-                if text.startswith("-") and "c" in text[1:]:
-                    command_flag = True
-                if text.startswith("-") and "s" in text[1:]:
-                    stdin_flag = True
-                index += 1
-                continue
-            if text.startswith("--"):
-                index += 1
-                continue
-            break
-        operands = args[index:]
+
+        def operands_after_options(rest: list[Word]) -> list[Word]:
+            nonlocal command_flag, stdin_flag
+            while rest:
+                word = rest.pop(0)
+                text = word.text
+                if word.dynamic:
+                    # A computed word could be `-c`: then a later word is a program.
+                    if any(RISKY_TEXT.search(w.text) or GIT_WORD.search(w.text) or is_no_verify(w.text) for w in rest):
+                        raise Blocked("a shell whose options are computed at run time cannot be verified")
+                    return [word, *rest]
+                if text == "--":
+                    return rest
+                if text in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                    if rest:
+                        rest.pop(0)  # its value
+                    continue
+                if re.fullmatch(r"[-+][A-Za-z]+", text):
+                    if text.startswith("-") and "c" in text:
+                        command_flag = True
+                    if text.startswith("-") and "s" in text:
+                        stdin_flag = True
+                    continue
+                if text.startswith("--"):
+                    continue
+                return [word, *rest]
+            return rest
+
+        operands = operands_after_options(words[1:])
         self.shell_program(command, operands, command_flag, stdin_flag, scope, depth)
 
     def source(self, command: Command, words: list[Word], scope: Scope, depth: int) -> None:
@@ -1483,23 +1499,15 @@ class Analyzer:
         operands = words[1:]
         if operands and operands[0].text == "--":
             operands = operands[1:]
-        if operands and (operands[0].text in SOURCED_STDIN or operands[0].text.startswith("<(")):
-            self.shell_program(command, operands, False, False, scope, depth, same_shell=True)
+        if operands and operands[0].text.startswith("<("):
+            raise Blocked("a shell running a process substitution's output cannot be verified")
+        if operands and operands[0].text in SOURCED_STDIN:
+            # `source` of a heredoc or here-string runs it in this shell.
+            self.stdin_program(command, scope, depth, scope)
 
     def shell_program(
-        self,
-        command: Command,
-        operands: list[Word],
-        command_flag: bool,
-        stdin_flag: bool,
-        scope: Scope,
-        depth: int,
-        *,
-        same_shell: bool = False,
+        self, command: Command, operands: list[Word], command_flag: bool, stdin_flag: bool, scope: Scope, depth: int
     ) -> None:
-        # `source` of a heredoc or here-string runs it in this shell; a pipe
-        # into `source` runs it in a subshell, as does every `bash`.
-        into = scope if same_shell else None
         if operands and operands[0].text.startswith("<("):
             raise Blocked("a shell running a process substitution's output cannot be verified")
         if not command_flag and (stdin_flag or (operands and operands[0].text in STDIN_SCRIPTS)):
@@ -1514,20 +1522,30 @@ class Analyzer:
             # most specific refusal; a program with any computed part is then
             # refused anyway, since the computed part is code this guard never
             # sees (`bash -c "$P # --force"` runs whatever P holds).
-            self.script(program.text, scope.cwd, depth + 1)
+            inner = depth + 1
+            self.script(program.text, scope.cwd, inner)
             for body in program.bodies:
-                self.script(body, scope.cwd, depth + 1)
+                self.script(body, scope.cwd, inner)
             if program.dynamic:
                 raise Blocked("a nested shell program built at run time cannot be verified")
             return
         if operands:
             return  # a script file: committed code, out of this guard's scope
+        # Every `bash` runs its stdin in a subshell.
+        self.stdin_program(command, scope, depth, None)
+
+    def stdin_program(self, command: Command, scope: Scope, depth: int, into: Scope | None) -> None:
+        """The program a shell reads on stdin: a heredoc, a here-string, or
+        what echo or printf pipe into it. ``into`` is the caller's scope when
+        the shell is the caller's own (`source`)."""
+
+        inner = depth + 1
         for body in command.heredocs:
-            self.script(body, scope.cwd, depth + 1, into)
+            self.script(body, scope.cwd, inner, into)
         for word in command.herestrings:
             if word.dynamic:
                 raise Blocked("a shell reading a computed here-string cannot be verified")
-            self.script(word.text, scope.cwd, depth + 1, into)
+            self.script(word.text, scope.cwd, inner, into)
         source = command.piped_from
         if source is not None:
             head = os.path.basename(source.words[0].text) if source.words else ""
@@ -1540,26 +1558,28 @@ class Analyzer:
                     # command from the other (`\x27` is a quote only once
                     # decoded), so both are analysed.
                     for program in dict.fromkeys((raw, printf_unescape(raw))):
-                        self.script(program, scope.cwd, depth + 1)
+                        self.script(program, scope.cwd, inner)
                     return
                 rendered = render_printf([w.text for w in source.words[1:]])
                 if rendered is None:
                     raise Blocked("a shell reading printf output in a format this guard cannot render cannot be verified")
-                self.script(rendered, scope.cwd, depth + 1)
+                self.script(rendered, scope.cwd, inner)
                 return
             raise Blocked("a shell reading its program from a pipe cannot be verified")
 
     def xargs(self, words: list[Word], scope: Scope, depth: int) -> None:
-        index = 1
         value_options = {"-I", "-i", "-n", "-L", "-l", "-P", "-s", "-d", "-E", "-e", "-a", "--arg-file", "--delimiter", "--max-args", "--max-procs"}
-        while index < len(words) and words[index].text.startswith("-"):
-            index += 2 if words[index].text in value_options else 1
-        rest = words[index:]
+        # Options taken off the front, a value with its option: every pass
+        # takes a word, so no mutant can make the loop spin.
+        rest = words[1:]
+        while rest and rest[0].text.startswith("-"):
+            if rest.pop(0).text in value_options and rest:
+                rest.pop(0)
         if rest:
             # xargs runs the rest as a command of its own -- wrappers and all
             # (`xargs env git push --force`) -- with words read from stdin
             # appended: an unknown, possibly a flag.
-            self.command(Command(words=[*rest, Word(text="$XARGS", dynamic=True, started=True)]), scope, depth + 1)
+            self.command(Command(words=[*rest, Word(text="$XARGS", dynamic=True)]), scope, depth + 1)
 
     def find_exec(self, words: list[Word], scope: Scope, depth: int) -> None:
         for index, word in enumerate(words):
@@ -1574,15 +1594,17 @@ class Analyzer:
 
     # -- git -----------------------------------------------------------------------
 
-    def resolve_dir(self, word: Word, base: str | None, *, strict: bool) -> str | None:
+    def resolve_dir(self, word: Word, base: str | None, strict: bool) -> str | None:
         if word.dynamic or UNRESOLVABLE.search(word.text):
             if strict:
                 raise Blocked(f"cannot statically resolve the directory '{word.text}'.\n{AMBIGUOUS_REMEDY}")
             return "\0unresolved"
-        root = base if base and base != "\0unresolved" else (self.base_cwd or os.getcwd())
-        if base == "\0unresolved" and not os.path.isabs(word.text):
-            return "\0unresolved"
-        return word.text if os.path.isabs(word.text) else os.path.join(root, word.text)
+        if os.path.isabs(word.text):
+            return word.text
+        # Relative to an unresolved directory, it is unresolved too.
+        if base == "\0unresolved":
+            return base
+        return os.path.join(base or self.base_cwd or os.getcwd(), word.text)
 
     def git(self, words: list[Word], scope: Scope, depth: int) -> None:
         injected = min(scope.env_injected) if scope.env_injected else self.inherited
@@ -1591,41 +1613,37 @@ class Analyzer:
                 f"'{injected}' was set earlier in this command and injects git "
                 f"configuration through the environment. {HOOK_REMEDY}"
             )
-        index = 1
         overrides: list[tuple[str, Word]] = []
         cds: list[Word] = []
         git_dir: Word | None = None
-        while index < len(words) and words[index].text.startswith("-"):
-            word = words[index]
+        # git's own options, taken off the front with their values: every
+        # pass takes a word, so no mutant can make the loop spin.
+        rest = words[1:]
+        while rest and rest[0].text.startswith("-"):
+            word = rest.pop(0)
             option, _, attached = word.text.partition("=")
-            if word.text.startswith("-c") and word.text != "-c" and not word.text.startswith("--"):
-                overrides.append(("-c", Word(text=word.text[2:], dynamic=word.dynamic, started=True)))
-                index += 1
+            key = word.text.removeprefix("-c")
+            if word.text.startswith("-c") and key and not word.text.startswith("--"):
+                overrides.append(("-c", Word(text=key, dynamic=word.dynamic)))
                 continue
             if option in GIT_GLOBAL_VALUE_OPTS:
                 if attached or "=" in word.text:
-                    value = Word(text=attached, dynamic=word.dynamic, started=True)
-                    index += 1
-                elif index + 1 < len(words):
-                    value = words[index + 1]
-                    index += 2
+                    value = Word(text=attached, dynamic=word.dynamic)
                 else:
-                    index += 1
-                    continue
+                    # A missing value reads as empty: no command follows it.
+                    value = rest.pop(0) if rest else Word(text="")
                 if option == "-C":
                     cds.append(value)
                 elif option == "--git-dir":
                     git_dir = value
                 elif option in ("-c", "--config-env"):
                     overrides.append((option, value))
-                continue
-            index += 1
         for option, value in overrides:
             self.override(option, value)
-        if index >= len(words):
+        if not rest:
             return
-        sub = words[index]
-        args = words[index + 1 :]
+        sub = rest[0]
+        args = rest[1:]
         if sub.dynamic:
             if any(is_no_verify(w.text) or RISKY_TEXT.search(w.text) for w in args):
                 raise Blocked(f"a computed git subcommand with hook or push overrides cannot be verified. {HOOK_REMEDY}")

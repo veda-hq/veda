@@ -881,6 +881,8 @@ class Walk(Direct):
                 # An assignment alone keeps a new variable unexported, whatever its first word.
                 ('tokenize("zz=1 GIT_DIR=/a; git push")', False, ['returned', [['push', [], None, None, None, {}, [], 3, 5]]]),
                 ('tokenize("( cd /a && true ); git push")', False, ['returned', [['push', [], None, None, None, {}, [], 7, 9]]]),
+                # Past index 256, where Python no longer shares one int per value.
+                ('tokenize("true; " * 150 + "git -C /r push")', False, ['returned', [['push', [], '/r', None, None, {}, [], 300, 304]]]),
             ]
         )
 

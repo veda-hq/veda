@@ -909,13 +909,13 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
         # relevant if this invocation is one the caller inspects, so an
         # unresolvable path on `git -C $D status` must not be blocked.
         raw_cds, raw_git_dir, raw_work_tree, overrides, value_at = [], None, None, [], None
-        for j in itertools.count(i + 1):
+        for j, word in enumerate(tokens[i + 1:], i + 1):
             if j == value_at:
                 # The value the option before took, whatever it looks like.
                 continue
-            if j >= len(tokens) or not tokens[j].startswith("-"):
+            if not word.startswith("-"):
                 break
-            opt, val = tokens[j], None
+            opt, val = word, None
             if "=" in opt:
                 opt, val = opt.split("=", 1)
             if opt in GIT_GLOBAL_VALUE_OPTS:
@@ -935,6 +935,9 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                         raw_work_tree = val
                     elif opt in ("-c", "--config-env"):
                         overrides.append((opt, val))
+        else:
+            # Options to the end: no subcommand.
+            j = len(tokens)
         if j < len(tokens) and tokens[j] in wanted:
             args, target = [], None
             for k in itertools.count(j + 1):

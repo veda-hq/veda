@@ -965,6 +965,8 @@ class PushArgsAndGit(Direct):
     def test_git_reads_the_repository_the_call_targets(self) -> None:
         self.assert_snippets(
             [
+                # git_run gives git 10 seconds: read off a stand-in for subprocess.
+                ("import types\nG = git_run.__globals__\nsaved = G['subprocess']\nG['subprocess'] = types.SimpleNamespace(run=lambda *a, **k: k)\ntry:\n    result = git_run(['status'], GitCall('push', [], None, None, None, {}, [], 0, 1))['timeout']\nfinally:\n    G['subprocess'] = saved", ['returned', 10]),
                 (self.REPO + "result = git_out(['config', '--get-all', 'remote.origin.push'], call)", ['returned', '+refs/heads/*:refs/heads/*\n']),
                 (self.REPO + "result = git_out(['config', '--get-all', 'remote.origin.push'], broken)", ['returned', '']),
                 (self.REPO + "result = [config_force_refspec('origin', call), config_force_refspec('upstream', call)]", ['returned', [True, False]]),

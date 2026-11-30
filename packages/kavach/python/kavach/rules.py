@@ -410,7 +410,7 @@ def cd_out_of_worktree(call: Call) -> str | None:
     recorded: Any = UNREAD
     for step in steps(script, call.cwd):
         command = step.command
-        if command.depth != 0 or step.pipes_on or command.piped_from is not None:
+        if command.depth or step.pipes_on or command.piped_from is not None:
             continue
         target = cd_target(command, step.cwd)
         if target is None:
@@ -585,7 +585,7 @@ def checkout_discards_uncommitted(call: Call) -> str | None:
             split = words.index("--")
             options, paths = words[:split], words[split + 1 :]
         else:
-            if sub == "checkout" and sided is None:
+            if sub in {"checkout"} and sided is None:
                 continue  # a branch switch: git itself refuses to overwrite local changes
             options, paths, skip = [], [], False
             for text in words:
@@ -596,7 +596,7 @@ def checkout_discards_uncommitted(call: Call) -> str | None:
                     skip = text in ("-s", "--source")
                 else:
                     paths.append(text)
-        if sub == "restore" and any(text in ("--staged", "-S") for text in options) and not any(
+        if sub in {"restore"} and any(text in ("--staged", "-S") for text in options) and not any(
             text in ("--worktree", "-W") for text in options
         ):
             continue  # only the index changes; the files keep their changes
@@ -627,17 +627,14 @@ def commit_messages(args: Sequence[Any], cwd: str) -> list[str] | None:
     when git writes the subject itself (``--fixup``, ``--squash``)."""
 
     found: list[str] = []
-    index = 0
 
     def take(value: str | None, kind: str) -> bool:
-        if kind == "m":
+        if kind in {"m"}:
             # A computed paragraph keeps its place, as a blank: the lines
             # around it are still the title and the body they were.
             found.append("" if value is None else value)
             return True
-        if value is None:
-            return False
-        if value == "-":
+        if value in (None, "-"):
             return False
         path = posixpath.join(cwd, tilde(value))
         try:
@@ -647,10 +644,11 @@ def commit_messages(args: Sequence[Any], cwd: str) -> list[str] | None:
             return False
         return True
 
-    while index < len(args):
-        word = args[index]
-        text = literal(word)
-        index += 1
+    # Words are taken off the front, a value with its option: every pass
+    # takes a word, so no mutant can make the loop spin.
+    rest = list(args)
+    while rest:
+        text = literal(rest.pop(0))
         if text is None:
             continue
         if text == "--":
@@ -658,26 +656,23 @@ def commit_messages(args: Sequence[Any], cwd: str) -> list[str] | None:
         if text in ("--fixup", "--squash") or text.startswith(("--fixup=", "--squash=")):
             return None
         if text in ("-m", "--message", "-F", "--file"):
-            if index >= len(args) or not take(literal(args[index]), "m" if text in ("-m", "--message") else "F"):
+            if not rest or not take(literal(rest.pop(0)), "m" if text in ("-m", "--message") else "F"):
                 return None
-            index += 1
             continue
         if text.startswith(("--message=", "--file=")):
-            option, value = text.split("=", 1)
-            if not take(value, "m" if option == "--message" else "F"):
+            option, _, value = text.partition("=")
+            if not take(value, "m" if option in {"--message"} else "F"):
                 return None
             continue
-        if text.startswith("-") and not text.startswith("--") and len(text) > 1:
+        if text.startswith("-") and not text.startswith("--"):
+            # Short options run together (`-am x`, `-mx`); `-` alone has no letters.
             for at, letter in enumerate(text[1:], start=1):
                 if letter in SHORT_VALUE_OPTIONS:
-                    rest = text[at + 1 :]
-                    if rest:
-                        value: str | None = rest
-                    elif index < len(args):
-                        value = literal(args[index])
-                        index += 1
-                    else:
-                        return None
+                    value: str | None = text[at + 1 :]
+                    if not value:
+                        if not rest:
+                            return None
+                        value = literal(rest.pop(0))
                     if letter in "mF" and not take(value, letter):
                         return None
                     break

@@ -2610,6 +2610,23 @@ class PushConfig(Direct):
             },
         )
 
+    def test_a_push_from_no_directory_or_with_unreadable_configuration(self) -> None:
+        remedy = (
+            "This guard must read the target repository's push config to prove the push is not forced, and a "
+            "shell-expanded path cannot be resolved statically.\nRe-run it with a literal path (or from inside the "
+            "target repo) so the check can see the right repository."
+        )
+        unread = "the push configuration this push would follow could not be read.\n" + remedy
+        got = self.run_snippets(
+            # The test child runs outside any repository.
+            "result = checked('git push origin main', None)",
+            # The remotes are listed, but a remote's push configuration is no answer.
+            "real = g.git_read\n"
+            "g.git_read = lambda args, cwd, git_dir: 'origin\\n' if args == ['remote'] else None\n"
+            "try:\n    result = checked('git push origin main', '/')\nfinally:\n    g.git_read = real",
+        )
+        self.assertEqual(got, [repr(unread), repr(unread)])
+
 
 class GitConfig(Direct):
     """``config``: writes that repoint the hooks, add an alias or include,

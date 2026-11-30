@@ -213,6 +213,12 @@ class Direct(unittest.TestCase):
         """``name`` called on each argument in turn."""
         return self.run_snippets(*(f"result = {name}({arg!r})" for arg in args))
 
+    def assert_snippets(self, cases: list[tuple[str, list]]) -> None:
+        """Each snippet gives its result; OUT names this test's own temp folder."""
+        prefix = f"OUT = {str(outside(self))!r}\n"
+        got = self.run_snippets(*(prefix + snippet for snippet, _ in cases))
+        self.assertEqual(got, [expected for _, expected in cases])
+
     def returns(self, cases: dict[str, object]) -> None:
         """Each snippet (an expression) gives its value."""
         got = self.run_snippets(*(f"result = {expression}" for expression in cases))
@@ -885,6 +891,113 @@ class Walk(Direct):
                 ('tokenize("( cd /a && true ); git push")', False, ['returned', [['push', [], None, None, None, {}, [], 7, 9]]]),
                 # Past index 256, where Python no longer shares one int per value.
                 ('tokenize("true; " * 150 + "git -C /r push")', False, ['returned', [['push', [], '/r', None, None, {}, [], 300, 304]]]),
+            ]
+        )
+
+
+class AnsiCProbe(GuardRun):
+    def test_ansi_c_quoting_in_a_push_is_refused(self) -> None:
+        self.assert_refuses(
+            "echo $'x'; git push origin main",
+            "BLOCKED: this command mixes ANSI-C/locale quoting ($'...') with a git push",
+        )
+
+
+class PushArgsAndGit(Direct):
+    """check_push_args, ansi_char, the git_* readers and the commit options
+    (slice #510). The git readers run against a repository made in the
+    test's own temp folder."""
+
+    # A repository whose origin pushes with a forcing refspec, and a call into
+    # it; `broken` names a PATH where git cannot start.
+    REPO = "import subprocess, io, contextlib\nr = OUT + '/repo'\nsubprocess.run(['git', 'init', '-q', r], check=True)\nsubprocess.run(['git', '-C', r, 'config', 'remote.origin.push', '+refs/heads/*:refs/heads/*'], check=True)\ncall = GitCall('push', [], r, None, None, {}, [], 0, 1)\nbroken = call._replace(env={'PATH': OUT + '/no-bin'})\n"
+    # git_strict's refusal names the first line of git's own error, whatever
+    # this git's words are.
+    STRICT = "git_args = {args}\nfirst = subprocess.run(['git', '-C', r, *git_args], capture_output=True, text=True).stderr.strip().splitlines()[0]\nsaid = io.StringIO()\nwith contextlib.redirect_stderr(said):\n    try:\n        git_strict(git_args, call)\n        result = 'returned'\n    except SystemExit as end:\n        result = [end.code, said.getvalue().split(chr(10))[0] == 'BLOCKED: could not inspect the repository this commit targets (git ' + ' '.join(git_args) + ': ' + first + '), so the paired-change check cannot run. Fix the repository state or run the commit from inside the repository.']"
+
+    def test_check_push_args_reads_options_and_refspecs(self) -> None:
+        self.assert_snippets(
+            [
+                ('result = check_push_args(["origin", "main"])', ['returned', ['origin', 'main']]),
+                ('result = check_push_args(["-o", "+x", "origin"])', ['returned', ['origin']]),
+                ('result = check_push_args(["--push-option", "+x", "origin", "main"])', ['returned', ['origin', 'main']]),
+                ('result = check_push_args(["-o", "a", "origin"])', ['returned', ['origin']]),
+                ('result = check_push_args(["--repo", "+x"])', ['returned', []]),
+                ('result = check_push_args(["-q", "origin"])', ['returned', ['origin']]),
+                ('result = check_push_args(["-u", "origin"])', ['returned', ['origin']]),
+                ('result = check_push_args(["--", "x"])', ['returned', ['x']]),
+                ('result = check_push_args(["-o", "x", "-f"])', ['exited', 2, "BLOCKED: 'git push -f' is forbidden."]),
+                ('result = check_push_args(["--mirror"])', ['exited', 2, "BLOCKED: 'git push --mirror' force-updates and deletes remote refs."]),
+                ('result = check_push_args(["--force-with-lease"])', ['exited', 2, "BLOCKED: 'git push --force-with-lease' is forbidden."]),
+                ('result = check_push_args(["--force"])', ['exited', 2, "BLOCKED: 'git push --force' is forbidden."]),
+                ('result = check_push_args(["-f"])', ['exited', 2, "BLOCKED: 'git push -f' is forbidden."]),
+                ('result = check_push_args(["-uf"])', ['exited', 2, "BLOCKED: 'git push -f' is forbidden."]),
+                ('result = check_push_args(["origin", "+main"])', ['exited', 2, "BLOCKED: a '+' refspec on git push forces the update."]),
+                ('result = check_push_args(["+main"])', ['exited', 2, "BLOCKED: a '+' refspec on git push forces the update."]),
+            ]
+        )
+
+    def test_ansi_c_escapes_decode_as_bash_does(self) -> None:
+        self.assert_snippets(
+            [
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\x41')", ['returned', 'A']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\x')", ['returned', '\\x']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\x4')", ['returned', '\x04']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\u263a')", ['returned', '☺']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\U0010FFFF')", ['returned', '\U0010ffff']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\U00110000')", ['returned', '�']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\101')", ['returned', 'A']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\475')", ['returned', '=']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\12')", ['returned', '\n']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\cI')", ['returned', '\t']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\cL')", ['returned', '\x0c']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\c1')", ['returned', '\x11']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\c')", ['returned', '\\c']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\n')", ['returned', '\n']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\q')", ['returned', '\\q']),
+                ("result = ANSI_ESCAPE.sub(ansi_char, '\\\\8')", ['returned', '\\8']),
+                ('result = plain_quoting("$\'a b\'")', ['returned', "'a b'"]),
+                ('result = plain_quoting(\'$"x"\')', ['returned', '"x"']),
+                ('result = plain_quoting("$\'\\\\U0010FFFF\'")', ['returned', "'\U0010ffff'"]),
+            ]
+        )
+
+    def test_git_reads_the_repository_the_call_targets(self) -> None:
+        self.assert_snippets(
+            [
+                (self.REPO + "result = git_out(['config', '--get-all', 'remote.origin.push'], call)", ['returned', '+refs/heads/*:refs/heads/*\n']),
+                (self.REPO + "result = git_out(['config', '--get-all', 'remote.origin.push'], broken)", ['returned', '']),
+                (self.REPO + "result = [config_force_refspec('origin', call), config_force_refspec('upstream', call)]", ['returned', [True, False]]),
+                (self.REPO + "result = git_run(['config', '--get', 'core.x'], call._replace(overrides=[('-c', 'core.x=y')])).stdout", ['returned', 'y\n']),
+                (self.REPO + "p = git_run(['config', '--get', 'core.x'], call._replace(overrides=[('--config-env', 'core.x=V')]))\nresult = [p.returncode, p.stdout]", ['returned', [1, '']]),
+                (self.REPO + "result = git_run(['config', '--get', 'remote.origin.push'], call._replace(cwd=OUT, git_dir=r + '/.git')).stdout", ['returned', '+refs/heads/*:refs/heads/*\n']),
+                (self.REPO + "result = git_run(['rev-parse', '--show-toplevel'], call._replace(cwd=OUT, git_dir=r + '/.git', work_tree=OUT)).stdout.strip() == os.path.realpath(OUT)", ['returned', True]),
+                (self.REPO + "saved = dict(os.environ)\nos.environ.update(GIT_DIR=OUT + '/elsewhere', AAA_SWEEP='1', ZZZ_SWEEP='1')\ntry:\n    out = git_run(['envdump'], call._replace(overrides=[('-c', 'alias.envdump=!env')])).stdout\nfinally:\n    os.environ.clear()\n    os.environ.update(saved)\nresult = ['HOOK_INPUT=' in out, 'GIT_DIR=' + OUT in out, 'AAA_SWEEP=1' in out, 'ZZZ_SWEEP=1' in out]", ['returned', [False, False, True, True]]),
+                (self.REPO + "result = git_run(['envdump'], call._replace(env={'GIT_WORK_TREE': r}, overrides=[('-c', 'alias.envdump=!env')])).stdout.count('GIT_WORK_TREE=' + r)", ['returned', 1]),
+                (self.REPO + "result = git_run(['status'], broken)", ['returned', None]),
+                (self.REPO + "said = io.StringIO()\nwith contextlib.redirect_stderr(said):\n    try:\n        git_run(['status'], call._replace(cwd=OUT + '/nope'))\n        result = 'returned'\n    except SystemExit as end:\n        text = said.getvalue()\n        result = [end.code, text.startswith('BLOCKED: cannot inspect the target directory'), text.endswith(AMBIGUOUS_REMEDY + '\\n')]", ['returned', [2, True, True]]),
+                (self.REPO + "result = git_strict(['config', '--get', 'remote.origin.push'], call)", ['returned', '+refs/heads/*:refs/heads/*\n']),
+                (self.REPO + self.STRICT.format(args="['rev-parse', '--verify', 'nope']"), ['returned', [2, True]]),
+                (self.REPO + "result = git_strict(['config', '--get', 'nope.nope'], call)", ['exited', 2, 'BLOCKED: could not inspect the repository this commit targets (git config --get nope.nope: no output), so the paired-change check cannot run. Fix the repository state or run the commit from inside the repository.']),
+                (self.REPO + self.STRICT.format(args="['log', 'nope']"), ['returned', [2, True]]),
+                (self.REPO + "result = git_strict(['status'], broken)", ['exited', 2, 'BLOCKED: could not inspect the repository this commit targets (git status: timed out or could not start), so the paired-change check cannot run. Fix the repository state or run the commit from inside the repository.']),
+            ]
+        )
+
+    def test_commit_options(self) -> None:
+        self.assert_snippets(
+            [
+                ("result = sorted(o for o in COMMIT_LONG if parse_commit_args([o, 'v'])[2] == [])", ['returned', ['--author', '--cleanup', '--date', '--file', '--fixup', '--inter-hunk-context', '--message', '--pathspec-from-file', '--reedit-message', '--reuse-message', '--squash', '--template', '--trailer', '--unified']]),
+                ("result = commit_long('--mess')", ['returned', '--message']),
+                ("result = commit_long('--message=x')", ['returned', '--message']),
+                ("result = commit_long('--author=x=y')", ['returned', '--author']),
+                ("result = commit_long('--a')", ['returned', None]),
+                ("result = commit_long('--al')", ['returned', None]),
+                ("result = commit_long('--nope')", ['returned', None]),
+                ("result = commit_long('--all')", ['returned', '--all']),
+                ("result = commit_long('--amen')", ['returned', '--amend']),
+                ("result = parse_commit_args(['--message'])", ['returned', [False, False, [], False, False, False, False]]),
+                ("result = parse_commit_args(['x'] * 300)[2] == ['x'] * 300", ['returned', True]),
             ]
         )
 

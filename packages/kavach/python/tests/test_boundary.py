@@ -4588,5 +4588,259 @@ class ReadOnlyFormsTest(unittest.TestCase):
         self.assertNotIn("a", bindings)
 
 
+class GitProbesTest(unittest.TestCase):
+    """What git is asked with, and which of its answers count."""
+
+    def test_git_environment_drops_only_git_variables(self) -> None:
+        caller = {"GIT_DIR": "/x", "GIT_CONFIG_COUNT": "1", "HOME": "/h", "LANG": "C", "MY_GIT_": "y"}
+        with mock.patch.dict(os.environ, caller, clear=True):
+            self.assertEqual(MODULE.git_environment(), {"HOME": "/h", "LANG": "C", "MY_GIT_": "y"})
+
+    def test_only_a_clean_exit_is_an_answer(self) -> None:
+        # Exit 1 is a failure, and so is a negative code: git killed by a signal.
+        for code, answer in ((0, "out"), (1, None), (128, None), (-1, None), (-9, None)):
+            with self.subTest(code=code):
+                done = subprocess.CompletedProcess(["git"], code, " out \n", "")
+                with mock.patch.object(MODULE.subprocess, "run", return_value=done):
+                    self.assertEqual(MODULE.run_git(Path("."), "status"), answer)
+
+        class Exited:
+            def __init__(self, code: int) -> None:
+                self.returncode = code
+
+            def communicate(self) -> tuple[str, None]:
+                return " out \n", None
+
+        codes = iter((0, 1, -1, 0))
+        with mock.patch.object(MODULE.subprocess, "Popen", lambda *_args, **_kwargs: Exited(next(codes))):
+            self.assertEqual(
+                MODULE.run_git_all([(Path("."), ("status",))] * 4), ["out", None, None, "out"]
+            )
+
+
+class CheckoutFilesTest(BoundaryFixture):
+    """The file reader's own refusals, each in its own words, and the layouts
+    where it and git still agree."""
+
+    def layout(self, name: str, *, head: bool = True, objects: bool = True, refs: bool = True) -> Path:
+        """A folder holding a `.git` directory with only the parts asked for."""
+
+        top = self.external / name
+        dot_git = top / ".git"
+        dot_git.mkdir(parents=True)
+        if head:
+            (dot_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        if objects:
+            (dot_git / "objects").mkdir()
+        if refs:
+            (dot_git / "refs").mkdir()
+        return top
+
+    def refused(self, place: Path, words: str) -> None:
+        with self.assertRaisesRegex(MODULE.GitMustAnswer, words):
+            MODULE.checkout_from_files(place)
+
+    def test_git_files_are_read_up_to_a_mebibyte(self) -> None:
+        path = self.external / "file"
+        path.write_text("#" * (1024 * 1024), encoding="utf-8")
+        self.assertEqual(len(MODULE.read_git_file(path) or ""), 1024 * 1024)
+        path.write_text("#" * (1024 * 1024 + 1), encoding="utf-8")
+        with self.assertRaisesRegex(MODULE.GitMustAnswer, "larger than this reader reads"):
+            MODULE.read_git_file(path)
+
+    def test_each_refusal_says_its_reason(self) -> None:
+        missing = self.external / "missing"
+        self.refused(missing, "No such file or directory")
+        (self.external / "plain.txt").write_text("x", encoding="utf-8")
+        self.refused(self.external / "plain.txt", "is not a directory")
+        pointer = self.external / "pointer"
+        pointer.mkdir()
+        (pointer / ".git").write_text("gitdir: nowhere\n", encoding="utf-8")
+        self.refused(pointer, "No such file or directory")
+        self.refused(self.layout("headless", head=False), "has no HEAD")
+        self.refused(self.layout("no-objects", objects=False), "is not a repository")
+        self.refused(self.layout("no-refs", refs=False), "is not a repository")
+        empty = self.layout("empty-commondir")
+        (empty / ".git" / "commondir").write_text("  \n", encoding="utf-8")
+        self.refused(empty, "commondir is empty")
+        lost = self.layout("lost-commondir")
+        (lost / ".git" / "commondir").write_text("../gone\n", encoding="utf-8")
+        self.refused(lost, "No such file or directory")
+
+    def test_a_git_dir_not_named_dot_git_is_refused(self) -> None:
+        # Names on both sides of ".git".
+        for name in (".a", "-x", "zz", ".gz"):
+            with self.subTest(name=name):
+                top = self.layout(f"named{name}")
+                (top / ".git").rename(top / name)
+                (top / ".git").write_text(f"gitdir: {name}\n", encoding="utf-8")
+                self.refused(top, "is not a checkout's .git")
+
+    def test_a_folder_inside_the_common_dir_is_refused(self) -> None:
+        # Its own `.git` names the Claude worktree's git dir, which lies
+        # outside it; the common dir holds it.
+        inner = self.main / ".git" / "inner"
+        inner.mkdir()
+        git_dir = git_output(self.claude, "rev-parse", "--absolute-git-dir")
+        (inner / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+        self.refused(inner, "is inside a git dir")
+
+    def test_another_owner_either_side_is_refused(self) -> None:
+        for other in (os.geteuid() + 1, os.geteuid() - 1):
+            with self.subTest(euid=other):
+                with mock.patch.object(MODULE.os, "geteuid", return_value=other):
+                    self.refused(self.claude, "is owned by another user")
+
+    def test_the_walk_stops_at_another_filesystem(self) -> None:
+        start = self.main / "sub" / "deeper"
+        start.mkdir(parents=True)
+        found = MODULE.checkout_from_files(start)
+        self.assertIsNotNone(found)
+        real = Path.stat
+        moved = self.main.resolve()
+        for by in (1, -1):
+
+            def stat(path: Path, *args: object, _by: int = by, **kwargs: object) -> os.stat_result:
+                result = real(path, *args, **kwargs)
+                if path != moved:
+                    return result
+                fields = list(result)
+                fields[2] = result.st_dev + _by
+                return os.stat_result(fields)
+
+            with self.subTest(by=by), mock.patch.object(MODULE.Path, "stat", stat):
+                self.assertIsNone(MODULE.checkout_from_files(start))
+
+    def test_a_linked_git_dir_outside_the_common_dir(self) -> None:
+        # Its git dir sorts before the common dir, and git takes it as linked.
+        git_dir = self.external / "wt-gitdir"
+        shutil.copytree(Path(git_output(self.claude, "rev-parse", "--absolute-git-dir")), git_dir)
+        (git_dir / "commondir").write_text(f"{(self.main / '.git').resolve()}\n", encoding="utf-8")
+        elsewhere = self.external / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+        (git_dir / "gitdir").write_text(f"{elsewhere / '.git'}\n", encoding="utf-8")
+        expected = (elsewhere.resolve(), True, self.main.resolve())
+        self.assertEqual(MODULE.checkout_state_from_git(elsewhere), expected)
+        with mock.patch.object(MODULE, "run_git_all", side_effect=AssertionError("git started")):
+            self.assertEqual(MODULE.checkout_state(elsewhere), expected)
+
+    def test_a_commondir_naming_its_own_git_dir_is_the_main_checkout(self) -> None:
+        (self.main / ".git" / "commondir").write_text(".\n", encoding="utf-8")
+        expected = (self.main.resolve(), False, self.main.resolve())
+        self.assertEqual(MODULE.checkout_state_from_git(self.main), expected)
+        with mock.patch.object(MODULE, "run_git_all", side_effect=AssertionError("git started")):
+            self.assertEqual(MODULE.checkout_state(self.main), expected)
+
+    def test_a_listing_without_a_worktree_is_no_answer(self) -> None:
+        paths, _listing = MODULE.run_git_all([(self.claude, probe) for probe in MODULE.CHECKOUT_PROBES])
+        with mock.patch.object(MODULE, "run_git_all", return_value=[paths, "bare\n"]):
+            self.assertIsNone(MODULE.checkout_state_from_git(self.claude))
+
+    def test_config_comments_section_and_key_names(self) -> None:
+        config = self.external / "config"
+        moves = {
+            "a comment before core": "; note\n[core]\n\tworktree = /elsewhere\n",
+            "a subsection of core": '[core "sub"]\n\tworktree = /elsewhere\n',
+            "a subsection of core, unspaced": '[core"sub"]\n\tworktree = /elsewhere\n',
+        }
+        stays = {
+            "a comment ending in a backslash": "# note \\\n[core]\n",
+            "a comment after the extensions header": "[extensions] # a note\n",
+            "the keys in a section before core": "[alias]\n\tworktree = x\n\tbare = true\n\trepositoryformatversion = 9\n",
+            "the keys in a section after core": '[remote "x"]\n\tworktree = x\n\tbare = true\n\trepositoryformatversion = 9\n',
+            "core keys before the ones that move": "[core]\n\tabbrev = 12\n",
+            "core keys after the ones that move": "[core]\n\tfilemode = true\n\tzzz = 9\n",
+        }
+        for name, text in moves.items():
+            with self.subTest(moves=name):
+                config.write_text(text, encoding="utf-8")
+                with self.assertRaises(MODULE.GitMustAnswer):
+                    MODULE.check_repository_config(config)
+        for name, text in stays.items():
+            with self.subTest(stays=name):
+                config.write_text(text, encoding="utf-8")
+                MODULE.check_repository_config(config)
+
+    def test_a_shared_link_aimed_past_the_shared_folder_exposes_nothing(self) -> None:
+        shared = self.main / ".local"
+        shared.mkdir()
+        later = self.main / "zz"
+        later.mkdir()
+        (self.claude / ".local").symlink_to(later, target_is_directory=True)
+        self.assertFalse(MODULE.is_session_target(shared / "run.md", self.claude, self.main))
+
+    def test_a_project_dir_through_a_missing_folder_is_not_the_checkout(self) -> None:
+        own = mock.Mock(env=())
+        for project, owned in ((str(self.main), True), (f"{self.main}/missing/..", False)):
+            with self.subTest(project=project):
+                environ = {"CLAUDE_PROJECT_DIR": project}
+                self.assertEqual(MODULE.owns_plain_checkout(own, self.main, environ), owned)
+
+
+class TopLevelStringTest(unittest.TestCase):
+    def test_top_level_string(self) -> None:
+        for text, found in (
+            ('   {"cwd": "/x"}', "/x"),
+            ('{"cwd":"/x"}', "/x"),
+            ('{"a": "cwd", "cwd": "/x"}', "/x"),
+            ('{"a": "cwd", "b": "/x"}', None),
+            ('{"a": "cwd"}"x"', None),
+            ('{"a": 1} {"cwd": "/x"}', None),
+            ('{"a": [1]} {"cwd": "/x"}', None),
+            ('{"cwd": ', None),
+            ('{"a": "' + "x" * 300 + '"', None),
+            ('{"a": "' + "x" * 300 + '", "cwd": "/y"}', "/y"),
+        ):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(MODULE.top_level_string(text, "cwd"), found)
+
+
+class RecordSizesTest(unittest.TestCase):
+    """The limits on what `worktree_owners` reads, at their exact sizes."""
+
+    HOST = "local_00000000-0000-4000-8000-000000000000"
+    EARLY = "local_11111111-1111-4111-8111-111111111111"
+    LATE = "local_22222222-2222-4222-8222-222222222222"
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        temp = Path(self.temporary.name).resolve()
+        self.root = temp / "their-task"
+        self.root.mkdir()
+        self.home = temp / "home"
+        self.records = self.home / "Library" / "Application Support" / "Claude" / "claude-code-sessions" / "a" / "o"
+        self.records.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def scan(self) -> object:
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            return MODULE.worktree_owners(self.root, self.HOST)
+
+    def test_a_record_of_eight_mebibytes_is_read(self) -> None:
+        limit = 8 * 1024 * 1024
+        for session, size in ((self.EARLY, limit), (self.LATE, limit + 1)):
+            text = json.dumps({"sessionId": session, "cwd": str(self.root), "padding": ""})
+            text = text[:-2] + "x" * (size - len(text)) + '"}'
+            self.assertEqual(len(text.encode()), size)
+            (self.records / f"{session}.json").write_text(text, encoding="utf-8")
+        self.assertEqual(self.scan(), MODULE.OwnerScan((self.EARLY,), 1))
+
+    def test_the_head_is_four_kibibytes(self) -> None:
+        # Each record's cwd names another folder and closes at its last byte,
+        # and the rest names the worktree but does not parse. A cwd whole in
+        # the head skips the record unread; one cut by the head is read whole,
+        # fails to parse and is counted.
+        for session, length in ((self.EARLY, 4096), (self.LATE, 4097)):
+            text = f'{{"sessionId": "{session}", "cwd": "/'
+            text += "x" * (length - len(text) - 1) + '"'
+            self.assertEqual(len(text), length)
+            text += f', "note": "{self.root.name}", "isArch'
+            (self.records / f"{session}.json").write_text(text, encoding="utf-8")
+        self.assertEqual(self.scan(), MODULE.OwnerScan((), 1))
+
+
 if __name__ == "__main__":
     unittest.main()

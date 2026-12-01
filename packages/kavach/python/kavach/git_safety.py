@@ -1693,7 +1693,7 @@ class Analyzer:
 
         key, _, setting = value.text.partition("=")
         if REMOTE_PUSH_KEY.match(key.strip()):
-            if option == "--config-env" or value.dynamic:
+            if option.startswith("--") or value.dynamic:  # --config-env, or a computed value
                 raise Blocked(
                     f"'{option} {key}=...' sets a push refspec from a value this guard cannot read, "
                     f"so it cannot be proven non-forcing.\n{FORCE_REMEDY}"
@@ -1717,19 +1717,19 @@ class Analyzer:
         # is refused, never let through unchecked.
         if depth > MAX_DEPTH:
             raise Blocked(f"'git {name}' is an alias chain too deep to verify. {HOOK_REMEDY}")
-        cwd = scope.cwd if scope.cwd and scope.cwd != "\0unresolved" else self.base_cwd
+        cwd = self.base_cwd if scope.cwd in (None, "", "\0unresolved") else scope.cwd
         for cd in cds:
             if cd.dynamic or UNRESOLVABLE.search(cd.text):
                 # `git -C "$D" publish`: D's repository may define publish.
                 raise Blocked(f"'git {name}' may be an alias of a repository chosen at run time, which cannot be read. {HOOK_REMEDY}")
-            cwd = cd.text if os.path.isabs(cd.text) else os.path.join(cwd or os.getcwd(), cd.text)
+            cwd = os.path.join(cwd or os.getcwd(), cd.text)  # an absolute cd.text wins
         # The alias is read from the repository git will use: `--git-dir`
         # selects one whose aliases the current checkout does not have.
         selected = None
         if git_dir is not None:
             if git_dir.dynamic or UNRESOLVABLE.search(git_dir.text):
                 raise Blocked(f"'git {name}' may be an alias of a repository chosen at run time, which cannot be read. {HOOK_REMEDY}")
-            selected = git_dir.text if os.path.isabs(git_dir.text) else os.path.join(cwd or os.getcwd(), git_dir.text)
+            selected = os.path.join(cwd or os.getcwd(), git_dir.text)
         self.refuse_lost(scope)
         read = git_read(["config", "--get", f"alias.{name}"], cwd, selected)
         if read is None:
@@ -1743,14 +1743,15 @@ class Analyzer:
             return '"$GIT_ALIAS_ARG"' if word.dynamic or word.could_be_flag() else shlex.quote(word.text)
 
         rest = " ".join(spelled(word) for word in args)
+        inner = depth + 1
         if expansion.startswith("!"):
-            self.script(f"{expansion[1:]} {rest}", cwd, depth + 1)
+            self.script(f"{expansion[1:]} {rest}", cwd, inner)
         else:
             # git keeps this invocation's `-c` settings for the expansion:
             # `git -c remote.origin.push=+HEAD:main publish` pushes with them.
             # (-C and --git-dir already chose `cwd`.)
             carried = " ".join(f"{option} {spelled(value)}" for option, value in overrides or [])
-            self.script(f"git {carried} {expansion} {rest}", cwd, depth + 1)
+            self.script(f"git {carried} {expansion} {rest}", cwd, inner)
 
     def env_chdir_paired(self, stages_all: bool, scope: Scope, cds: list[Word], git_dir: Word | None) -> None:
         """Refuse a commit moved by `env -C` that would record a paired
@@ -1761,7 +1762,7 @@ class Analyzer:
         an index that cannot be read, is refused: no answer is not "no
         change"."""
 
-        run_in = scope.cwd if scope.cwd is not None else (self.base_cwd or os.getcwd())
+        run_in = scope.cwd or os.getcwd()  # set: `env -C` moved it
         for cd in cds:
             run_in = self.resolve_dir(cd, run_in, strict=False)
         selected: str | None = None
@@ -1796,9 +1797,11 @@ class Analyzer:
             "a word expanded at run time sits in an option position of git commit, "
             f"where it could become --no-verify. Write the flags literally. {HOOK_REMEDY}"
         )
-        index = 0
-        while index < len(args):
-            word = args[index]
+        # Each word is taken off the front, a value with its option: every
+        # pass takes a word, so no mutant can make the loop spin.
+        rest = list(args)
+        while rest:
+            word = rest.pop(0)
             text = word.text
             literal = text if word.first_dynamic is None else text[: word.first_dynamic]
             if text == "--" and not word.could_be_flag():
@@ -1808,11 +1811,10 @@ class Analyzer:
                 if is_no_verify(literal):
                     raise Blocked(f"--no-verify is forbidden on all git commands. {HOOK_REMEDY}")
                 self.message_value(
-                    "git commit", "--message", word, text.split("=", 1)[1], option=literal.split("=", 1)[0]
+                    "git commit", "--message", word, text.partition("=")[2], option=literal.partition("=")[0]
                 )
-                index += 1
                 continue
-            if literal.startswith("-") and len(literal) > 1 and not literal.startswith("--"):
+            if literal.startswith("-") and not literal.startswith("--"):  # a lone - has no flags
                 cluster = literal[1:]
                 consumed = False
                 for position, flag in enumerate(cluster):
@@ -1822,19 +1824,19 @@ class Analyzer:
                         stages_all = True
                     if flag in "mFCct":
                         consumed = True
-                        if position == len(cluster) - 1 and literal == text:
-                            if flag == "m" and index + 1 < len(args):
-                                self.message_value("git commit", "-m", args[index + 1])
-                            index += 1  # the value is the next word
+                        if not cluster[position + 1 :] and not text[len(literal) :]:
+                            # The value is the next word.
+                            value = rest.pop(0) if rest else None
+                            if flag == "m" and value is not None:
+                                self.message_value("git commit", "-m", value)
                         elif flag == "m":
                             self.message_value("git commit", "-m", word, text[position + 2 :])
                         break
                     if flag in "Su":
                         consumed = True
                         break
-                if literal != text and not consumed:
+                if text[len(literal) :] and not consumed:
                     raise runtime
-                index += 1
                 continue
             if word.could_be_flag():
                 raise runtime
@@ -1844,49 +1846,46 @@ class Analyzer:
                 stages_all = stages_all or text == "--all"
                 # git takes any unambiguous abbreviation (`--mes '-n'` is a
                 # message); an ambiguous one is an error and nothing runs.
-                takes_value = len(text) > 2 and any(option.startswith(text) for option in value_long)
-                if takes_value and index + 1 < len(args):
-                    self.message_value("git commit", "--message", args[index + 1], option=text)
-                index += 2 if takes_value else 1
-                continue
-            index += 1
+                takes_value = any(option.startswith(text) for option in value_long)  # never `--`, which ended above
+                if takes_value and rest:
+                    self.message_value("git commit", "--message", rest.pop(0), option=text)
         return stages_all
 
     def tag(self, args: list[Word]) -> None:
         """Note the shell's expansions in git tag's message values."""
 
-        index = 0
-        while index < len(args):
-            word = args[index]
+        # Each word is taken off the front, a value with its option: every
+        # pass takes a word, so no mutant can make the loop spin.
+        rest = list(args)
+        while rest:
+            word = rest.pop(0)
             text = word.text
             literal = text if word.first_dynamic is None else text[: word.first_dynamic]
-            index += 1
             if text == "--":
                 return
             if literal.startswith("--"):
                 name, attached, _value = literal.partition("=")
                 if is_message_option(name):
                     if attached:
-                        self.message_value("git tag", "--message", word, text.split("=", 1)[1])
-                    elif index < len(args):
-                        self.message_value("git tag", "--message", args[index])
-                        index += 1
-                elif not attached and len(name) > 2 and any(option.startswith(name) for option in TAG_VALUE_LONG):
-                    index += 1
+                        self.message_value("git tag", "--message", word, text.partition("=")[2])
+                    elif rest:
+                        self.message_value("git tag", "--message", rest.pop(0))
+                elif not attached and name[2:] and any(option.startswith(name) for option in TAG_VALUE_LONG):
+                    if rest:
+                        rest.pop(0)
                 continue
-            if literal.startswith("-") and len(literal) > 1:
+            if literal.startswith("-"):  # a lone - has no flags
                 cluster = literal[1:]
                 for position, flag in enumerate(cluster):
                     if flag not in "mFu":
                         continue
-                    last = position == len(cluster) - 1 and literal == text
-                    if flag == "m":
-                        if not last:
-                            self.message_value("git tag", "-m", word, text[position + 2 :])
-                        elif index < len(args):
-                            self.message_value("git tag", "-m", args[index])
-                    if last:
-                        index += 1
+                    last = not cluster[position + 1 :] and not text[len(literal) :]
+                    if flag == "m" and not last:
+                        self.message_value("git tag", "-m", word, text[position + 2 :])
+                    if last and rest:
+                        value = rest.pop(0)
+                        if flag == "m":
+                            self.message_value("git tag", "-m", value)
                     break
 
     def gh(self, words: list[Word]) -> None:

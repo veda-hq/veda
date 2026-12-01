@@ -403,6 +403,8 @@ class WhatIsUnread(Folder):
             ("zzz push $X", []),
             ("aaa push $X", []),
             ("git status $X", []),
+            # The verb third, past an option.
+            ("git -p push $X", ["`git push` with an expansion on its line, whose destination the guard cannot place"]),
             ("git -C $X", []),
         ):
             with self.subTest(command=command):

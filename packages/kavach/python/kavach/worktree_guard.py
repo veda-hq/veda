@@ -1278,10 +1278,9 @@ def in_fence(target: Path, fence: Path) -> bool:
     # The fence is resolved, so the walk ends at the root, which exists:
     # one step at most for each part of it.
     for _part in fence.parts:
-        if os.path.lexists(anchor):
-            break
-        rest.insert(0, anchor.name.casefold())
-        anchor = anchor.parent
+        if not os.path.lexists(anchor):  # once it exists, the rest of the walk stays put
+            rest.insert(0, anchor.name.casefold())
+            anchor = anchor.parent
     for ancestor in (resolved, *resolved.parents):
         try:
             same = os.path.samefile(ancestor, anchor)

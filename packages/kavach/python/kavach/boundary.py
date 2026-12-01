@@ -181,7 +181,7 @@ GENERIC_SCOPED_COMMANDS = {
 # capability; what bounds the capability is the worktree gate, which still
 # applies to every command here.
 READ_ONLY_COMMANDS = {"cat", "echo", "printf"}
-READ_COMMANDS |= READ_ONLY_COMMANDS - {"printf"}
+READ_COMMANDS |= {"cat", "echo"}  # not printf, whose `-v` assigns
 SHELL_CONTROL_WORDS = {"if", "then", "elif", "else", "fi", "while", "until", "do", "done"}
 NAVIGATION_COMMANDS = {"cd", "pushd", "popd"}
 ALL_OPERAND_MUTATORS = {
@@ -371,8 +371,8 @@ def check_repository_config(path: Path) -> None:
                 raise GitMustAnswer(f"{path} has an empty section header")
             # `[branch "x"]` -> branch, `[includeIf "..."]` -> includeif, and
             # the old `[core.sub]` spelling -> core (read as core: stricter).
-            section = header.strip().split(None, 1)[0].split('"', 1)[0]
-            section = section.split(".", 1)[0].lower()
+            section = header.split()[0].partition('"')[0]
+            section = section.partition(".")[0].lower()
             if section.startswith("include"):
                 raise GitMustAnswer(f"{path} includes other config")
             # The section is set before the rest of the line is read, so a
@@ -382,7 +382,7 @@ def check_repository_config(path: Path) -> None:
                 continue
         key, _, value = line.partition("=")
         key = key.strip().lower()
-        value = value.split("#", 1)[0].split(";", 1)[0].strip().strip('"').lower()
+        value = value.partition("#")[0].partition(";")[0].strip().strip('"').lower()
         if section == "core" and key == "worktree":
             raise GitMustAnswer(f"{path} sets core.worktree")
         # A key with no `=` is git's true.
@@ -402,7 +402,7 @@ def owned_by_this_user(path: Path) -> None:
 def found_checkout(start: Path, top: Path, dot_git: Path, is_file: bool) -> tuple[Path, Path, Path]:
     if is_file:
         text = read_git_file(dot_git) or ""
-        first = text.split("\n", 1)[0].rstrip()
+        first = text.partition("\n")[0].rstrip()
         if not first.startswith("gitdir: "):
             raise GitMustAnswer(f"{dot_git} does not name a git dir")
         git_dir = top / first.removeprefix("gitdir: ")
@@ -440,8 +440,10 @@ def checkout_from_files(cwd: Path) -> tuple[Path, Path, Path] | None:
         if not start.is_dir():
             raise GitMustAnswer(f"{start} is not a directory")
         device = start.stat().st_dev
-        directory = start
-        while True:
+        # Up to the root, and never onto another filesystem.
+        for directory in (start, *start.parents):
+            if directory.stat().st_dev != device:
+                return None
             dot_git = directory / ".git"
             try:
                 mode = dot_git.lstat().st_mode
@@ -453,10 +455,7 @@ def checkout_from_files(cwd: Path) -> tuple[Path, Path, Path] | None:
                 raise GitMustAnswer(f"{dot_git} is neither a file nor a directory")
             if os.path.lexists(directory / "HEAD"):
                 raise GitMustAnswer(f"{directory} may itself be a git dir")
-            parent = directory.parent
-            if parent == directory or parent.stat().st_dev != device:
-                return None
-            directory = parent
+        return None
     except OSError as error:
         raise GitMustAnswer(str(error)) from error
 
@@ -597,24 +596,26 @@ def top_level_string(text: str, key: str) -> str | None:
     index = len(text) - len(text.lstrip())
     if not text.startswith("{", index):
         return None
+    # Past the top-level `{`: depth 0 is that object's own level.
+    index += 1
     depth = 0
-    while index < len(text):
+    while index in range(len(text)):
         char = text[index]
         if char in "{[":
             depth += 1
         elif char in "}]":
-            depth -= 1
-            if depth == 0:
+            if not depth:
                 return None
-        elif char == '"':
+            depth -= 1
+        elif text.startswith('"', index):
             end = string_end(text, index)
             if end is None:
                 return None
-            if depth == 1 and text[index + 1 : end] == key:
+            if not depth and text[index + 1 : end] == key:
                 after = len(text) - len(text[end + 1 :].lstrip())
-                if after < len(text) and text[after] == ":":
+                if text.startswith(":", after):
                     value = len(text) - len(text[after + 1 :].lstrip())
-                    if value >= len(text) or text[value] != '"':
+                    if not text.startswith('"', value):
                         return None
                     close = string_end(text, value)
                     return None if close is None else text[value + 1 : close]

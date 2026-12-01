@@ -2423,3 +2423,362 @@ class EnvChdirPairedChanges(Direct):
                 ("git commit -m x", self.repo, True): None,
             },
         )
+
+
+class GhBodies(Direct):
+    """``gh``: the expansions in the body of a gh pull request or issue."""
+
+    def test_the_bodies_it_reads(self) -> None:
+        def noted(flag: str, program: str = "gh pr create") -> list:
+            return [(program, flag, "backticks", "`b`", True)]
+
+        self.returns(
+            "expansions",
+            {
+                'gh pr create --body "a`b`"': noted("--body"),
+                'gh pr create -b "a`b`"': noted("-b"),
+                'gh pr create -b"a`b`"': noted("-b"),
+                'gh pr create --body="a`b`"': noted("--body"),
+                'gh -R x/y pr create --body "a`b`"': noted("--body"),
+                'gh --repo x/y pr create --body "a`b`"': noted("--body"),
+                'gh pr -R x/y create --body "a`b`"': noted("--body"),
+                'gh pr --x create --body "a`b`"': noted("--body"),
+                'gh issue comment --body "a`b`"': noted("--body", "gh issue comment"),
+                'gh pr create x --body "a`b`"': noted("--body"),
+                'gh pr create - --body "a`b`"': noted("--body"),
+                'gh pr create --body "a`b`" x': noted("--body"),
+                'gh pr create --title "x`y`" --body "a`b`"': noted("--body"),
+                'gh pr create -t "x`y`" -b "a`b`"': noted("-b"),
+                'gh pr create --title=x --body "a`b`"': noted("--body"),
+                'gh pr create --title$X --body "a`b`"': noted("--body"),
+                'gh pr create --title$"" "x`y`" --body "a`b`"': noted("--body"),
+                # A body that is only a substitution, or none.
+                'gh pr create -b"`b`"': [],
+                'gh pr create --body="`b`"': [],
+                'gh pr create --body "`b`"': [],
+                "gh pr create --body": [],
+                "gh pr create -b": [],
+                "gh pr create --body=$X": [],
+                "gh pr create --title": [],
+                # The repository option takes `pr` as its value, so `create` is the group.
+                'gh -R pr create --body "a`b`"': [],
+                'gh pr checkout -b "a`b`"': [],
+                "gh pr": [],
+                "gh": [],
+                'gh pr create -- --body "a`b`"': [],
+                # A title option takes the body option as its value.
+                'gh pr create --title --body "a`b`"': [],
+                'gh pr create --body$X "a`b`"': [],
+                'gh pr create -b$X "a`b`"': [],
+            },
+        )
+
+
+FORCE_TAIL = FORCE.split("\n", 1)[1]
+PUSH_F = "'git push -f' is forbidden.\n" + FORCE_TAIL
+PLUS = "a '+' refspec on git push forces the update.\n" + FORCE_TAIL
+EDITS = "editing git configuration can repoint the hooks or add an alias unseen." + HOOKS
+HOOKS_KEY = "changing core.hooksPath repoints the repository hooks." + HOOKS
+FORCING_KEY = "a forcing '+' push refspec rewrites the remote on every push.\n" + FORCE_TAIL
+
+
+def refspec(text: str) -> str:
+    return f"the refspec '{text}' is computed at run time and could carry a forcing '+'. Push a literal refspec (e.g. HEAD).\n" + FORCE_TAIL
+
+
+def push_option(text: str) -> str:
+    return f"the push option '{text}' is completed at run time and could become --force.\n" + FORCE_TAIL
+
+
+def config_unknown(text: str) -> str:
+    return f"git config '{text}' is an option this guard does not know, so what it writes cannot be verified." + HOOKS
+
+
+class Push(Direct):
+    """``push``: forcing options and refspecs, git's configuration unread."""
+
+    def test_forcing_options(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git push --force": FORCE,
+                "git push -f": PUSH_F,
+                "git push -uf": PUSH_F,
+                "git push -fu": PUSH_F,
+                "git push -u -f": PUSH_F,
+                "git push --verbose -f": PUSH_F,
+                "git push --mirror": "'git push --mirror' force-updates and deletes remote refs.\n" + FORCE_TAIL,
+                "git push --mi": "'git push --mirror' force-updates and deletes remote refs.\n" + FORCE_TAIL,
+                "git push --force-with-lease": "'git push --force-with-lease' is forbidden.\n" + FORCE_TAIL,
+                "git push --no-verify": NO_VERIFY,
+                "git push --no-ver": NO_VERIFY,
+                "git push -u origin": None,
+                "git push -d origin x": None,
+                "git push - origin": None,
+                "git push origin main": None,
+            },
+        )
+
+    def test_options_that_take_a_value(self) -> None:
+        self.returns(
+            "refused",
+            {
+                # -o takes the rest of its cluster, or the next word.
+                "git push -of x": None,
+                "git push -o -f": None,
+                "git push -uo -f": None,
+                "git push -o": None,
+                "git push -o x -f": PUSH_F,
+                "git push -uo x -f": PUSH_F,
+                "git push -ou -f": PUSH_F,
+                "git push --push-option -f": None,
+                "git push --push-option x -f": PUSH_F,
+                "git push --repo -f": None,
+            },
+        )
+
+    def test_refspecs(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git push -- -f": None,
+                "git push -- +main": PLUS,
+                "git push origin +main": PLUS,
+                "git push origin a +main": PLUS,
+                "git push origin 'a +b'": PLUS,
+                "git push origin 'a+b'": None,
+                "git push origin $X": refspec("$X"),
+                "git push origin *x": refspec("*x"),
+                "git push $X=1 origin": refspec("$X=1"),
+            },
+        )
+
+    def test_options_completed_at_run_time(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git push -$X": push_option("-$X"),
+                "git push --$X": push_option("--$X"),
+                "git push -o$X": push_option("-o$X"),
+                "git push --x=$X": None,
+            },
+        )
+
+
+class PushConfig(Direct):
+    """``push``: a forcing push refspec in the configuration of the
+    repository git will push from."""
+
+    def setUp(self) -> None:
+        self.root = outside(self)
+        self.repo = self.root / "remotes"
+        (self.repo / "sub").mkdir(parents=True)
+        git_here(self.repo, "init", "-q", ".")
+        git_here(self.repo, "remote", "add", "origin", "https://example.com/o.git")
+        git_here(self.repo, "remote", "add", "up", "https://example.com/u.git")
+        git_here(self.repo, "config", "remote.up.push", "+refs/heads/main:refs/heads/main")
+        git_here(self.repo, "config", "--add", "remote.origin.push", "refs/heads/main:refs/heads/main")
+        self.lone = self.root / "lone"
+        self.lone.mkdir()
+        git_here(self.lone, "init", "-q", ".")
+
+    def judged(self, cases: dict) -> None:
+        self.returns("checked", {(text, str(where), *more): value for (text, where, *more), value in cases.items()})
+
+    def test_the_remote_it_pushes_to(self) -> None:
+        forced = "remote.up.push is configured with a forcing '+' refspec, so even a plain `git push` rewrites the remote.\n" + FORCE_TAIL
+        unread = "the push configuration this push would follow could not be read.\n"
+        remedy = (
+            "This guard must read the target repository's push config to prove the push is not forced, and a "
+            "shell-expanded path cannot be resolved statically.\nRe-run it with a literal path (or from inside the "
+            "target repo) so the check can see the right repository."
+        )
+        self.judged(
+            {
+                ("git push origin main", self.repo): None,
+                ("git push up main", self.repo): forced,
+                # No remote named: every remote's configuration counts.
+                ("git push", self.repo): forced,
+                ("git push x main", self.repo): forced,
+                ("git push main up", self.repo): forced,
+                ("git push origin", self.lone): None,
+                ("git push", self.lone): None,
+                ("git -C sub push origin main", self.repo): None,
+                ("git -C sub push up main", self.repo): forced,
+                ("git --git-dir=.git push up main", self.repo): forced,
+                ("git -C ../lone --git-dir=../remotes/.git push up main", self.repo): forced,
+                ("git -C $D push origin main", self.repo): "cannot statically resolve the directory '$D'.\n" + remedy,
+                ("git --git-dir=$D push origin main", self.repo): "cannot statically resolve the directory '$D'.\n" + remedy,
+                ("cd $X && git push origin main", self.repo): "cannot statically resolve the directory this push runs in.\n" + remedy,
+                ("cd /nonexistent-x && git push origin main", self.repo): "cannot inspect the target directory '/nonexistent-x'.\n" + remedy,
+                ("git -C nonexistent push origin main", self.repo): f"cannot inspect the target directory '{self.repo / 'nonexistent'}'.\n" + remedy,
+                ("env -u GIT_DIR git push origin main", self.repo, HOOK): LOST,
+                ("git push origin main", self.root): unread + remedy,
+            },
+        )
+
+    def test_a_push_from_no_directory_or_with_unreadable_configuration(self) -> None:
+        remedy = (
+            "This guard must read the target repository's push config to prove the push is not forced, and a "
+            "shell-expanded path cannot be resolved statically.\nRe-run it with a literal path (or from inside the "
+            "target repo) so the check can see the right repository."
+        )
+        unread = "the push configuration this push would follow could not be read.\n" + remedy
+        got = self.run_snippets(
+            # The test child runs outside any repository.
+            "result = checked('git push origin main', None)",
+            # The remotes are listed, but a remote's push configuration is no answer.
+            "real = g.git_read\n"
+            "g.git_read = lambda args, cwd, git_dir: 'origin\\n' if args == ['remote'] else None\n"
+            "try:\n    result = checked('git push origin main', '/')\nfinally:\n    g.git_read = real",
+        )
+        self.assertEqual(got, [repr(unread), repr(unread)])
+
+
+class GitConfig(Direct):
+    """``config``: writes that repoint the hooks, add an alias or include,
+    or force pushes, and every spelling of edit mode."""
+
+    def test_edit_mode(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git config edit": EDITS,
+                "git config --edit": EDITS,
+                "git config --ed": EDITS,
+                "git config --e": EDITS,
+                "git config -e": EDITS,
+                "git config -ze": EDITS,
+                "git config - -e": EDITS,
+                # -f takes the rest of its cluster as its file.
+                "git config -fe x core.hooksPath y": config_unknown("-fe"),
+                "git config x edit": None,
+                "git config -- -e": None,
+                "git config core.editor x": None,
+                "git config --$X": "a git config option completed at run time could be --edit." + HOOKS,
+                "git config -$X": "a git config option completed at run time could be --edit." + HOOKS,
+            },
+        )
+
+    def test_the_hooks_path(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git config core.hooksPath /dev/null": HOOKS_KEY,
+                "git config --global core.hooksPath /dev/null": HOOKS_KEY,
+                "git config set core.hooksPath x": HOOKS_KEY,
+                "git config unset core.hooksPath": HOOKS_KEY,
+                "git config -f x core.hooksPath y": HOOKS_KEY,
+                "git config --file -x core.hooksPath": HOOKS_KEY,
+                "git config --unset core.hooksPath": HOOKS_KEY,
+                "git config --local --unset-all core.hooksPath": HOOKS_KEY,
+                "git config -- core.hooksPath --list": HOOKS_KEY,
+                "git config --global -- core.hooksPath x": HOOKS_KEY,
+                # Reads.
+                "git config core.hooksPath": None,
+                "git config --get core.hooksPath": None,
+                "git config --list": None,
+                "git config -l": None,
+                "git config get core.hooksPath": None,
+                "git config list": None,
+                "git config -- --list": None,
+                "git config --file x core.hooksPath": None,
+                "git config --file=x core.hooksPath": None,
+                "git config --type=bool core.hooksPath": None,
+                "git config --bool core.hooksPath": None,
+                "git config --path --global core.hooksPath": None,
+                "git config --null --includes core.hooksPath": None,
+                "git config --default x core.hooksPath": None,
+                "git config --worktree core.hooksPath": None,
+                "git config": None,
+                "git config --global": None,
+                "git config --show-origin": None,
+                "git config --file": None,
+            },
+        )
+
+    def test_options_it_does_not_know(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git config --typ path core.hooksPath /dev/null": config_unknown("--typ"),
+                "git config --=x core.hooksPath": config_unknown("--=x"),
+            },
+        )
+
+    def test_computed_words(self) -> None:
+        computed_key = "git config with a computed key cannot be verified." + HOOKS
+        lone = "a git config word computed at run time could be --edit." + HOOKS
+        self.returns(
+            "refused",
+            {
+                "git config $X": lone,
+                "git config --global $X": lone,
+                "git config $X x": computed_key,
+                "git config $X core.hooksPath": computed_key,
+                "git config -- $X": None,
+            },
+        )
+
+    def test_keys_it_refuses(self) -> None:
+        alias = "a git alias can hide --no-verify or --force from this guard." + HOOKS
+        include = "an included config file can repoint the hooks unseen." + HOOKS
+        self.returns(
+            "refused",
+            {
+                "git config alias.x y": alias,
+                "git config ALIAS.x y": alias,
+                "git config include.path x": include,
+                "git config includeIf.gitdir:x.path y": include,
+                "git config includeIf.x y": None,
+                "git config x.path y": None,
+                "git config user.name x": None,
+                "git config remote.origin.push +HEAD": FORCING_KEY,
+                "git config remote.origin.push ' +HEAD'": FORCING_KEY,
+                "git config remote.origin.push $X": FORCING_KEY,
+                "git config --add remote.origin.push +HEAD": FORCING_KEY,
+                "git config remote.origin.push HEAD": None,
+                "git config remote.origin.push": None,
+                "git config set remote.origin.push": None,
+                "git config --add remote.origin.push": None,
+            },
+        )
+
+
+class PrintfEscapes(Direct):
+    """``printf_unescape``: printf's escapes as bash decodes them."""
+
+    def test_hex_unicode_and_octal(self) -> None:
+        self.returns(
+            "g.printf_unescape",
+            {
+                "\\x2dn": "-n",
+                "\\x41": "A",
+                "\\x4": "\x04",
+                "\\xff": "\xff",
+                "\\u00e9": "\xe9",
+                "\\U0010FFFF": "\U0010ffff",
+                "\\U0010FFFE": "\U0010fffe",
+                "\\U00110000": "�",
+                "\\101": "A",
+                "\\0101": "A",
+                "\\0": "\x00",
+                "\\7": "\x07",
+                "\\777": "\xff",
+            },
+        )
+
+    def test_named_and_unknown_escapes(self) -> None:
+        self.returns(
+            "g.printf_unescape",
+            {
+                # x, u and U with no digit, and 8, are no escape.
+                "\\x": "\\x",
+                "\\u": "\\u",
+                "\\U": "\\U",
+                "\\8": "\\8",
+                "\\q": "\\q",
+                "\\n": "\n",
+                "a\\tb": "a\tb",
+            },
+        )

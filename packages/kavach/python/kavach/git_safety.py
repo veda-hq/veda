@@ -1892,35 +1892,36 @@ class Analyzer:
         """Note the shell's expansions in the body of a gh pull request or
         issue, created, edited, reviewed or commented on."""
 
+        # Words are taken off the front, a value with its option: every pass
+        # takes a word, so no mutant can make a loop spin.
         command: list[str] = []
-        index = 1
-        while index < len(words) and len(command) < 2:
-            text = words[index].text
-            index += 1
+        rest = words[1:]
+        while rest and not command[1:]:
+            text = rest.pop(0).text
             if text in ("-R", "--repo"):
-                index += 1
+                if rest:
+                    rest.pop(0)
             elif not text.startswith("-"):
                 command.append(text)
         if tuple(command) not in GH_BODY_COMMANDS:
             return
         program = "gh " + " ".join(command)
-        while index < len(words):
-            word = words[index]
+        # The whole text is read: every option it names is literal, so a
+        # computed part changes none of these readings.
+        while rest:
+            word = rest.pop(0)
             text = word.text
-            literal = text if word.first_dynamic is None else text[: word.first_dynamic]
-            index += 1
             if text == "--":
                 return
-            if literal in ("-b", "--body") and literal == text:
-                if index < len(words):
-                    self.message_value(program, literal, words[index])
-                    index += 1
-            elif literal.startswith("--body="):
-                self.message_value(program, "--body", word, text.split("=", 1)[1])
-            elif literal.startswith("-b") and not literal.startswith("--"):
+            if text in ("-b", "--body"):
+                if rest:
+                    self.message_value(program, text, rest.pop(0))
+            elif text.startswith("--body="):
+                self.message_value(program, "--body", word, text.partition("=")[2])
+            elif text.startswith("-b") and not text.startswith("--"):
                 self.message_value(program, "-b", word, text[2:])
-            elif literal in GH_VALUE_OPTIONS and literal == text:
-                index += 1
+            elif text in GH_VALUE_OPTIONS and rest:
+                rest.pop(0)
 
     def push(
         self,
@@ -1934,18 +1935,21 @@ class Analyzer:
             self.push_override(option, value)
         value_options = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
         positionals: list[Word] = []
-        index = 0
-        while index < len(args):
-            word = args[index]
+        # Words are taken off the front, a value with its option: every pass
+        # takes a word, so no mutant can make the loop spin.
+        rest = list(args)
+        while rest:
+            word = rest.pop(0)
             text = word.text
             if text == "--":
-                positionals.extend(args[index + 1 :])
+                positionals.extend(rest)
                 break
             if text in value_options:
-                index += 2
+                if rest:
+                    rest.pop(0)
                 continue
             literal = text if word.first_dynamic is None else text[: word.first_dynamic]
-            if literal.startswith("-") and literal != text and "=" not in literal:
+            if literal.startswith("-") and text[len(literal) :] and "=" not in literal:
                 raise Blocked(f"the push option '{text}' is completed at run time and could become --force.\n{FORCE_REMEDY}")
             if text.startswith("--"):
                 if is_no_verify(text):
@@ -1955,20 +1959,18 @@ class Analyzer:
                     raise Blocked(f"'git push --mirror' force-updates and deletes remote refs.\n{FORCE_REMEDY}")
                 if danger:
                     raise Blocked(f"'git push {danger}' is forbidden.\n{FORCE_REMEDY}")
-                index += 1
                 continue
-            if text.startswith("-") and len(text) > 1 and not word.dynamic:
-                for flag in text[1:]:
+            if text.startswith("-") and not word.dynamic:  # a lone - has no flags
+                for flag in text:  # the dash is neither o nor f
                     if flag == "o":
-                        if text.endswith("o"):
-                            index += 1
+                        # The value is the next word.
+                        if text.endswith("o") and rest:
+                            rest.pop(0)
                         break
                     if flag == "f":
                         raise Blocked(f"'git push -f' is forbidden.\n{FORCE_REMEDY}")
-                index += 1
                 continue
             positionals.append(word)
-            index += 1
         for word in positionals:
             if word.could_be_flag():
                 raise Blocked(
@@ -2024,15 +2026,15 @@ class Analyzer:
             if word.text == "--" and not word.dynamic:
                 break
             literal = word.text if word.first_dynamic is None else word.text[: word.first_dynamic]
-            if literal.startswith("-") and literal != word.text:
+            if literal.startswith("-") and word.text[len(literal) :]:
                 raise Blocked(f"a git config option completed at run time could be --edit. {HOOK_REMEDY}")
             if literal.startswith("--"):
-                name = literal.split("=", 1)[0]
+                name = literal.partition("=")[0]
                 # `--e` is ambiguous (with --expiry-date) and errors; refused anyway.
-                if len(name) > 2 and "--edit".startswith(name):
+                if name[2:] and "--edit".startswith(name):
                     raise edits
             elif literal.startswith("-"):
-                cluster = literal[1:].split("f", 1)[0]
+                cluster = literal.partition("f")[0]  # its dash is no e
                 if "e" in cluster:
                     raise edits
         value_options = {"--file", "-f", "--blob", "--type", "-t", "--default", "--comment", "--value", "--url"}
@@ -2048,38 +2050,42 @@ class Analyzer:
             "--all", "--regexp", "--show-names", "--no-show-names", "--append",
         }
         positionals: list[Word] = []
-        index = 0
         subcommand_style = bool(args) and args[0].text in (
             "set", "unset", "get", "list", "rename-section", "remove-section",
         )
+        rest = list(args)
         if subcommand_style:
             if args[0].text in ("get", "list"):
                 return
-            index = 1
+            rest.pop(0)
+        # The words before `--`, options, their values and positionals alike.
+        before: list[Word] = []
+        dashes = False
         # After `--` every word is a key or value: `git config -- core.hooksPath
-        # --list` SETS the hooks path to `--list`.
-        options_end = len(args)
-        while index < len(args):
-            word = args[index]
+        # --list` SETS the hooks path to `--list`. Words are taken off the
+        # front, a value with its option: every pass takes a word, so no
+        # mutant can make the loop spin.
+        while rest:
+            word = rest.pop(0)
             if word.text == "--" and not word.dynamic:
-                options_end = index
-                positionals.extend(args[index + 1 :])
+                dashes = True
+                positionals.extend(rest)
                 break
+            before.append(word)
             if word.text in readers:
                 return
             if word.text in value_options:
-                index += 2
+                if rest:
+                    before.append(rest.pop(0))
                 continue
             if word.text.startswith("-"):
-                name, attached = word.text.split("=", 1)[0], "=" in word.text
+                name, attached = word.text.partition("=")[0], "=" in word.text
                 if word.dynamic or name not in (value_options if attached else flag_options):
                     raise Blocked(
                         f"git config {word.text!r} is an option this guard does not know, so what it writes cannot be verified. {HOOK_REMEDY}"
                     )
-                index += 1
                 continue
             positionals.append(word)
-            index += 1
         if not positionals:
             return
         # `git config KEY` alone reads KEY: no value and only options that
@@ -2090,16 +2096,14 @@ class Analyzer:
             "--type", "--bool", "--int", "--bool-or-int", "--path", "--expiry-date",
             "--null", "-z", "--includes", "--no-includes", "--default",
         }
-        options = [
-            word.text for word in args[1 if subcommand_style else 0 : options_end] if word.text.startswith("-")
-        ]
+        options = [word.text for word in before if word.text.startswith("-")]
         # A lone computed word before `--` may itself be `--edit`.
-        if len(positionals) == 1 and positionals[0].could_be_flag() and options_end == len(args):
+        if not dashes and [word.could_be_flag() for word in positionals] == [True]:
             raise Blocked(f"a git config word computed at run time could be --edit. {HOOK_REMEDY}")
         if (
             not subcommand_style
-            and len(positionals) == 1
-            and all(option.split("=", 1)[0] in location_options for option in options)
+            and not positionals[1:]
+            and all(option.partition("=")[0] in location_options for option in options)
         ):
             return
         key = positionals[0]
@@ -2113,7 +2117,7 @@ class Analyzer:
         if lowered == "include.path" or (lowered.startswith("includeif.") and lowered.endswith(".path")):
             raise Blocked(f"an included config file can repoint the hooks unseen. {HOOK_REMEDY}")
         if REMOTE_PUSH_KEY.match(key.text):
-            value = positionals[1] if len(positionals) > 1 else None
+            value = positionals[1] if positionals[1:] else None
             if value is not None and (value.dynamic or value.text.strip().startswith("+")):
                 raise Blocked(f"a forcing '+' push refspec rewrites the remote on every push.\n{FORCE_REMEDY}")
 
@@ -2128,10 +2132,10 @@ def printf_unescape(text: str) -> str:
 
     def decode(match: re.Match[str]) -> str:
         escape = match.group(1)
-        if escape[0] in "xuU" and len(escape) > 1:
+        if escape[0] in "xuU" and escape[1:]:
             code = int(escape[1:], 16)
             return chr(code) if code <= 0x10FFFF else "�"
-        if escape[0] in "01234567":
+        if escape[:1] in "01234567":  # an escape is never empty
             return chr(int(escape, 8) & 0xFF)
         return PRINTF_ESCAPES.get(escape, "\\" + escape)
 

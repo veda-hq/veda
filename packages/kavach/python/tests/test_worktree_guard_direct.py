@@ -167,7 +167,8 @@ class Notes(Folder):
             "sessionPermissionUpdates": [
                 {
                     "type": "addDirectories",
-                    "directories": [str(self.notes / name) for name in (OTHER, HOST, MISSING, IN_A_CHECKOUT)],
+                    # A folder passed over comes before one kept.
+                    "directories": [str(self.notes / name) for name in (MISSING, OTHER, HOST, IN_A_CHECKOUT)],
                 }
             ],
         }

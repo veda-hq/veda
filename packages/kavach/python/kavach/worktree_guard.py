@@ -339,7 +339,7 @@ class SessionFolders:
         """This session's scratchpad, when ``target`` lies in it."""
 
         root = claude_temp_root(self.environ)
-        if self.session_id is None or root is None:
+        if None in (self.session_id, root):
             return None
         resolved = target.resolve()
         if not boundary.is_inside(resolved, root):

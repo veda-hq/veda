@@ -1184,7 +1184,7 @@ def parse_commit_args(args):
             if opt and COMMIT_LONG[opt] and "=" not in arg:
                 k += 1
             continue
-        if arg.startswith("-") and len(arg) > 1:
+        if arg.startswith("-") and arg[1:]:
             for pos, ch in enumerate(arg[1:], 1):
                 if ch == "n":
                     # Caught here too: the text check above only sees a
@@ -1195,7 +1195,8 @@ def parse_commit_args(args):
                 only |= ch == "o"
                 interactive |= ch == "p"
                 if ch in COMMIT_VALUE_SHORT:
-                    k += pos == len(arg) - 1
+                    # The next word is the value unless the rest of this one is.
+                    k += not arg[pos + 1:]
                     break
                 if ch in COMMIT_ATTACHED_SHORT:
                     break
@@ -1240,7 +1241,9 @@ INDEX_WRITERS = {
     "read-tree", "update-index", "apply", "am", "cherry-pick", "revert",
     "merge", "rebase", "pull", "commit",
 }
-index_states, unknown_repo_writes, moved_git_dirs = {}, [False], set()
+# unknown_repo_writes holds a note once a write to a repository this guard
+# cannot resolve was seen; empty means none was.
+index_states, unknown_repo_writes, moved_git_dirs = {}, set(), set()
 # The `changes` side of every paired change an index writer in a repository
 # this guard cannot resolve may have staged.
 unknown_repo_stages = set()
@@ -1284,7 +1287,7 @@ def index_state(call):
     key = repo_key(call)
     if key not in index_states:
         moved = key is not None and key[0] in moved_git_dirs
-        index_states[key] = IndexState(trusted=not unknown_repo_writes[0] and not moved)
+        index_states[key] = IndexState(trusted=not unknown_repo_writes and not moved)
     return index_states[key]
 
 
@@ -1295,7 +1298,8 @@ def note_head_move(call):
     if key is not None:
         moved_git_dirs.add(key[0])
     for other, state in index_states.items():
-        if other == key or (other is not None and key is not None and other[0] == key[0]):
+        # The same git dir, or both unknown: a git dir is never empty.
+        if (other and other[0]) == (key and key[0]):
             state.distrust()
             state.head_moved = True
 
@@ -1322,11 +1326,11 @@ def runs_before(end, pos):
     between = [t for t in tokens[end:pos] if t in SEPARATORS]
     if not between or any(t != "&&" for t in between):
         return False
-    k = end - 1
-    while k >= 0 and tokens[k] not in (";", "\n", "&", "(", ")"):
-        if tokens[k] in ("||", "|", "|&"):
+    for tok in reversed(tokens[:end]):
+        if tok in (";", "\n", "&", "(", ")"):
+            break
+        if tok in ("||", "|", "|&"):
             return False
-        k -= 1
     return True
 
 
@@ -1342,15 +1346,13 @@ def note_add(call):
     if isinstance(call.cwd, Unresolved):
         return note_unknown_write()
     stage_all = update = dry = partial = False
-    paths, k = [], 0
-    while k < len(call.args):
-        arg = call.args[k]
-        k += 1
+    paths = []
+    for k, arg in enumerate(call.args, 1):
         if arg == "--":
             paths += call.args[k:]
             break
         if arg.startswith("--"):
-            base = arg.split("=", 1)[0]
+            base = arg.partition("=")[0]
             stage_all |= base in ("--all", "--no-ignore-removal")
             update |= base == "--update"
             dry |= "--dry-run".startswith(base) and len(base) > 3
@@ -1358,11 +1360,12 @@ def note_add(call):
             # what gets staged cannot be known, so nothing counts as certain.
             partial |= base not in ADD_EXACT_LONG
             continue
-        if arg.startswith("-") and len(arg) > 1:
+        if arg.startswith("-") and arg[1:]:
             stage_all |= "A" in arg
             update |= "u" in arg
             dry |= "n" in arg
-            partial |= not set(arg[1:]) <= ADD_EXACT_SHORT | {"n"}
+            # An -n makes it a dry run, which stages nothing whatever else.
+            partial |= not set(arg[1:]) <= ADD_EXACT_SHORT
             continue
         paths.append(arg)
     if dry or not (paths or stage_all or update or partial):
@@ -1399,7 +1402,7 @@ def note_add(call):
 
 def note_unknown_write():
     """A write to a repository the guard cannot resolve: distrust them all."""
-    unknown_repo_writes[0] = True
+    unknown_repo_writes.add("a write to a repository this guard cannot resolve")
     for state in index_states.values():
         state.distrust()
         state.head_moved = True
@@ -1411,9 +1414,9 @@ def moves_head(call):
     plumbing writers leave it; anything else is assumed to move it."""
     if call.sub in ("commit", "merge", "rebase", "pull", "cherry-pick", "revert", "am", "switch"):
         return True
+    if call.sub == "reset" and any(a.split("=")[0] in ("--soft", "--hard", "--merge", "--keep") for a in call.args):
+        return True
     if call.sub in ("reset", "checkout"):
-        if call.sub == "reset" and any(a.split("=")[0] in ("--soft", "--hard", "--merge", "--keep") for a in call.args):
-            return True
         positional = []
         for arg in call.args:
             if arg == "--":
@@ -1431,17 +1434,19 @@ APPLIERS = {"read-tree", "update-index", "apply", "am", "cherry-pick", "revert",
 
 def split_args(args, value_opts):
     """(options, operands before `--`, operands after `--`)."""
-    opts, pos, after, k = [], [], None, 0
-    while k < len(args):
-        arg = args[k]
-        k += 1
+    opts, pos, after, value_at = [], [], None, None
+    for k, arg in enumerate(args):
+        if k == value_at:
+            # The value the option before took, whatever it looks like.
+            continue
         if after is not None:
             after.append(arg)
         elif arg == "--":
             after = []
-        elif arg.startswith("-") and len(arg) > 1:
+        elif arg.startswith("-") and arg[1:]:
             opts.append(arg)
-            k += arg in value_opts
+            if arg in value_opts:
+                value_at = k + 1
         else:
             pos.append(arg)
     return opts, pos, after or []
@@ -1486,7 +1491,7 @@ def names_changes(paths, call):
     if any(GLOB.search(p) or p.startswith(":") for p in paths) or call is None:
         return list(PAIRED)
     named = [pair for pair in PAIRED if any(pair.changes in p for p in paths)]
-    if len(named) == len(PAIRED):
+    if named == list(PAIRED):
         return named
     result = git_run(["ls-files", "--"] + paths, call)
     if result is None or result.returncode != 0:

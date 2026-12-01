@@ -168,7 +168,8 @@ class Notes(Folder):
             "sessionPermissionUpdates": [
                 {
                     "type": "addDirectories",
-                    "directories": [str(self.notes / name) for name in (OTHER, HOST, MISSING, IN_A_CHECKOUT)],
+                    # A folder passed over comes before one kept.
+                    "directories": [str(self.notes / name) for name in (MISSING, OTHER, HOST, IN_A_CHECKOUT)],
                 }
             ],
         }
@@ -485,12 +486,13 @@ class PushMarkers(Folder):
             self.assertTrue(wg.process_alive(5))
         self.assertEqual(sent, [(5, 0)])
 
-    def test_a_push_whose_pid_started_later_is_gone(self) -> None:
-        run = wg.PushRun(5, f"{wg.START_IDENTITY_FORMAT} a", None)
-        with mock.patch.object(wg, "process_alive", lambda pid: True), mock.patch.object(
-            wg, "start_identity_of", lambda pid: f"{wg.START_IDENTITY_FORMAT} b"
-        ):
-            self.assertTrue(wg.push_is_gone(run))
+    def test_a_push_whose_pid_started_at_another_time_is_gone(self) -> None:
+        for recorded, current, gone in (("a", "b", True), ("b", "a", True), ("a", "a", False)):
+            run = wg.PushRun(5, f"{wg.START_IDENTITY_FORMAT} {recorded}", None)
+            with self.subTest(recorded=recorded, current=current), mock.patch.object(
+                wg, "process_alive", lambda pid: True
+            ), mock.patch.object(wg, "start_identity_of", lambda pid: f"{wg.START_IDENTITY_FORMAT} {current}"):
+                self.assertIs(wg.push_is_gone(run), gone)
 
     def test_a_marker_that_cannot_be_read_is_passed_over(self) -> None:
         (self.work / "kavach-push-in-progress.1.json").mkdir()

@@ -1,0 +1,108 @@
+{
+ "slice": 512,
+ "module": "bash_guard",
+ "first": 1528,
+ "last": 1733,
+ "expect": [
+  {
+   "text": "source = call.args[k + 1] if k + 1 < len(call.args) else None",
+   "operator": "ReplaceComparisonOperator_Lt_NotEq",
+   "nth": 1
+  },
+  {
+   "text": "if sub == \"switch\" or any(o in (\"-b\", \"-B\", \"--orphan\") for o in opts) and not after:",
+   "operator": "ReplaceComparisonOperator_Eq_GtE",
+   "nth": 1
+  },
+  {
+   "text": "pos = [p for p in pos if not (sub == \"reset\" and p == \"HEAD\")]",
+   "operator": "ReplaceComparisonOperator_Eq_GtE",
+   "nth": 1
+  },
+  {
+   "text": "return names_changes(after, repo) if sub == \"checkout\" else []",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 1
+  },
+  {
+   "text": "return [] if sub == \"reset\" else names_changes(pos + after, repo)",
+   "operator": "ReplaceComparisonOperator_Eq_GtE",
+   "nth": 1
+  },
+  {
+   "text": "if sub == \"checkout\" and len(pos) == 1 and not after:",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 1
+  },
+  {
+   "text": "if sub == \"checkout\" and len(pos) == 1 and not after:",
+   "operator": "ReplaceComparisonOperator_Eq_LtE",
+   "nth": 2
+  },
+  {
+   "text": "base = word.split(\"=\", 1)[0]",
+   "operator": "NumberReplacer",
+   "nth": 1
+  },
+  {
+   "text": "tokens, {\"push\"} | STAGERS | INDEX_WRITERS,",
+   "operator": "ReplaceBinaryOperator_BitOr_BitXor",
+   "nth": 1
+  },
+  {
+   "text": "tokens, {\"push\"} | STAGERS | INDEX_WRITERS,",
+   "operator": "ReplaceBinaryOperator_BitOr_BitXor",
+   "nth": 2
+  },
+  {
+   "text": "soft=STAGERS | INDEX_WRITERS - ({\"commit\"} if PAIRED else set()),",
+   "operator": "ReplaceBinaryOperator_BitOr_BitXor",
+   "nth": 1
+  },
+  {
+   "text": "soft=STAGERS | INDEX_WRITERS - ({\"commit\"} if PAIRED else set()),",
+   "operator": "ReplaceBinaryOperator_Sub_BitXor",
+   "nth": 1
+  },
+  {
+   "text": "last_commit = max((n for n, c in enumerate(calls) if c.sub == \"commit\"), default=-1)",
+   "operator": "ReplaceUnaryOperator_USub_Invert",
+   "nth": 1
+  },
+  {
+   "text": "last_commit = max((n for n, c in enumerate(calls) if c.sub == \"commit\"), default=-1)",
+   "operator": "ReplaceUnaryOperator_USub_Not",
+   "nth": 1
+  },
+  {
+   "text": "last_commit = max((n for n, c in enumerate(calls) if c.sub == \"commit\"), default=-1)",
+   "operator": "NumberReplacer",
+   "nth": 1
+  },
+  {
+   "text": "last_commit = max((n for n, c in enumerate(calls) if c.sub == \"commit\"), default=-1)",
+   "operator": "NumberReplacer",
+   "nth": 2
+  },
+  {
+   "text": "if call.sub in STAGERS | INDEX_WRITERS - {\"commit\"}:",
+   "operator": "ReplaceBinaryOperator_BitOr_BitXor",
+   "nth": 1
+  },
+  {
+   "text": "if call.sub in STAGERS | INDEX_WRITERS - {\"commit\"}:",
+   "operator": "ReplaceBinaryOperator_Sub_BitXor",
+   "nth": 1
+  },
+  {
+   "text": "if PAIRED and n < last_commit:",
+   "operator": "ReplaceComparisonOperator_Lt_LtE",
+   "nth": 1
+  },
+  {
+   "text": "if call.sub == \"push\":",
+   "operator": "ReplaceComparisonOperator_Eq_GtE",
+   "nth": 1
+  }
+ ]
+}

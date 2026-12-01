@@ -624,19 +624,17 @@ def top_level_string(text: str, key: str) -> str | None:
     return None
 
 
+# A string from its opening quote: any character but a quote or a backslash,
+# or a backslash and the one character after it, then the closing quote.
+QUOTED_STRING = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"', re.DOTALL)
+
+
 def string_end(text: str, start: int) -> int | None:
     """The index of the quote closing the JSON string opened at ``start``,
     or ``None`` when ``text`` ends first."""
 
-    index = start + 1
-    while index < len(text):
-        if text[index] == "\\":
-            index += 2
-            continue
-        if text[index] == '"':
-            return index
-        index += 1
-    return None
+    match = QUOTED_STRING.match(text, start)
+    return None if match is None else match.end(1)
 
 
 def claude_app_root() -> Path:
@@ -652,9 +650,11 @@ def session_record(app: Path, host: str) -> dict[str, Any] | None:
     found = list((app / "claude-code-sessions").glob(f"*/*/{host}.json"))
     if len(found) != 1:
         return None
-    path = found[0]
+    (path,) = found
     try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > RECORD_LIMIT:
+        if path.is_symlink() or not path.is_file():
+            return None
+        if path.stat().st_size > RECORD_LIMIT:
             return None
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
@@ -959,6 +959,12 @@ def is_shell_operator(word: str) -> bool:
 
 # Characters that end an unquoted redirection target.
 REDIRECTION_DELIMITERS = " \t\n;&|)"
+# A target ends at one of them or at the end of the command.
+TARGET_END = f"(?=[{re.escape(REDIRECTION_DELIMITERS)}]|\\Z)"
+# A duplicated or closed descriptor (`&1`, `&-`), from after the `&`.
+DESCRIPTOR_TARGET = re.compile(f"(?:[0-9]+|-){TARGET_END}")
+# The null device, after any blanks.
+NULL_TARGET = re.compile(f"[ \\t]*{re.escape(os.devnull)}{TARGET_END}")
 
 
 def fd_prefix(text: list[str], protected: list[bool], quote_start: int | None) -> bool:
@@ -994,23 +1000,12 @@ def redirection_end(command: str, start: int, *, duplicate: bool) -> int | None:
         # is "Bad file descriptor", never a file named after it). The move form
         # `>&3-` is not accepted: zsh, the Bash tool's shell here, writes a
         # file named `3-`.
-        match = re.match(r"[0-9]+|-", command[index + 1 :])
-        if match is None:
-            return None
-        end = index + 1 + len(match.group())
-        if end < len(command) and command[end] not in REDIRECTION_DELIMITERS:
-            return None
-        return end
+        match = DESCRIPTOR_TARGET.match(command, index + 1)
+        return None if match is None else match.end()
     if following in {">", "|"}:
         index += 1
-    while command[index : index + 1] in {" ", "\t"}:
-        index += 1
-    end = index + len(os.devnull)
-    if command[index:end] != os.devnull or (
-        end < len(command) and command[end] not in REDIRECTION_DELIMITERS
-    ):
-        return None
-    return end
+    match = NULL_TARGET.match(command, index)
+    return None if match is None else match.end()
 
 
 def substitution_end(command: str, start: int) -> int | None:

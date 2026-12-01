@@ -2170,30 +2170,32 @@ def render_printf(words: list[str]) -> str | None:
     # `printf '%s' 'echo \x27; git push -f #\x27'` writes the backslashes and
     # bash runs the push. Decoding it would turn them into quotes and hide it.
     pieces = PRINTF_DIRECTIVE.split(fmt)
+    # The format is written once, and again while arguments are left: each
+    # pass takes one argument per directive that takes one. Counting the
+    # passes first leaves no loop for a mutant to keep running.
+    taking = sum(piece in "sbdi" for piece in pieces[1::2])
+    passes = -(-len(args) // taking) if taking and args else 1
     out: list[str] = []
-    while True:
-        used = 0
+    used = 0
+    for _ in range(passes):
         for position, piece in enumerate(pieces):
-            if position % 2 == 0:
+            if not position % 2:
                 out.append(printf_unescape(piece))
-            elif piece == "%":
-                out.append("%")
-            else:
+            elif piece in "sbdi":
                 value = args[used] if used < len(args) else ""
                 used += 1
                 if piece in "di":
                     # bash converts: `%d` of `'x` writes 120, never the quote.
                     # Only a plain integer is rendered; anything else refuses.
-                    if value == "":
+                    if not value:
                         value = "0"
                     elif re.fullmatch(r"[ \t]*[+-]?\d+", value) is None:
                         return None
                     else:
                         value = str(int(value))
-                out.append(printf_unescape(value) if piece == "b" else value)
-        args = args[used:]
-        if used == 0 or not args:
-            break
+                out.append(printf_unescape(value) if piece in "b" else value)
+            else:
+                out.append("%")  # `%%`
     return "".join(out)
 
 
@@ -2209,13 +2211,17 @@ def git_read(args: list[str], cwd: str | None, git_dir: str | None) -> str | Non
     aliases.
     """
 
-    while cwd and not os.path.isdir(cwd) and os.path.dirname(cwd) != cwd:
-        cwd = os.path.dirname(cwd)
+    # Up to the nearest existing ancestor, one step per part of the path at
+    # most: the walk ends however its test reads, and stays put once there.
+    for _ in cwd.split(os.sep) if cwd else ():
+        if not os.path.isdir(cwd):
+            cwd = os.path.dirname(cwd)
     prefix = [f"--git-dir={git_dir}"] if git_dir else []
     # The hook's input stays out of git's environment: over the platform's
     # exec cap git would not start, and the guard would refuse for want of
     # an answer.
-    env = {key: value for key, value in os.environ.items() if key != "HOOK_INPUT"}
+    env = dict(os.environ)
+    env.pop("HOOK_INPUT", None)
     try:
         result = subprocess.run(
             ["git", *prefix, *args],
@@ -2366,7 +2372,7 @@ def hook_main(settings: Any = None, fired: Any = None) -> None:
     paired = tuple(getattr(settings, "paired_changes", ()))
     mode = getattr(settings, "shell_expansion", "warn")
     refuses_from = getattr(settings, "shell_expansion_refuses_from", "")
-    tolerate = mode != "refuse"
+    tolerate = mode not in {"refuse"}
     command, cwd = read_hook_input(os.environ.get("HOOK_INPUT", ""))
     if command.strip():
         reason, analyzer = analysed(command, cwd, paired_changes=paired, tolerate_detection=tolerate)
@@ -2391,7 +2397,7 @@ def hook_main(settings: Any = None, fired: Any = None) -> None:
         if message is not None:
             if fired is not None:
                 fired(SHELL_EXPANSION_RULE, mode, message)
-            if mode == "refuse":
+            if mode in {"refuse"}:
                 block(f"BLOCKED: {message}")
             print(warning(message, refuses_from))
     raise SystemExit(0)

@@ -122,11 +122,100 @@ def commands(text):
         for c in g.parse(text)
     ]
 
+def quietly(run):
+    # run() with git's own variables cleared and its global config unread.
+    return with_env((("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")), run)
+
+def stubbed(args, returncode=0, raises=None, seen=False):
+    # git_read() with subprocess.run answering returncode (stdout "out"), or
+    # raising; with seen, what it ran: argv, cwd, whether its
+    # environment held HOOK_INPUT and PATH, and its timeout.
+    import os
+    real = g.subprocess.run
+    calls = []
+
+    def run(argv, **options):
+        env = options.get("env", {})
+        calls.append((argv, options.get("cwd"), "HOOK_INPUT" in env, "PATH" in env, options.get("timeout")))
+        if raises is not None:
+            raise raises
+        return type("Done", (), {"returncode": returncode, "stdout": "out"})()
+
+    g.subprocess.run = run
+    os.environ["HOOK_INPUT"] = "x"
+    try:
+        got = g.git_read(list(args), None, None)
+    finally:
+        g.subprocess.run = real
+        del os.environ["HOOK_INPUT"]
+    return calls if seen else got
+
+def untolerated(command, **options):
+    # analysed() with the expansion detection broken: its reason and
+    # failures, or what it raised.
+    real = g.Expansion
+
+    def broken(*args, **kwargs):
+        raise LookupError("broken")
+
+    g.Expansion = broken
+    try:
+        reason, analyzer = g.analysed(command, "/w", read_config=False, **options)
+        return reason, analyzer.detection_failures
+    finally:
+        g.Expansion = real
+
+def printf(*words):
+    # render_printf() of the words given.
+    return g.render_printf(list(words))
+
+def hooked(raw):
+    # read_hook_input(raw), or its exit code and what it wrote to stderr.
+    import contextlib, io
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        try:
+            return g.read_hook_input(raw)
+        except SystemExit as stop:
+            return stop.code, err.getvalue()
+
+def hooking(command, mode=None, broken=None, heard=True):
+    # hook_main on a payload run from /w: its exit code, stdout, stderr and
+    # the fires it reported. broken names a function of the module that
+    # raises LookupError instead; without heard, nothing hears the fires.
+    import contextlib, io, os, types
+    settings = None if mode is None else types.SimpleNamespace(
+        paired_changes=(), shell_expansion=mode, shell_expansion_refuses_from=""
+    )
+    fires = []
+    out, err = io.StringIO(), io.StringIO()
+    real = getattr(g, broken) if broken else None
+
+    def raiser(*args, **kwargs):
+        raise LookupError("broken")
+
+    if broken:
+        setattr(g, broken, raiser)
+    os.environ["HOOK_INPUT"] = json.dumps({"tool_input": {"command": command}, "cwd": "/w"})
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                g.hook_main(settings, (lambda *fired: fires.append(fired)) if heard else None)
+            except SystemExit as stop:
+                code = stop.code
+    finally:
+        del os.environ["HOOK_INPUT"]
+        if broken:
+            setattr(g, broken, real)
+    return code, out.getvalue(), err.getvalue(), fires
+
 out = []
 for snippet in json.loads(sys.argv[2]):
     scope = {
         "g": g, "words": words, "globs": globs, "braced": braced, "expansions": expansions,
         "commands": commands, "refused": refused, "scoped": scoped, "checked": checked,
+        "quietly": quietly, "stubbed": stubbed, "untolerated": untolerated, "hooked": hooked,
+        "hooking": hooking, "printf": printf,
     }
     try:
         exec(snippet, scope)
@@ -2781,4 +2870,337 @@ class PrintfEscapes(Direct):
                 "\\n": "\n",
                 "a\\tb": "a\tb",
             },
+        )
+
+    def test_any_character_follows_a_backslash(self) -> None:
+        self.returns("g.printf_unescape", {"a\\\nb": "a\\\nb", "\\": "\\"})
+
+
+class PrintfRendering(Direct):
+    """``render_printf``: what `printf WORDS` writes into a pipe."""
+
+    def test_options_before_the_format(self) -> None:
+        self.returns(
+            "printf",
+            {
+                ("--",): "",
+                ("--", "x%s", "y"): "xy",
+                ("--", "x"): "x",
+                ("--", "--", "x"): "--",
+                ("-v", "x"): "",
+                ("-v",): "",
+                ("-v", "x", "y"): "",
+                ("x", "-v"): "x",
+                ("-x", "y"): "-x",
+                (): "",
+            },
+        )
+
+    def test_the_format_is_reused_while_arguments_are_left(self) -> None:
+        self.returns(
+            "printf",
+            {
+                ("%s",): "",
+                ("x%s",): "x",
+                ("x%sy",): "xy",
+                ("%s", "a"): "a",
+                ("%s", "a", "b"): "ab",
+                ("%s,", "a", "b", "c"): "a,b,c,",
+                ("%s %s", "a"): "a ",
+                ("%s %s", "a", "b", "c"): "a bc ",
+                ("%s%s%s", "a"): "a",
+                ("%s%s%s", "a", "b", "c", "d"): "abcd",
+                ("%s%s%s%s", "a", "b", "c", "d", "e"): "abcde",
+                # A format that takes no argument is written once.
+                ("x", "a", "b"): "x",
+                ("x\\n", "a"): "x\n",
+                ("%%", "a"): "%",
+                ("%%",): "%",
+                ("a%%b",): "a%b",
+                ("%%%s", "a", "b"): "%a%b",
+                ("%s%%", "a", "b"): "a%b%",
+                ("%",): "%",
+                ("%s%",): "%",
+                ("%s %b %d %i", "a", "b", "1", "2", "c"): "a b 1 2c  0 0",
+            },
+        )
+
+    def test_integers_and_escapes(self) -> None:
+        self.returns(
+            "printf",
+            {
+                ("%d", "5"): "5",
+                ("%d",): "0",
+                ("%d", ""): "0",
+                ("%d", " -3"): "-3",
+                ("%d", "\t+7"): "7",
+                ("%d", "007"): "7",
+                ("%i", "+7"): "7",
+                ("%i", "-0"): "0",
+                # Anything but a plain integer is refused, in any pass.
+                ("%d", "x"): None,
+                ("%d", "'x"): None,
+                ("%d", "1x"): None,
+                ("%d %s", "1", "a", "x"): None,
+                ("%s %d", "a", "1", "b", "x"): None,
+                # %b decodes its argument, %s writes it as it is.
+                ("%b", "\\x41"): "A",
+                ("%s", "\\x41"): "\\x41",
+                ("\\x41%s", "b"): "Ab",
+                ("%b%s", "\\t", "\\t"): "\t\\t",
+                ("%5s", "a"): None,
+                ("%q", "a"): None,
+            },
+        )
+
+    def test_a_pipe_into_a_shell_runs_what_printf_writes(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "printf '%s ' git push --force | bash": FORCE,
+                "printf 'git push %s' --force | bash": FORCE,
+                "printf '%s' 'git push -f' x | bash": PUSH_F,
+                "printf 'echo %s\\n' a b | bash": None,
+                "printf -v x 'git push -f' | bash": None,
+                "printf '%5s' 'git push -f' | bash": "a shell reading printf output in a format this guard cannot render cannot be verified",
+            },
+        )
+
+
+class GitRead(Direct):
+    """``git_read``: the configuration git will act on, or None when it
+    could not be read."""
+
+    def setUp(self) -> None:
+        self.root = outside(self)
+        self.repo = self.root / "aliases"
+        (self.repo / "sub").mkdir(parents=True)
+        git_here(self.repo, "init", "-q", ".")
+        git_here(self.repo, "config", "alias.pub", "push --force")
+        git_here(self.repo, "remote", "add", "origin", "https://example.com/o.git")
+
+    def read(self, cases: dict) -> None:
+        got = self.run_snippets(
+            *(f"result = quietly(lambda: g.git_read(list({args!r}), {cwd!r}, {git_dir!r}))" for args, cwd, git_dir in cases)
+        )
+        self.assertEqual(dict(zip(cases, got)), {case: repr(value) for case, value in cases.items()})
+
+    def test_a_directory_not_made_yet_is_read_from_its_nearest_ancestor(self) -> None:
+        repo = str(self.repo)
+        alias = ["config", "--get", "alias.pub"]
+        self.read(
+            {
+                (tuple(alias), repo, None): "push --force\n",
+                (("config", "--get", "alias.nope"), repo, None): "",
+                (tuple(alias), repo + "/sub", None): "push --force\n",
+                (tuple(alias), repo + "/new", None): "push --force\n",
+                (tuple(alias), repo + "/new/deeper", None): "push --force\n",
+                (tuple(alias), repo + "/new/deeper/still", None): "push --force\n",
+                (tuple(alias), "/", repo + "/.git"): "push --force\n",
+                (tuple(alias), "/nonexistent-root-x", repo + "/.git"): "push --force\n",
+                (("remote",), repo, None): "origin\n",
+                # An error status is no answer, but an unset config key is.
+                (("config", "--bad-option-x"), repo, None): None,
+                (("nope-subcommand-x",), repo, None): None,
+            },
+        )
+
+    def test_with_no_directory_git_runs_in_the_guards_own(self) -> None:
+        # The test child runs outside any repository: the key is unset.
+        got = self.run_snippets(
+            "result = quietly(lambda: g.git_read(['config', '--get', 'alias.pub'], None, None))",
+            "result = quietly(lambda: g.git_read(['config', '--get', 'alias.pub'], '', None))",
+        )
+        self.assertEqual(got, ["''", "''"])
+
+    def test_what_each_status_answers(self) -> None:
+        self.returns(
+            "stubbed",
+            {
+                (("config",), 0): "out",
+                (("config",), 1): "",
+                (("config",), 2): None,
+                (("config",), 128): None,
+                (("config",), -9): None,
+                (("remote",), 0): "out",
+                (("remote",), 1): None,
+                (("branch",), 1): None,
+                (("remote",), -1): None,
+            },
+        )
+
+    def test_a_git_that_cannot_start_or_finish_is_no_answer(self) -> None:
+        got = self.run_snippets(
+            "result = stubbed(['config'], raises=OSError('x'))",
+            "result = stubbed(['config'], raises=g.subprocess.TimeoutExpired('git', 10))",
+            "result = stubbed(['config'], raises=g.subprocess.CalledProcessError(1, 'git'))",
+            "result = stubbed(['config'], raises=ValueError('x'))",
+        )
+        self.assertEqual(got, ["None", "None", "None", "raised ValueError: x"])
+
+    def test_the_hook_input_stays_out_of_gits_environment(self) -> None:
+        self.returns("stubbed", {(("config", "x"), 0, None, True): [(["git", "config", "x"], None, False, True, 10)]})
+
+
+class EntryPoints(Direct):
+    """``check``, ``analyse`` and ``analysed``: git's configuration is read
+    unless asked not to, and their options are named."""
+
+    def setUp(self) -> None:
+        self.repo = outside(self) / "aliases"
+        self.repo.mkdir()
+        git_here(self.repo, "init", "-q", ".")
+        git_here(self.repo, "config", "alias.pub", "push --force")
+
+    def test_git_configuration_is_read_by_default(self) -> None:
+        repo = str(self.repo)
+        got = self.run_snippets(
+            f"result = quietly(lambda: g.check('git pub', {repo!r}))",
+            f"result = quietly(lambda: g.analyse('git pub', {repo!r})[0])",
+            f"result = quietly(lambda: g.analysed('git pub', {repo!r})[0])",
+            f"result = quietly(lambda: g.check('git pub', {repo!r}, read_config=False))",
+        )
+        self.assertEqual(got, [repr(FORCE)] * 3 + ["None"])
+
+    def test_options_are_named(self) -> None:
+        self.returns(
+            "g.check",
+            {("x", "/w", False): "raised TypeError: check() takes 2 positional arguments but 3 were given"},
+        )
+        self.returns(
+            "g.analyse",
+            {("x", "/w", False): "raised TypeError: analyse() takes 2 positional arguments but 3 were given"},
+        )
+        self.returns(
+            "g.analysed",
+            {("x", "/w", False): "raised TypeError: analysed() takes 2 positional arguments but 3 were given"},
+        )
+
+    def test_a_detection_error_is_raised_unless_tolerated(self) -> None:
+        self.returns(
+            "untolerated",
+            {
+                'git commit -m "a`b`"': "raised LookupError: broken",
+                'git commit -m "ab"': (None, []),
+            },
+        )
+        got = self.run_snippets("result = untolerated('git commit -m \"a`b`\"', tolerate_detection=True)")
+        self.assertEqual(got, [repr((None, ["LookupError"]))])
+
+
+class HookInput(Direct):
+    """``read_hook_input``: the command and its directory, and a refusal for
+    anything malformed."""
+
+    def test_malformed_input_is_refused(self) -> None:
+        def refused(why: str) -> tuple:
+            return (2, f"BLOCKED: malformed hook input ({why}).\n")
+
+        unparsed = (2, "BLOCKED: malformed hook input (not JSON); refusing to run the command unchecked.\n")
+
+        self.returns(
+            "hooked",
+            {
+                "x": unparsed,
+                "[" * 100000: unparsed,
+                "[]": refused("expected a JSON object"),
+                '{"tool_input": 1}': refused("tool_input is not an object"),
+                '{"tool_input": {"command": 1}}': refused("command is not a string"),
+            },
+        )
+
+    def test_the_command_and_its_directory(self) -> None:
+        got = self.run_snippets(
+            """result = hooked('{"tool_input": {"command": "ls"}, "cwd": "/a"}')""",
+            """import os; result = hooked('{"tool_input": {"command": "ls"}, "cwd": "a"}') == ("ls", os.getcwd())""",
+            """import os; result = hooked('{"tool_input": {"command": "ls"}, "cwd": 1}') == ("ls", os.getcwd())""",
+            """import os; result = hooked('{"tool_input": {}}') == ("", os.getcwd())""",
+        )
+        self.assertEqual(got, [repr(("ls", "/a")), "True", "True", "True"])
+
+
+class HookMain(Direct):
+    """``hook_main``: a refusal blocks; the shell-expansion rule warns or
+    refuses as its mode says."""
+
+    def outcome(self, *calls: str) -> list:
+        # Each call's exit code, the start of its stdout and stderr, and the
+        # rule and mode of each fire.
+        return self.run_snippets(
+            *(f"r = {call}; result = (r[0], r[1][:55], r[2][:41], [fire[:2] for fire in r[3]])" for call in calls)
+        )
+
+    def test_the_verdicts(self) -> None:
+        warned = '{"hookSpecificOutput": {"hookEventName": "PreToolUse", '
+        rule = "commit-message-shell-expansion"
+        got = self.outcome(
+            "hooking('ls')",
+            "hooking('')",
+            "hooking('git push --force')",
+            "hooking('git commit -m \"a`b`\"')",
+            "hooking('git commit -m \"a`b`\"', 'warn')",
+            "hooking('git commit -m \"a`b`\"', 'refuse')",
+            "hooking('git commit -m \"a`b`\"', 'other')",
+            "hooking('git commit -m \"ab\"', 'refuse')",
+        )
+        self.assertEqual(
+            got,
+            [
+                repr((0, "", "", [])),
+                repr((0, "", "", [])),
+                repr((2, "", "BLOCKED: 'git push --force' is forbidden.", [])),
+                repr((0, warned, "", [(rule, "warn")])),
+                repr((0, warned, "", [(rule, "warn")])),
+                repr((2, "", "BLOCKED: the shell expands the backticks ", [(rule, "refuse")])),
+                repr((0, warned, "", [(rule, "other")])),
+                repr((0, "", "", [])),
+            ],
+        )
+
+    def test_a_broken_detection_allows_while_the_rule_warns(self) -> None:
+        failed = (
+            "the shell-expansion check failed (LookupError), so it did not judge this command; the call was allowed."
+        )
+        rule = "commit-message-shell-expansion"
+        command = 'git commit -m "a`b`"'
+        got = self.run_snippets(
+            f"result = hooking({command!r}, 'warn', 'shell_expansion_message')",
+            f"result = hooking({command!r}, 'warn', 'Expansion')",
+            f"result = hooking({command!r}, 'warn', 'Expansion', heard=False)",
+            f"result = hooking({command!r}, 'refuse', 'shell_expansion_message')",
+            f"result = hooking({command!r}, 'refuse', 'Expansion')",
+        )
+        self.assertEqual(
+            got,
+            [
+                repr((0, "", "", [(rule, "warn", failed)])),
+                repr((0, "", "", [(rule, "warn", failed)])),
+                repr((0, "", "", [])),
+                "raised LookupError: broken",
+                "raised LookupError: broken",
+            ],
+        )
+
+    def test_a_reason_names_its_way_out(self) -> None:
+        plain = (
+            ". Run the git command as a plain command of its own, with literal words: no eval, `bash -c`, pipe into a "
+            "shell or wrapper option around it, and nothing computed at run time."
+        )
+        self.returns("g.with_way_out", {"x.": "x" + plain, "x": "x" + plain, "x." + HOOKS: "x." + HOOKS})
+
+    def test_the_warning(self) -> None:
+        def answer(when: str) -> str:
+            return json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "additionalContext": f"kavach warning ({when}): m This call still runs while the rule is on trial: "
+                        "check the text it wrote and correct it.",
+                    }
+                }
+            )
+
+        self.returns(
+            "g.warning",
+            {("m", ""): answer("refuses after its trial"), ("m", "2026-12-01"): answer("refuses from 2026-12-01")},
         )

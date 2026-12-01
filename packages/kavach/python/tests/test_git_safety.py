@@ -79,6 +79,17 @@ def refused(text, env=None):
     # check()'s reason for the command run from /w, git config unread.
     return with_env(env, lambda: g.check(text, "/w", read_config=False))
 
+def checked(text, cwd, env=None, paired=False):
+    # check()'s reason from cwd, reading git's configuration there (and with
+    # a paired change: schema.sql needs a path with changesets/).
+    import types
+    pairs = (types.SimpleNamespace(changes="schema.sql", requires="changesets/", reason="it needs a changeset."),)
+    quiet = (("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"))
+    return with_env(
+        tuple(env or ()) + quiet,
+        lambda: g.check(text, cwd, read_config=True, paired_changes=pairs if paired else ()),
+    )
+
 def scoped(text, env=None):
     # What a script leaves in its caller's scope: its directory, injected
     # variables, `set -a`, dropped variables; or its refusal.
@@ -115,7 +126,7 @@ out = []
 for snippet in json.loads(sys.argv[2]):
     scope = {
         "g": g, "words": words, "globs": globs, "braced": braced, "expansions": expansions,
-        "commands": commands, "refused": refused, "scoped": scoped,
+        "commands": commands, "refused": refused, "scoped": scoped, "checked": checked,
     }
     try:
         exec(snippet, scope)
@@ -2041,5 +2052,374 @@ class GitOptions(Direct):
                 "git --bare commit --no-verify": NO_VERIFY,
                 "git -C": None,
                 "git --git-dir": None,
+            },
+        )
+
+
+RUNTIME = (
+    "a word expanded at run time sits in an option position of git commit, where it could become --no-verify. "
+    "Write the flags literally." + HOOKS
+)
+DASH_N = "'git commit -n' is --no-verify." + HOOKS
+CHOSEN = "may be an alias of a repository chosen at run time, which cannot be read." + HOOKS
+REMEDY = (
+    " Stage the required change with it, running git from inside that repository. If this change truly needs "
+    "none, ask the user before committing it alone."
+)
+
+
+class GitSubcommands(Direct):
+    """``git``'s dispatch once its options are read: overrides, a computed
+    subcommand, and --no-verify on the rest."""
+
+    def test_the_subcommands_and_their_checks(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git $X --force": "a computed git subcommand with hook or push overrides cannot be verified." + HOOKS,
+                "git $X --no-ver": "a computed git subcommand with hook or push overrides cannot be verified." + HOOKS,
+                "git $X status": None,
+                "git config core.hooksPath /dev/null": "changing core.hooksPath repoints the repository hooks." + HOOKS,
+                "git status --no-verify": NO_VERIFY,
+                "git log - --no-verify": NO_VERIFY,
+                "git log -- --no-verify": None,
+                "git log x -- --no-verify": None,
+                # Only commit reads -n as --no-verify.
+                "git add -n x": None,
+                "git clone -n x": None,
+                "git am -n": None,
+            },
+        )
+        self.returns(
+            "expansions",
+            {
+                'git tag -m "a`b`"': [("git tag", "-m", "backticks", "`b`", True)],
+                'git worktree -m "a`b`"': [],
+                'git status -m "a`b`"': [],
+            },
+        )
+
+    def test_configuration_overrides(self) -> None:
+        def why(option: str, key: str, what: str) -> str:
+            return f"'{option} {key}=...' {what}." + HOOKS
+
+        self.returns(
+            "refused",
+            {
+                "git -c $K=x status": "'-c $K=x' computes its configuration key in the shell, so it cannot be verified." + HOOKS,
+                "git -c 'X$K=x' status": None,
+                "git -c core.hookspath=x status": why("-c", "core.hookspath", "repoints the repository hooks"),
+                "git -c CORE.HOOKSPATH=x status": why("-c", "CORE.HOOKSPATH", "repoints the repository hooks"),
+                "git -c ' core.hooksPath'=x status": why("-c", " core.hooksPath", "repoints the repository hooks"),
+                "git -c alias.x=y status": why("-c", "alias.x", "defines an alias this guard cannot see through"),
+                "git -c ALIAS.x=y status": why("-c", "ALIAS.x", "defines an alias this guard cannot see through"),
+                "git -c include.path=x status": why("-c", "include.path", "includes configuration this guard cannot read"),
+                "git -c includeIf.gitdir:x.path=y status": why(
+                    "-c", "includeIf.gitdir:x.path", "includes configuration this guard cannot read"
+                ),
+                "git -c includeIf.x status": None,
+                "git -c x.path=y status": None,
+            },
+        )
+
+    def test_push_refspec_overrides(self) -> None:
+        unread = "sets a push refspec from a value this guard cannot read, so it cannot be proven non-forcing.\n"
+        rest = FORCE.split("\n", 1)[1]
+        self.returns(
+            "refused",
+            {
+                "git -c remote.origin.push=+HEAD:main push origin": "'-c remote.origin.push=+HEAD:main' sets a forcing '+' push refspec.\n" + rest,
+                "git -c 'remote.origin.push= +HEAD' push origin main": "'-c remote.origin.push= +HEAD' sets a forcing '+' push refspec.\n" + rest,
+                "git --config-env=remote.origin.push=X push origin main": "'--config-env remote.origin.push=...' " + unread + rest,
+                "git -c remote.origin.push=$X push origin main": "'-c remote.origin.push=...' " + unread + rest,
+                "git -c remote.origin.push=HEAD:main push origin main": None,
+                "git -c remote.origin.pushx=+a push origin main": None,
+            },
+        )
+
+
+class Commit(Direct):
+    """``commit``: a hook bypass among git commit's options, past their values."""
+
+    def test_dash_n_anywhere_among_the_flags(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git commit -n": DASH_N,
+                "git commit -an": DASH_N,
+                "git commit -m x -n": DASH_N,
+                "git commit - -n": DASH_N,
+                "git commit -m$X -n": DASH_N,
+                "git commit -S -n": DASH_N,
+                "git commit -u -n": DASH_N,
+                "git commit -v -n": DASH_N,
+                "git commit --author=x -n": DASH_N,
+                "git commit --author x -n": DASH_N,
+                "git commit x -n": DASH_N,
+                # A value, or past `--`, is no flag.
+                "git commit -m -n": None,
+                "git commit -mn": None,
+                "git commit -F -n": None,
+                "git commit -C -n": None,
+                "git commit -c -n": None,
+                "git commit -t -n": None,
+                "git commit -Sn": None,
+                "git commit -un": None,
+                "git commit --message -n": None,
+                "git commit --mes -n": None,
+                "git commit --m -n": None,
+                "git commit -- -n": None,
+                "git commit -m": None,
+                "git commit --message": None,
+                "git commit -": None,
+            },
+        )
+
+    def test_long_no_verify(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git commit --no-verify": NO_VERIFY,
+                "git commit --no-ver": NO_VERIFY,
+                "git commit --message=x --no-verify": NO_VERIFY,
+                "git commit --no-verify=$X": NO_VERIFY,
+                "git commit --message=$X": None,
+                "git commit -- --no-verify": None,
+            },
+        )
+
+    def test_a_computed_word_in_an_option_position(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git commit -$X": RUNTIME,
+                "git commit -x$X": RUNTIME,
+                "git commit $X": RUNTIME,
+                "git commit $X -- -n": RUNTIME,
+                'git commit $"--" -n': RUNTIME,
+                "git commit -m$X": None,
+                "git commit -S$X": None,
+            },
+        )
+
+    def test_whether_tracked_changes_are_staged_too(self) -> None:
+        cases = ["-a", "--all", "--al", "-m -a", "", "-- -a", "-Sa", "--amend", "--author=y"]
+        got = self.run_snippets(
+            *(
+                f"result = g.Analyzer('/w', read_config=False, paired_changes=(), tolerate_detection=False)"
+                f".commit(g.parse({('x ' + case)!r})[0].words[1:])"
+                for case in cases
+            )
+        )
+        self.assertEqual(got, ["True", "True", "False", "False", "False", "False", "False", "False", "False"])
+
+    def test_the_messages_it_reads(self) -> None:
+        def noted(flag: str) -> list:
+            return [("git commit", flag, "backticks", "`b`", True)]
+
+        self.returns(
+            "expansions",
+            {
+                'git commit -m "a`b`"': noted("-m"),
+                'git commit -m"a`b`"': noted("-m"),
+                'git commit -am"a`b`"': noted("-m"),
+                'git commit -am "a`b`"': noted("-m"),
+                'git commit -vam"x`b`"': noted("-m"),
+                'git commit -m x -m "a`b`"': noted("-m"),
+                'git commit --message "a`b`"': noted("--message"),
+                'git commit --mes "a`b`"': noted("--message"),
+                'git commit --message="a`b`"': noted("--message"),
+                'git commit --mess="a`b`"': noted("--message"),
+                # A whole substitution loses nothing; other options carry no message.
+                'git commit -m"`b`"': [],
+                'git commit -vam"`b`"': [],
+                'git commit --message="`b`"': [],
+                'git commit -mX "a`b`"': [],
+                'git commit --amend="a`b`"': [],
+                'git commit -F "a`b`"': [],
+                'git commit -F"a`b`"': [],
+                'git commit -t "a`b`"': [],
+                'git commit -t"a`b`"': [],
+                'git commit --author "a`b`"': [],
+                'git commit -- -m "a`b`"': [],
+            },
+        )
+
+
+class Tag(Direct):
+    """``tag``: the expansions in git tag's message values."""
+
+    def test_the_messages_it_reads(self) -> None:
+        def noted(flag: str, fragment: str = "`b`") -> list:
+            return [("git tag", flag, "backticks", fragment, True)]
+
+        self.returns(
+            "expansions",
+            {
+                'git tag -m"a`b`"': noted("-m"),
+                'git tag -am"a`b`"': noted("-m"),
+                'git tag -asm"x`b`"': noted("-m"),
+                'git tag -xm "a`b`"': noted("-m"),
+                'git tag -m$X"a`b`"': noted("-m"),
+                'git tag - -m "a`b`"': noted("-m"),
+                'git tag -m x -m "a`b`"': noted("-m"),
+                'git tag --message "a`b`"': noted("--message"),
+                'git tag --message "a`b`" x': noted("--message"),
+                'git tag --message="a`b`"': noted("--message"),
+                'git tag --mes "a`b`"': noted("--message"),
+                'git tag --$X -m "a`b`"': noted("-m"),
+                'git tag --file=x -m "a`b`"': noted("-m"),
+                'git tag -u "a`b`" -m "c`d`"': noted("-m", "`d`"),
+                'git tag --file "a`b`" -m "c`d`"': noted("-m", "`d`"),
+                'git tag --fi "a`b`" -m "c`d`"': noted("-m", "`d`"),
+                'git tag -m"`b`"': [],
+                'git tag -asm"`b`"': [],
+                'git tag --message="`b`"': [],
+                'git tag -mX "a`b`"': [],
+                'git tag -mxm "a`b`"': [],
+                'git tag -$Xm "a`b`"': [],
+                'git tag -u"a`b`"': [],
+                'git tag -F"a`b`"': [],
+                'git tag -F "a`b`"': [],
+                'git tag --f -m "a`b`"': [],
+                'git tag --x "a`b`"': [],
+                'git tag -- -m "a`b`"': [],
+                "git tag --file": [],
+                "git tag -m": [],
+                "git tag --message": [],
+                "git tag --message=$X": [],
+            },
+        )
+
+
+def git_here(where: Path, *args: str) -> None:
+    env = dict(ENV, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    subprocess.run(["git", *args], cwd=where, env=env, check=True, capture_output=True, timeout=60)
+
+
+class Aliases(Direct):
+    """``alias``: a git alias is read from the repository git will use, and
+    its expansion is judged."""
+
+    def setUp(self) -> None:
+        self.root = outside(self)
+        self.repo = self.root / "aliases"
+        (self.repo / "sub").mkdir(parents=True)
+        git_here(self.repo, "init", "-q", ".")
+        aliases = {
+            "pub": "push --force", "bang": "!git push --force", "st": "status", "nv": "commit --no-verify",
+            "say": "!echo", "cm": "!git commit",
+            **{f"a{n}": f"a{n + 1}" for n in range(1, 7)}, "a7": "status",
+            **{f"b{n}": f"b{n + 1}" for n in range(1, 6)}, "b6": "status",
+        }
+        for name, value in aliases.items():
+            git_here(self.repo, "config", f"alias.{name}", value)
+
+    def judged(self, cases: dict) -> None:
+        self.returns("checked", {(text, str(self.repo if where is None else where), *more): value for (text, where, *more), value in cases.items()})
+
+    def test_an_alias_is_expanded_and_judged(self) -> None:
+        self.judged(
+            {
+                ("git pub", None): FORCE,
+                ("git bang", None): FORCE,
+                ("git nv", None): NO_VERIFY,
+                ("git st", None): None,
+                ("git nope", None): None,
+                ("git -c remote.origin.push=+HEAD:main pub", None): "'-c remote.origin.push=+HEAD:main' sets a forcing '+' push refspec.\n" + FORCE.split("\n", 1)[1],
+            },
+        )
+
+    def test_an_alias_chain_counts_towards_the_limit(self) -> None:
+        self.judged({("git a1", None): TOO_DEEP, ("git b1", None): None})
+
+    def test_an_alias_past_the_limit_is_refused_unread(self) -> None:
+        # A script past the limit is refused first; alias holds its own limit.
+        call = "g.Analyzer({repo!r}, read_config={read}, paired_changes=(), tolerate_detection=False).alias('pub', [], g.Scope(cwd={repo!r}), [], g.MAX_DEPTH{more})"
+        got = self.run_snippets(
+            *(
+                "result = " + call.format(repo=str(self.repo), read=read, more=more)
+                for read, more in ((True, " + 1"), (True, ""), (False, " + 1"))
+            )
+        )
+        self.assertEqual(
+            got,
+            ["raised Blocked: 'git pub' is an alias chain too deep to verify." + HOOKS, "raised Blocked: " + TOO_DEEP, "None"],
+        )
+
+    def test_arguments_that_could_be_flags_stay_computed(self) -> None:
+        self.judged(
+            {
+                ("git cm -*", None): RUNTIME,
+                ("git cm $X", None): RUNTIME,
+                ("git say --force", None): None,
+                ("git say *x", None): None,
+            },
+        )
+
+    def test_the_repository_is_the_one_git_will_use(self) -> None:
+        self.judged(
+            {
+                ("git -C aliases pub", self.root): FORCE,
+                ("git -C ./aliases/sub pub", self.root): FORCE,
+                ("git -C sub pub", None): FORCE,
+                ("git --git-dir=aliases/.git pub", self.root): FORCE,
+                ("git --git-dir=.git pub", None): FORCE,
+                ("cd sub && git pub", None): FORCE,
+                ("cd $X && git pub", None): FORCE,
+                ("git -C $D pub", None): "'git pub' " + CHOSEN,
+                ("git -C ~x pub", None): "'git pub' " + CHOSEN,
+                ("git --git-dir=$D pub", None): "'git pub' " + CHOSEN,
+                ("git --git-dir=~x pub", None): "'git pub' " + CHOSEN,
+                ("env -u GIT_DIR git pub", None, (("GIT_DIR", "/h"),)): LOST,
+            },
+        )
+
+
+class EnvChdirPairedChanges(Direct):
+    """``env_chdir_paired``: a commit `env -C` moves is judged in the
+    repository git will really use."""
+
+    def setUp(self) -> None:
+        self.root = outside(self)
+        self.repo = self.root / "paired"
+        (self.repo / "db" / "changesets").mkdir(parents=True)
+        (self.root / "other").mkdir()
+        git_here(self.root / "other", "init", "-q", ".")
+        git_here(self.repo, "init", "-q", ".")
+        (self.repo / "db" / "schema.sql").write_text("x\n", encoding="utf-8")
+        (self.repo / "db" / "changesets" / "1.sql").write_text("x\n", encoding="utf-8")
+        git_here(self.repo, "add", "db/changesets/1.sql")
+        git_here(self.repo, "commit", "-q", "-m", "init")
+        # A tracked changeset changed but unstaged, and the schema staged alone.
+        (self.repo / "db" / "changesets" / "1.sql").write_text("y\n", encoding="utf-8")
+        git_here(self.repo, "add", "db/schema.sql")
+
+    def judged(self, cases: dict) -> None:
+        self.returns("checked", {(text, str(where), None, paired): value for (text, where, paired), value in cases.items()})
+
+    def test_the_index_of_the_repository_it_moves_into(self) -> None:
+        unpaired = (
+            "'schema.sql' is staged without a path containing 'changesets/' in the repository 'env -C' moves this "
+            "commit into: it needs a changeset." + REMEDY
+        )
+        chosen = "'env -C' runs this commit in a repository chosen at run time, whose index cannot be read." + REMEDY
+        unread = "the index of the repository 'env -C' moves this commit into could not be read." + REMEDY
+        self.judged(
+            {
+                ("env -C . git commit -m x", self.repo, True): unpaired,
+                ("env -C . git --git-dir=.git commit -m x", self.repo, True): unpaired,
+                # -a stages the tracked changeset too.
+                ("env -C . git commit -a -m x", self.repo, True): None,
+                ("env -C ../other git commit -m x", self.repo, True): None,
+                ("env -C . git -C ../other commit -m x", self.repo, True): None,
+                ("env -C $D git commit -m x", self.repo, True): chosen,
+                ("env -C . git -C $D commit -m x", self.repo, True): chosen,
+                ("env -C . git --git-dir=$D commit -m x", self.repo, True): chosen,
+                ("env -C .. git commit -m x", self.repo, True): unread,
+                ("env -C nonexistent-sub git commit -m x", self.repo, True): unread,
+                # No paired change, or no env -C: the rule is bash_guard.py's.
+                ("env -C . git commit -m x", self.repo, False): None,
+                ("git commit -m x", self.repo, True): None,
             },
         )

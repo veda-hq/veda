@@ -1499,23 +1499,15 @@ class Analyzer:
         operands = words[1:]
         if operands and operands[0].text == "--":
             operands = operands[1:]
-        if operands and (operands[0].text in SOURCED_STDIN or operands[0].text.startswith("<(")):
-            self.shell_program(command, operands, False, False, scope, depth, same_shell=True)
+        if operands and operands[0].text.startswith("<("):
+            raise Blocked("a shell running a process substitution's output cannot be verified")
+        if operands and operands[0].text in SOURCED_STDIN:
+            # `source` of a heredoc or here-string runs it in this shell.
+            self.stdin_program(command, scope, depth, scope)
 
     def shell_program(
-        self,
-        command: Command,
-        operands: list[Word],
-        command_flag: bool,
-        stdin_flag: bool,
-        scope: Scope,
-        depth: int,
-        *,
-        same_shell: bool = False,
+        self, command: Command, operands: list[Word], command_flag: bool, stdin_flag: bool, scope: Scope, depth: int
     ) -> None:
-        # `source` of a heredoc or here-string runs it in this shell; a pipe
-        # into `source` runs it in a subshell, as does every `bash`.
-        into = scope if same_shell else None
         if operands and operands[0].text.startswith("<("):
             raise Blocked("a shell running a process substitution's output cannot be verified")
         if not command_flag and (stdin_flag or (operands and operands[0].text in STDIN_SCRIPTS)):
@@ -1530,20 +1522,30 @@ class Analyzer:
             # most specific refusal; a program with any computed part is then
             # refused anyway, since the computed part is code this guard never
             # sees (`bash -c "$P # --force"` runs whatever P holds).
-            self.script(program.text, scope.cwd, depth + 1)
+            inner = depth + 1
+            self.script(program.text, scope.cwd, inner)
             for body in program.bodies:
-                self.script(body, scope.cwd, depth + 1)
+                self.script(body, scope.cwd, inner)
             if program.dynamic:
                 raise Blocked("a nested shell program built at run time cannot be verified")
             return
         if operands:
             return  # a script file: committed code, out of this guard's scope
+        # Every `bash` runs its stdin in a subshell.
+        self.stdin_program(command, scope, depth, None)
+
+    def stdin_program(self, command: Command, scope: Scope, depth: int, into: Scope | None) -> None:
+        """The program a shell reads on stdin: a heredoc, a here-string, or
+        what echo or printf pipe into it. ``into`` is the caller's scope when
+        the shell is the caller's own (`source`)."""
+
+        inner = depth + 1
         for body in command.heredocs:
-            self.script(body, scope.cwd, depth + 1, into)
+            self.script(body, scope.cwd, inner, into)
         for word in command.herestrings:
             if word.dynamic:
                 raise Blocked("a shell reading a computed here-string cannot be verified")
-            self.script(word.text, scope.cwd, depth + 1, into)
+            self.script(word.text, scope.cwd, inner, into)
         source = command.piped_from
         if source is not None:
             head = os.path.basename(source.words[0].text) if source.words else ""
@@ -1556,26 +1558,28 @@ class Analyzer:
                     # command from the other (`\x27` is a quote only once
                     # decoded), so both are analysed.
                     for program in dict.fromkeys((raw, printf_unescape(raw))):
-                        self.script(program, scope.cwd, depth + 1)
+                        self.script(program, scope.cwd, inner)
                     return
                 rendered = render_printf([w.text for w in source.words[1:]])
                 if rendered is None:
                     raise Blocked("a shell reading printf output in a format this guard cannot render cannot be verified")
-                self.script(rendered, scope.cwd, depth + 1)
+                self.script(rendered, scope.cwd, inner)
                 return
             raise Blocked("a shell reading its program from a pipe cannot be verified")
 
     def xargs(self, words: list[Word], scope: Scope, depth: int) -> None:
-        index = 1
         value_options = {"-I", "-i", "-n", "-L", "-l", "-P", "-s", "-d", "-E", "-e", "-a", "--arg-file", "--delimiter", "--max-args", "--max-procs"}
-        while index < len(words) and words[index].text.startswith("-"):
-            index += 2 if words[index].text in value_options else 1
-        rest = words[index:]
+        # Options taken off the front, a value with its option: every pass
+        # takes a word, so no mutant can make the loop spin.
+        rest = words[1:]
+        while rest and rest[0].text.startswith("-"):
+            if rest.pop(0).text in value_options and rest:
+                rest.pop(0)
         if rest:
             # xargs runs the rest as a command of its own -- wrappers and all
             # (`xargs env git push --force`) -- with words read from stdin
             # appended: an unknown, possibly a flag.
-            self.command(Command(words=[*rest, Word(text="$XARGS", dynamic=True, started=True)]), scope, depth + 1)
+            self.command(Command(words=[*rest, Word(text="$XARGS", dynamic=True)]), scope, depth + 1)
 
     def find_exec(self, words: list[Word], scope: Scope, depth: int) -> None:
         for index, word in enumerate(words):
@@ -1590,15 +1594,17 @@ class Analyzer:
 
     # -- git -----------------------------------------------------------------------
 
-    def resolve_dir(self, word: Word, base: str | None, *, strict: bool) -> str | None:
+    def resolve_dir(self, word: Word, base: str | None, strict: bool) -> str | None:
         if word.dynamic or UNRESOLVABLE.search(word.text):
             if strict:
                 raise Blocked(f"cannot statically resolve the directory '{word.text}'.\n{AMBIGUOUS_REMEDY}")
             return "\0unresolved"
-        root = base if base and base != "\0unresolved" else (self.base_cwd or os.getcwd())
-        if base == "\0unresolved" and not os.path.isabs(word.text):
-            return "\0unresolved"
-        return word.text if os.path.isabs(word.text) else os.path.join(root, word.text)
+        if os.path.isabs(word.text):
+            return word.text
+        # Relative to an unresolved directory, it is unresolved too.
+        if base == "\0unresolved":
+            return base
+        return os.path.join(base or self.base_cwd or os.getcwd(), word.text)
 
     def git(self, words: list[Word], scope: Scope, depth: int) -> None:
         injected = min(scope.env_injected) if scope.env_injected else self.inherited
@@ -1607,41 +1613,37 @@ class Analyzer:
                 f"'{injected}' was set earlier in this command and injects git "
                 f"configuration through the environment. {HOOK_REMEDY}"
             )
-        index = 1
         overrides: list[tuple[str, Word]] = []
         cds: list[Word] = []
         git_dir: Word | None = None
-        while index < len(words) and words[index].text.startswith("-"):
-            word = words[index]
+        # git's own options, taken off the front with their values: every
+        # pass takes a word, so no mutant can make the loop spin.
+        rest = words[1:]
+        while rest and rest[0].text.startswith("-"):
+            word = rest.pop(0)
             option, _, attached = word.text.partition("=")
-            if word.text.startswith("-c") and word.text != "-c" and not word.text.startswith("--"):
-                overrides.append(("-c", Word(text=word.text[2:], dynamic=word.dynamic, started=True)))
-                index += 1
+            key = word.text.removeprefix("-c")
+            if word.text.startswith("-c") and key and not word.text.startswith("--"):
+                overrides.append(("-c", Word(text=key, dynamic=word.dynamic)))
                 continue
             if option in GIT_GLOBAL_VALUE_OPTS:
                 if attached or "=" in word.text:
-                    value = Word(text=attached, dynamic=word.dynamic, started=True)
-                    index += 1
-                elif index + 1 < len(words):
-                    value = words[index + 1]
-                    index += 2
+                    value = Word(text=attached, dynamic=word.dynamic)
                 else:
-                    index += 1
-                    continue
+                    # A missing value reads as empty: no command follows it.
+                    value = rest.pop(0) if rest else Word(text="")
                 if option == "-C":
                     cds.append(value)
                 elif option == "--git-dir":
                     git_dir = value
                 elif option in ("-c", "--config-env"):
                     overrides.append((option, value))
-                continue
-            index += 1
         for option, value in overrides:
             self.override(option, value)
-        if index >= len(words):
+        if not rest:
             return
-        sub = words[index]
-        args = words[index + 1 :]
+        sub = rest[0]
+        args = rest[1:]
         if sub.dynamic:
             if any(is_no_verify(w.text) or RISKY_TEXT.search(w.text) for w in args):
                 raise Blocked(f"a computed git subcommand with hook or push overrides cannot be verified. {HOOK_REMEDY}")

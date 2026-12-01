@@ -1800,3 +1800,246 @@ class ShellOptions(Direct):
                 "bash $(echo git) x": None,
             },
         )
+
+
+def chain(depth: int, wrap) -> str:
+    """``true`` inside ``depth`` programs, each built by ``wrap(inner, n)``."""
+    program = "true"
+    for n in range(1, depth + 1):
+        program = wrap(program, n)
+    return program
+
+
+PIPE = "a shell reading its program from a pipe cannot be verified"
+SUBSTITUTED = "a shell running a process substitution's output cannot be verified"
+HOOKS_PATH = "'-c core.hooksPath=...' repoints the repository hooks." + HOOKS
+NO_VERIFY = "--no-verify is forbidden on all git commands." + HOOKS
+
+
+class ShellPrograms(Direct):
+    """``source`` and ``shell_program``: what a shell runs, and where."""
+
+    def test_source_runs_stdin_in_this_shell(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "source /dev/stdin <<E\ngit push --force\nE": FORCE,
+                ". /dev/stdin <<E\ngit push --force\nE": FORCE,
+                "source -- /dev/stdin <<E\ngit push --force\nE": FORCE,
+                "source /dev/stdin <<< 'git push --force'": FORCE,
+                "source /dev/fd/0 <<< 'git push --force'": FORCE,
+                "source <(echo x)": SUBSTITUTED,
+                "source -- <(echo x)": SUBSTITUTED,
+                # `source -` reads a file named "-"; only the first operand counts.
+                "source - <<E\ngit push --force\nE": None,
+                "source -- <<E\ngit push --force\nE": None,
+                "source - /dev/stdin <<E\ngit push --force\nE": None,
+                "source + /dev/stdin <<E\ngit push --force\nE": None,
+                "source x /dev/stdin <<E\ngit push --force\nE": None,
+                "source x <(echo x)": None,
+                "source file": None,
+                "source": None,
+            },
+        )
+        self.returns(
+            "scoped",
+            {
+                "source /dev/stdin <<E\ncd /a\nE": ("/a", [], False, []),
+                "source /dev/stdin <<< 'export GIT_DIR'": ("/w", ["GIT_DIR"], False, []),
+                "bash <<E\ncd /a\nE": ("/w", [], False, []),
+            },
+        )
+
+    def test_what_a_shell_runs(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "bash -c 'git push --force' x": FORCE,
+                'bash -c "$(git push --force)"': FORCE,
+                'bash -c "x$(git push --force)"': FORCE,
+                'bash -c "$X"': "a nested shell program built at run time cannot be verified",
+                # A substitution's body is read, and then the program refused.
+                'bash -c "$(true)"': "a nested shell program built at run time cannot be verified",
+                'bash -c "echo $(true)"': "a nested shell program built at run time cannot be verified",
+                "bash <<E\ngit push --force\nE": FORCE,
+                "bash <<< 'git push --force'": FORCE,
+                "bash <<< $X": "a shell reading a computed here-string cannot be verified",
+                "bash <(echo x)": SUBSTITUTED,
+                "echo 'git push --force' | bash - x": FORCE,
+                "echo 'git push --force' | bash /dev/stdin x": FORCE,
+                # A script file is committed code.
+                "bash -c x 'git push --force'": None,
+                "bash x <(echo x)": None,
+                "echo 'git push --force' | bash x -": None,
+            },
+        )
+
+    def test_what_echo_or_printf_pipe_into_a_shell(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "echo 'git push --force' | bash": FORCE,
+                "echo -e 'git push \\x2d-force' | bash": FORCE,
+                "echo -n 'git push --force' | bash": FORCE,
+                "printf 'git push --force' | bash": FORCE,
+                "printf '%s' 'git push --force' | bash": FORCE,
+                '$"echo" ls | bash': None,
+                "printf '%q' x | bash": "a shell reading printf output in a format this guard cannot render cannot be verified",
+                "echo $X | bash": PIPE,
+                "cat x | bash": PIPE,
+                "ls | bash": PIPE,
+            },
+        )
+
+    def test_each_kind_of_nested_program_counts_towards_the_limit(self) -> None:
+        def quoted(prefix: str, suffix: str = ""):
+            return lambda inner, n: prefix + shlex.quote(inner) + suffix
+
+        def heredoc(head: str):
+            return lambda inner, n: f"{head} <<E{n}\n{inner}\nE{n}"
+
+        cases = {}
+        for wrap in (
+            quoted("bash -c "),
+            quoted("bash <<< "),
+            quoted("echo ", " | bash"),
+            quoted("printf %s ", " | bash"),
+            heredoc("bash"),
+            heredoc("source /dev/stdin"),
+        ):
+            cases[chain(6, wrap)] = None
+            cases[chain(7, wrap)] = TOO_DEEP
+        cases["xargs " * 5 + "bash -c true"] = None
+        cases["xargs " * 6 + "bash -c true"] = TOO_DEEP
+        cases["find . " + "-exec find . " * 4 + "-exec bash -c true"] = None
+        cases["find . " + "-exec find . " * 5 + "-exec bash -c true"] = TOO_DEEP
+        self.returns("refused", cases)
+
+
+class XargsAndFind(Direct):
+    def test_xargs_runs_the_command_after_its_options(self) -> None:
+        computed = (
+            "the refspec '$XARGS' is computed at run time and could carry a forcing '+'. Push a literal refspec "
+            "(e.g. HEAD).\n" + FORCE.split("\n", 1)[1]
+        )
+        self.returns(
+            "refused",
+            {
+                "xargs git push --force": FORCE,
+                "xargs -n 1 git push --force": FORCE,
+                "xargs -n1 git push --force": FORCE,
+                "xargs -0 git push --force": FORCE,
+                "xargs -I {} git push --force": FORCE,
+                "xargs --max-args 1 git push --force": FORCE,
+                "xargs env git push --force": FORCE,
+                # Words from stdin are appended, computed.
+                "xargs git push": computed,
+                "xargs git status": None,
+                "xargs -n": None,
+                "xargs": None,
+            },
+        )
+
+    def test_find_runs_each_exec_up_to_its_terminator(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "find . -exec git push --force \\;": FORCE,
+                "find . -execdir git push --force +": FORCE,
+                "find . -ok git push --force \\;": FORCE,
+                "find . -okdir git push --force \\;": FORCE,
+                "find . -exec ls \\; -exec git push --force \\;": FORCE,
+                "find . -exec git status \\; --no-verify": None,
+                "find . -exec \\;": None,
+                "find . -name x": None,
+            },
+        )
+
+
+class Directories(Direct):
+    def test_resolve_dir(self) -> None:
+        unresolved = ("\0unresolved", [], False, [])
+        self.returns(
+            "scoped",
+            {
+                "cd a": ("/w/a", [], False, []),
+                "cd /a ; cd b": ("/a/b", [], False, []),
+                "cd ~x": unresolved,
+                "cd $X": unresolved,
+                "cd $X ; cd b": unresolved,
+                "cd $X ; cd /b": ("/b", [], False, []),
+            },
+        )
+
+    def test_a_relative_directory_with_no_base_is_read_from_the_guards_own(self) -> None:
+        analyzer = "g.Analyzer({base!r}, read_config=False, paired_changes=(), tolerate_detection=False)"
+        got = self.run_snippets(
+            f"scope = g.Scope(cwd=None); {analyzer.format(base='/w')}.script('cd x', None, 0, scope); result = scope.cwd",
+            f"import os; scope = g.Scope(cwd=None); {analyzer.format(base=None)}.script('cd x', None, 0, scope); "
+            "result = scope.cwd == os.path.join(os.getcwd(), 'x')",
+        )
+        self.assertEqual(got, ["'/w/x'", "True"])
+
+    def test_a_directory_that_must_be_read_must_be_literal(self) -> None:
+        analyzer = "g.Analyzer('/w', read_config=False, paired_changes=(), tolerate_detection=False)"
+        got = self.run_snippets(
+            *(
+                f"result = {analyzer}.resolve_dir(g.parse({('x ' + text)!r})[0].words[1], '/w', {strict})"
+                for text, strict in (("$D", True), ("~x", True), ("$D", False), ("a", True))
+            )
+        )
+        remedy = (
+            "This guard must read the target repository's push config to prove the push is not forced, and a "
+            "shell-expanded path cannot be resolved statically.\nRe-run it with a literal path (or from inside the "
+            "target repo) so the check can see the right repository."
+        )
+        self.assertEqual(
+            got,
+            [
+                "raised Blocked: cannot statically resolve the directory '$D'.\n" + remedy,
+                "raised Blocked: cannot statically resolve the directory '~x'.\n" + remedy,
+                repr("\0unresolved"),
+                repr("/w/a"),
+            ],
+        )
+
+
+class GitOptions(Direct):
+    """git's own options before its subcommand, with their values."""
+
+    def test_config_overrides(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git -ccore.hooksPath=/dev/null commit": HOOKS_PATH,
+                "git -c core.hooksPath=/dev/null commit": HOOKS_PATH,
+                "git -ccore.hooksPath": HOOKS_PATH,
+                "git -cx=y -c core.hooksPath=/dev/null commit": HOOKS_PATH,
+                "git -C /a -c core.hooksPath=x commit": HOOKS_PATH,
+                "git -p -c alias.x=y status": "'-c alias.x=...' defines an alias this guard cannot see through." + HOOKS,
+                "git --config-env=core.hooksPath=X commit": "'--config-env core.hooksPath=...' repoints the repository hooks." + HOOKS,
+                "git --config-env core.hooksPath=X commit": "'--config-env core.hooksPath=...' repoints the repository hooks." + HOOKS,
+                "git -c$K=x status": "'-c $K=x' computes its configuration key in the shell, so it cannot be verified." + HOOKS,
+                "git -c -C /a commit": None,
+                "git -cX": None,
+                "git -c": None,
+                "git --config-env": None,
+            },
+        )
+
+    def test_the_subcommand_comes_after_every_option_and_value(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "git -cuser.name=x commit --no-verify": NO_VERIFY,
+                "git -c user.name=x commit --no-verify": NO_VERIFY,
+                "git --config-env= commit --no-verify": NO_VERIFY,
+                "git -C /a commit --no-verify": NO_VERIFY,
+                "git -C=/a commit --no-verify": NO_VERIFY,
+                "git --git-dir=/a commit --no-verify": NO_VERIFY,
+                "git --git-dir /a commit --no-verify": NO_VERIFY,
+                "git --bare commit --no-verify": NO_VERIFY,
+                "git -C": None,
+                "git --git-dir": None,
+            },
+        )

@@ -339,7 +339,7 @@ class SessionFolders:
         """This session's scratchpad, when ``target`` lies in it."""
 
         root = claude_temp_root(self.environ)
-        if self.session_id is None or root is None:
+        if None in (self.session_id, root):
             return None
         resolved = target.resolve()
         if not boundary.is_inside(resolved, root):
@@ -832,7 +832,7 @@ def unreadable_constructs(
             # as a construct, so name the push whose destination it hides.
             texts = [word.text for word in words]
             verb, _ = boundary.git_command(texts, None)
-            if verb is not None and verb < len(texts) and texts[verb] in {"push", "send-pack"}:
+            if verb is not None and texts[verb : verb + 1] in (["push"], ["send-pack"]):
                 add(f"`git {texts[verb]}` with an expansion on its line, whose destination the guard cannot place")
         if not own and boundary.mutation_directories(
             shlex.join(word.text for word in words), cwd, push_hosts=push_hosts
@@ -840,16 +840,16 @@ def unreadable_constructs(
             texts = [word.text for word in words]
             args = texts[1:]
             verb, _ = boundary.git_command(texts, None) if head == "git" else (None, None)
-            if verb is not None and verb < len(texts) and texts[verb] in {"push", "send-pack"}:
+            # git_command's verb is a word's index, or len(texts) with none.
+            named = texts[verb : verb + 1] if verb is not None else []
+            if named in (["push"], ["send-pack"]):
                 add(
                     f"`git {texts[verb]}` to a repository the guard cannot place "
                     f"(only a URL on a host worktree.pushHosts lists, {listed(push_hosts)}, "
                     "or this repository itself, is placed)"
                 )
             elif (
-                verb is not None
-                and verb < len(texts)
-                and texts[verb] in {"remote", "config", "fetch", "pull"}
+                named in (["remote"], ["config"], ["fetch"], ["pull"])
                 and boundary.git_remote_url_writes(texts[verb], texts[verb + 1 :]) not in (None, ([], [], []))
             ):
                 add(
@@ -857,7 +857,7 @@ def unreadable_constructs(
                     "that the guard cannot place (only a URL on a host worktree.pushHosts lists, "
                     f"{listed(push_hosts)}, or this repository itself)"
                 )
-            elif verb is not None and verb < len(texts):
+            elif named:
                 # An alias, a verb git does not list, or a form of a known
                 # verb the guard does not place (`config core.fsmonitor`).
                 add(f"`git {shown(texts[verb])}`, a git command or option whose writes the guard does not read")
@@ -1275,8 +1275,11 @@ def in_fence(target: Path, fence: Path) -> bool:
     if boundary.is_inside(resolved, fence):
         return True
     anchor, rest = fence, []
-    # The fence is resolved, so the walk ends at the root, which exists.
-    while not os.path.lexists(anchor):
+    # The fence is resolved, so the walk ends at the root, which exists:
+    # one step at most for each part of it.
+    for _part in fence.parts:
+        if os.path.lexists(anchor):
+            break
         rest.insert(0, anchor.name.casefold())
         anchor = anchor.parent
     for ancestor in (resolved, *resolved.parents):

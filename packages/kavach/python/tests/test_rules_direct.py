@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import json
 import os
 import shutil
 import subprocess
@@ -497,3 +498,167 @@ class CaseFoldPathCollision(unittest.TestCase):
             "filesystem (macOS APFS) this Write overwrites README. Name the file so it differs by more "
             "than case: key per-item files by index or a numeric id, not by a case-sensitive id.",
         )
+
+
+def completed(returncode: int, stdout: str, seen: list) -> Any:
+    def run(argv: list, **options: Any) -> Any:
+        seen.append((argv, options))
+        return subprocess.CompletedProcess(argv, returncode, stdout, "")
+
+    return run
+
+
+class SyncBaseOnOrigin(unittest.TestCase):
+    def find(self, base: Any, returncode: int = 0, top: str | None = "/top") -> tuple:
+        seen: list = []
+        with mock.patch.object(rules.subprocess, "run", completed(returncode, "", seen)), mock.patch.object(
+            rules, "git_toplevel", lambda cwd: top
+        ):
+            return rules.sync_base_on_origin(rules.Call(rules.SYNC_TOOL, {"base": base}, "/w")), seen
+
+    def test_no_base(self) -> None:
+        for base in (None, ""):
+            with self.subTest(base=base):
+                found, seen = self.find(base)
+                self.assertTrue((found or "").startswith("the sync-with-base-branch tool with no `base` merges"))
+                self.assertEqual(seen, [])
+        self.assertEqual(self.find(5), (None, []))
+
+    def test_a_base_origin_knows_passes(self) -> None:
+        self.assertEqual(
+            self.find("origin/x"),
+            (
+                None,
+                [
+                    (
+                        ["git", "-C", "/w", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/x"],
+                        {"capture_output": True, "text": True, "timeout": 5},
+                    )
+                ],
+            ),
+        )
+
+    def test_any_other_status_names_the_missing_ref_inside_a_checkout(self) -> None:
+        for returncode in (1, -9):
+            with self.subTest(returncode=returncode):
+                self.assertEqual(
+                    self.find("x", returncode)[0],
+                    '`base: "x"` names no branch this checkout knows on origin (no refs/remotes/origin/x), so the '
+                    "sync would fail at fetch. " + rules.SYNC_WAY_OUT,
+                )
+        self.assertIsNone(self.find("x", 1, top=None)[0])
+
+
+class MainCheckout(unittest.TestCase):
+    def test_the_folder_above_the_common_git_folder(self) -> None:
+        for returncode, stdout, expected in (
+            (0, "/r/.git\n", "/r"),
+            (0, "\n", None),
+            (1, "/r/.git\n", None),
+            (-9, "/r/.git\n", None),
+        ):
+            seen: list = []
+            with self.subTest(returncode=returncode, stdout=stdout), mock.patch.object(
+                rules.subprocess, "run", completed(returncode, stdout, seen)
+            ):
+                self.assertEqual(rules.main_checkout("/t"), expected)
+                self.assertEqual(
+                    seen,
+                    [
+                        (
+                            ["git", "-C", "/t", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            {"capture_output": True, "text": True, "timeout": 5},
+                        )
+                    ],
+                )
+
+
+class WorkflowNameInWorktree(unittest.TestCase):
+    def setUp(self) -> None:
+        self.work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.work)
+        self.top, self.main = os.path.join(self.work, "top"), os.path.join(self.work, "main")
+        for folder, files in ((self.top, {"x.js": "a", "x.mjs": "b", "y.js": "c"}), (self.main, {"x.js": "a"})):
+            os.makedirs(os.path.join(folder, ".claude", "workflows"))
+            for name, text in files.items():
+                Path(folder, ".claude", "workflows", name).write_text(text, encoding="utf-8")
+        Path(self.top, ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+
+    def find(self, name: Any, main: str | None) -> str | None:
+        with mock.patch.object(rules, "git_toplevel", lambda cwd: self.top), mock.patch.object(
+            rules, "main_checkout", lambda top: main
+        ):
+            return rules.workflow_name_in_worktree(rules.Call("Workflow", {"name": name}, self.top))
+
+    def test_the_files_of_a_name(self) -> None:
+        self.assertEqual(
+            rules.workflow_files(self.top, "x"), {"x.js": b"a", "x.mjs": b"b"}
+        )
+        self.assertEqual(rules.workflow_files(self.top, "y"), {"y.js": b"c"})
+
+    def test_the_worktree_s_first_script_is_named(self) -> None:
+        script = os.path.join(self.top, ".claude", "workflows", "x.js")
+        self.assertEqual(
+            self.find("x", self.main),
+            f'`Workflow({{name: "x"}})` runs the main checkout\'s copy in {self.main}, and this worktree\'s '
+            "differs (or the main checkout has none), so the branch's edits are ignored. Pass "
+            f'`scriptPath: "{script}"` with the same args.',
+        )
+
+    def test_no_main_checkout_or_this_one(self) -> None:
+        self.assertIsNone(self.find("x", None))
+        self.assertIsNone(self.find("x", self.top))
+
+    def test_a_name_that_is_not_text_reads_no_checkout(self) -> None:
+        def unread(cwd: str) -> None:
+            raise AssertionError(cwd)
+
+        with mock.patch.object(rules, "git_toplevel", unread):
+            for name in (5, None, ""):
+                self.assertIsNone(rules.workflow_name_in_worktree(rules.Call("Workflow", {"name": name}, "/w")))
+
+
+class Judge(unittest.TestCase):
+    def judge(self, settings: Any) -> tuple:
+        def broken(call: Any) -> None:
+            raise ValueError("broken")
+
+        fires: list = []
+        detectors = (rules.Rule("a", ("T",), broken), rules.Rule("b", ("T",), lambda call: "found"))
+        with mock.patch.object(rules, "RULES", detectors):
+            return rules.judge(rules.Call("T", {}, "/"), settings, lambda *fire: fires.append(fire)), fires
+
+    def test_a_warning_rule_s_error_allows_and_the_next_rule_still_runs(self) -> None:
+        outcome, fires = self.judge(None)
+        self.assertEqual(outcome.refusals, [])
+        self.assertEqual(outcome.warnings, [rules.Fire("b", "warn", "found")])
+        self.assertEqual(
+            fires,
+            [
+                ("a", "warn", "the a check failed (ValueError), so it did not judge this call; the call was allowed."),
+                ("b", "warn", "found"),
+            ],
+        )
+
+    def test_only_refuse_refuses(self) -> None:
+        from kavach.config import RuleMode
+
+        outcome, _ = self.judge(mock.Mock(rules={"a": RuleMode("other"), "b": RuleMode("other")}))
+        self.assertEqual(outcome.warnings, [rules.Fire("b", "other", "found")])
+        outcome, _ = self.judge(mock.Mock(rules={"b": RuleMode("refuse", "2026-12-01")}))
+        self.assertEqual(outcome.refusals, [rules.Fire("b", "refuse", "found", "2026-12-01")])
+        with self.assertRaises(ValueError):
+            self.judge(mock.Mock(rules={"a": RuleMode("refuse")}))
+
+    def test_the_tool_guard_s_matcher_names_every_tool_but_bash(self) -> None:
+        self.assertEqual(
+            rules.TOOL_MATCHER, "Write|Edit|MultiEdit|RemoteTrigger|mcp__ccd_host__sync_with_base_branch|Workflow"
+        )
+
+
+class ReadCall(unittest.TestCase):
+    def test_a_folder_that_is_not_absolute_text_is_the_process_s(self) -> None:
+        for cwd, expected in ((5, os.getcwd()), ("x", os.getcwd()), ("/x", "/x")):
+            with self.subTest(cwd=cwd):
+                call = rules.read_call(f'{{"tool_name": "Bash", "tool_input": {{}}, "cwd": {json.dumps(cwd)}}}')
+                self.assertEqual(call.cwd if call else None, expected)

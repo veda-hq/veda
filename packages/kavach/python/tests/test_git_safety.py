@@ -63,9 +63,11 @@ def expansions(command):
     return [tuple(vars(e).values()) for e in g.analyse(command, "/", read_config=False)[1]]
 
 def with_env(env, run):
-    # run() with these variables added to the environment, then put back.
+    # run() with git's variables only as given, then the environment put back.
     import os
     saved = dict(os.environ)
+    for key in [key for key in os.environ if key.startswith("GIT_")]:
+        del os.environ[key]
     os.environ.update(dict(env or ()))
     try:
         return run()
@@ -1511,5 +1513,290 @@ class CommandKinds(Direct):
                 'gh pr create --body "a`b`"': [("gh pr create", "--body", "backticks", "`b`", True)],
                 'ls pr create --body "a`b`"': [],
                 'cat pr create --body "a`b`"': [],
+            },
+        )
+
+
+HOOK = (("GIT_DIR", "/h"),)
+INJECTS = "'GIT_DIR' injects git configuration or repository selection through the environment, which this guard cannot verify." + HOOKS
+SPLITS = "env -S splits a string into a command that cannot be verified"
+
+
+def unknown(option: str) -> str:
+    return f"'{option}' is an option this guard does not know, so the command it runs cannot be verified"
+
+
+class WrittenOperands(Direct):
+    """cp, ln and install write only their destination: `-t DIR`, or the
+    last operand that is no option."""
+
+    def test_the_target_directory(self) -> None:
+        on = "'cp' on '.git/hooks' can disable the repository hooks." + HOOKS
+        self.returns(
+            "refused",
+            {
+                "cp -t .git/hooks x": on,
+                "cp x -t .git/hooks y": on,
+                "cp a b -t .git/hooks c": on,
+                "cp --target-directory .git/hooks x": on,
+                "cp -t out .git/config": None,
+                "cp --target-directory=out .git/config": None,
+                "cp .git/config -t out y": None,
+                # With nothing after it, -t is no target.
+                "cp -t": None,
+                "cp .git/config -t": "'cp' on '.git/config' can disable the repository hooks." + HOOKS,
+                "cp a b .git/config -t": "'cp' on '.git/config' can disable the repository hooks." + HOOKS,
+            },
+        )
+
+    def test_the_last_operand(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "cp .git/config a b": None,
+                "cp a .git/config b": None,
+                "cp .git/config b": None,
+                "cp -r a .git/hooks": "'cp' on '.git/hooks' can disable the repository hooks." + HOOKS,
+                "cp -r": None,
+                "install -m 755 x .git/hooks/pre-push": "'install' on '.git/hooks/pre-push' can disable the repository hooks." + HOOKS,
+                # A computed operand may be the destination: all are judged.
+                "cp x $Y .git/config": "'cp' on '.git/config' can disable the repository hooks." + HOOKS,
+            },
+        )
+
+
+class Wrappers(Direct):
+    """``skip_wrapper`` reads a wrapper's own options to find the command
+    it runs."""
+
+    def test_env_assignments_and_env_dash(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "env - git push --force": FORCE,
+                "env FOO=1 BAR=2 git push --force": FORCE,
+                "env 'GIT_DIR=x' git status": INJECTS,
+                "env 'FOO=1' 'GIT_DIR=x' git status": INJECTS,
+                "env GIT_DIR=$X git status": INJECTS,
+                "env $X=1 git status": "'$X=1'" + COMPUTED,
+                "env =x git status": None,
+                "env + git push --force": None,
+                "env - -S x": SPLITS,
+                # Only env reads them so.
+                "nice - git push --force": None,
+                "doas - git push --force": None,
+                "nice 'GIT_DIR=x' git status": None,
+                "doas 'GIT_DIR=x' git status": None,
+            },
+        )
+
+    def test_options_and_their_values(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "nice -n 5 git push --force": FORCE,
+                "nice -n5 git push --force": FORCE,
+                "nice -5 git push --force": FORCE,
+                "nice -- git push --force": FORCE,
+                "env --chdir /a git push --force": FORCE,
+                "env --chdir=/a git push --force": FORCE,
+                "timeout 5 git push --force": FORCE,
+                "timeout -k 1 5 git push --force": FORCE,
+                "timeout -s KILL 5 git push --force": FORCE,
+                "caffeinate -t 60 git push --force": FORCE,
+                "time -p git push --force": FORCE,
+                "stdbuf -oL git push --force": FORCE,
+                "exec -a x git push --force": FORCE,
+                "command -v git push --force": FORCE,
+                "if git push --force": FORCE,
+                "sudo -C 3 git push --force": FORCE,
+                "doas -C /a git push --force": FORCE,
+                "sudo -u root git push --force": FORCE,
+                "env --chdir": None,
+                "env -u": None,
+                "timeout": None,
+                "env -C /a -C b git status": None,
+                "env -uXY git status": None,
+            },
+        )
+
+    def test_an_option_after_another_is_read_too(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "env --chdir /a -S x": SPLITS,
+                "env --null -S x": SPLITS,
+                "env -C /a -S x": SPLITS,
+                "env -S 'git push --force'": SPLITS,
+                "env --split-string='x'": SPLITS,
+                "nice -5 --frob git status": unknown("nice --frob"),
+                # After `--` comes the command.
+                "env -- -S x": None,
+            },
+        )
+
+    def test_an_unknown_option_before_git_is_refused(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "sudo -5 git push --force": unknown("sudo -5"),
+                "env -5 git push --force": unknown("env -5"),
+                "nice -+ git push --force": unknown("nice -+"),
+                "nice -! git push --force": unknown("nice -!"),
+                "env --frob git status": unknown("env --frob"),
+                "env -X git status": unknown("env -X"),
+                "env -X --no-verify": unknown("env -X"),
+                "env -ab git status": unknown("env -ab"),
+                "env --frob ls": None,
+            },
+        )
+
+    def test_the_hook_selectors_env_drops(self) -> None:
+        self.returns(
+            "refused",
+            {
+                ("env -u GIT_DIR bash -c 'git status'", HOOK): LOST,
+                ("env -uGIT_DIR bash -c 'git status'", HOOK): LOST,
+                ("env -vuGIT_DIR bash -c 'git status'", HOOK): LOST,
+                ("env --unset=GIT_DIR bash -c 'git status'", HOOK): LOST,
+                ("env -u $X bash -c 'git status'", HOOK): LOST,
+                ("env - bash -c 'git status'", HOOK): LOST,
+                ("env -i bash -c 'git status'", HOOK): LOST,
+                ("env -iu GIT_DIR bash -c 'git status'", HOOK): LOST,
+                ("env --ignore-environment bash -c 'git status'", HOOK): LOST,
+                ("env -u GIT_DIR ls git", HOOK): LOST,
+                ("env -u GIT_DIR $X", HOOK): LOST,
+                ("env -vuX GIT_DIR bash -c 'git status'", HOOK): None,
+                ("env -vu GIT_DIR ls", HOOK): None,
+                ("env -Xi $X", HOOK): None,
+                ("env --null bash -c 'git status'", HOOK): None,
+                ("env --debug bash -c 'git status'", HOOK): None,
+                ("env -v bash -c 'git status'", HOOK): None,
+                ("env -0 bash -c 'git status'", HOOK): None,
+                ("env -C GIT_DIR bash -c 'git status'", HOOK): None,
+                ("env ls git", HOOK): None,
+                ("env -u GIT_DIR", HOOK): None,
+                # git itself is refused where its configuration is read.
+                ("env -u GIT_DIR git status", HOOK): None,
+                ("env -u GIT_DIR git $X", HOOK): None,
+                # sudo's and doas's -u name a user, and their -i is no env -i.
+                ("sudo -u GIT_DIR bash -c 'git status'", HOOK): None,
+                ("doas -u GIT_DIR bash -c 'git status'", HOOK): None,
+                ("sudo -u root bash -c 'git status'", HOOK): None,
+                ("sudo -i bash -c 'git status'", HOOK): None,
+                ("caffeinate -i bash -c 'git status'", HOOK): None,
+            },
+        )
+
+    def test_env_dash_c_moves_the_push(self) -> None:
+        cases = {
+            "env -C $D git push origin main": "cannot statically resolve the directory this push runs in.",
+            "env -u $D -C $D git push origin main": "cannot statically resolve the directory this push runs in.",
+            "sudo -C $D git push origin main": "the push configuration this push would follow could not be read.",
+            "doas -C $D git push origin main": "the push configuration this push would follow could not be read.",
+        }
+        got = self.run_snippets(
+            *(f"result = g.check({case!r}, __import__('os').getcwd(), read_config=True).splitlines()[0]" for case in cases)
+        )
+        self.assertEqual(got, [repr(value) for value in cases.values()])
+
+
+class SetOptions(Direct):
+    def test_allexport_on_and_off(self) -> None:
+        on, off = ("/w", [], True, []), ("/w", [], False, [])
+        self.returns(
+            "scoped",
+            {
+                "set -a": on,
+                "set +a": off,
+                "set -a ; set +a": off,
+                "set -e -a": on,
+                "set $X": on,
+                "set -o allexport": on,
+                "set -eo allexport": on,
+                "set -o $X": on,
+                "set +o allexport": off,
+                "set -a +o allexport": off,
+                "set -a -o pipefail": on,
+                "set -o pipefail -a": on,
+                "set -o pipefail": off,
+                "set -o a": off,
+                "set -o": off,
+                # Options end at `--`, `-` or an operand.
+                "set -- -a": off,
+                "set - -a": off,
+                "set x -a": off,
+            },
+        )
+
+
+class Injection(Direct):
+    def test_an_injected_variable_is_refused_before_git_or_a_computed_command(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "GIT_DIR=x git": INJECTS,
+                "GIT_DIR=x /usr/bin/git status": INJECTS,
+                "GIT_DIR=x $X": INJECTS,
+                "GIT_DIR=x ls git": None,
+                "GIT_DIR=x ls $X": None,
+                "GIT_DIR=x cat": None,
+            },
+        )
+
+
+class ShellOptions(Direct):
+    """``shell`` reads a shell's options up to its first operand."""
+
+    def test_dash_c_makes_the_operand_the_program(self) -> None:
+        self.returns(
+            "refused",
+            {
+                "bash -c 'git push --force'": FORCE,
+                "bash -ec 'git push --force'": FORCE,
+                "bash -s -c 'git push --force'": FORCE,
+                "bash -c -- 'git push --force'": FORCE,
+                "bash -o pipefail -c 'git push --force'": FORCE,
+                "bash +o pipefail -c 'git push --force'": FORCE,
+                "bash -O extglob -c 'git push --force'": FORCE,
+                "bash --rcfile x -c 'git push --force'": FORCE,
+                "bash --init-file x -c 'git push --force'": FORCE,
+                "bash --norc -c 'git push --force'": FORCE,
+                LONG + " ; bash " + "-x " * 300 + "-c 'git push --force'": FORCE,
+                "bash +c 'git push --force'": None,
+                "bash -- -c 'git push --force'": None,
+                "bash -c": None,
+                "bash -o": None,
+                "bash x": None,
+                "bash -s": None,
+            },
+        )
+
+    def test_stdin_is_the_program_without_an_operand_or_with_dash_s(self) -> None:
+        program = "echo 'git push --force' | "
+        self.returns(
+            "refused",
+            {
+                program + "bash": FORCE,
+                program + "bash -s": FORCE,
+                program + "bash -x": FORCE,
+                program + "bash +s": FORCE,
+                program + "bash -s x": FORCE,
+                program + "bash +s x": None,
+                program + "bash -c ls": None,
+                program + "bash -- x": None,
+            },
+        )
+
+    def test_a_computed_option_before_git_is_refused(self) -> None:
+        computed = "a shell whose options are computed at run time cannot be verified"
+        self.returns(
+            "refused",
+            {
+                "bash $X -c 'git push --force'": computed,
+                "bash $X git": computed,
+                "bash $X ls": None,
+                "bash $X": None,
+                "bash $(echo git) x": None,
             },
         )

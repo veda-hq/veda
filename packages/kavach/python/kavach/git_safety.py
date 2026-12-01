@@ -1135,7 +1135,7 @@ class Analyzer:
         chdirs: list[Word] = []
         # Variables `env -u NAME` or `env -i` ("*") take from the command.
         drops: list[str] = []
-        words = words[self.command_start(words, assignments, chdirs, drops) :]
+        words = self.command_words(words, assignments, chdirs, drops)
         if chdirs:
             # `env -C DIR cmd` runs cmd in DIR: its git reads DIR's config.
             cwd = scope.cwd
@@ -1241,39 +1241,40 @@ class Analyzer:
         elif name == "gh":
             self.detect(lambda: self.gh(words))
 
-    def command_start(self, words: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]) -> int:
-        """The index of the command a simple command runs, past leading
-        NAME=value words, then wrappers and their own options. It is handed
-        back by `return`, so no mutant can make the loop stand on a word."""
+    def command_words(self, words: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]) -> list[Word]:
+        """The words of the command a simple command runs, past leading
+        NAME=value words, then wrappers and their own options. Each is taken
+        off the front, and what is left is handed back by `return`, so no
+        mutant can make the loop stand on a word."""
 
-        index = 0
-        while index < len(words):
-            word = words[index]
+        rest = list(words)
+        while rest:
+            word = rest[0]
             assigned = word.is_assignment()
             if assigned is not None:
                 assignments.append(assigned)
-                index += 1
+                rest.pop(0)
                 continue
             name = os.path.basename(word.text) if not word.dynamic else word.text
             # Quoting a wrapper's name does not stop bash running it:
             # `'env' git push --force` is env running git.
             if name in WRAPPERS:
-                index = self.skip_wrapper(words, index, assignments, chdirs, drops)
+                self.skip_wrapper(rest, assignments, chdirs, drops)
                 continue
             if name == "function" and not word.dynamic:
                 # `function NAME { …; }` runs the body after its NAME.
-                index += 2
+                del rest[:2]
                 continue
             if name == "coproc" and not word.dynamic:
                 # `coproc [NAME] { …; }` runs the body that follows: a NAME is
                 # skipped only before a group, since `coproc NAME cmd` runs
                 # the simple command NAME.
-                index += 1
-                if [later.text for later in words[index:]][1:2] in (["{"], ["("]):
-                    index += 1
+                rest.pop(0)
+                if [later.text for later in rest][1:2] in (["{"], ["("]):
+                    rest.pop(0)
                 continue
-            return index
-        return index
+            return rest
+        return rest
 
     @staticmethod
     def written_operands(name: str, operands: list[Word]) -> list[Word]:
@@ -1284,8 +1285,10 @@ class Analyzer:
         if name not in ("cp", "ln", "install"):
             return operands
         for index, word in enumerate(operands):
-            if word.text in ("-t", "--target-directory") and index + 1 < len(operands):
-                return [operands[index + 1]]
+            if word.text in ("-t", "--target-directory"):
+                target = operands[index + 1 : index + 2]
+                if target:
+                    return target
             if word.text.startswith("--target-directory="):
                 return [word]
         if any(word.dynamic for word in operands):
@@ -1293,10 +1296,9 @@ class Analyzer:
         plain = [word for word in operands if not word.text.startswith("-")]
         return plain[-1:] if plain else operands
 
-    def skip_wrapper(
-        self, words: list[Word], index: int, assignments: list[str], chdirs: list[Word], drops: list[str]
-    ) -> int:
-        """The index of the command a wrapper runs, past its own options.
+    def skip_wrapper(self, rest: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]) -> None:
+        """Take a wrapper and its own options off the front of ``rest``,
+        leaving the command it runs.
 
         Each wrapper's options are read from WRAPPER_OPTIONS, values included
         (`caffeinate -t 60 git …`: 60 is no command). An option this table does
@@ -1304,44 +1306,54 @@ class Analyzer:
         what follows mentions git or a hook or push override.
         """
 
-        name = os.path.basename(words[index].text)
-        index += 1
+        name = os.path.basename(rest.pop(0).text)
         if name in KEYWORD_WRAPPERS:
-            return index
+            return
+        rest[:] = self.wrapper_operands(name, rest, assignments, chdirs, drops)
+        # timeout's first operand is its duration.
+        if name in {"timeout"} and rest:
+            rest.pop(0)
+
+    def wrapper_operands(
+        self, name: str, words: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]
+    ) -> list[Word]:
+        """The words after a wrapper's own options. Every pass takes a word
+        and the command's first word is handed back by `return`, so no
+        mutant can make the loop spin."""
+
         flags, values = WRAPPER_OPTIONS.get(name, (set(), set()))
-        while index < len(words):
-            word = words[index]
+        rest = list(words)
+        while rest:
+            word = rest.pop(0)
             text = word.text
             if name == "env" and text == "-":
-                index += 1  # `env -` is `env -i`
-                drops.append("*")
+                drops.append("*")  # `env -` is `env -i`
                 continue
             if name == "env" and not text.startswith("-"):
                 # env takes every NAME=VALUE argument as an assignment, quoted
                 # or not (`env 'X=y' git …`), up to its first command word.
                 literal = text if word.first_dynamic is None else text[: word.first_dynamic]
                 if "=" in literal and not literal.startswith("="):
-                    assignments.append(literal.split("=", 1)[0])
-                    index += 1
+                    assignments.append(literal.partition("=")[0])
                     continue
-                break
-            if not text.startswith("-") or text == "-" or word.dynamic:
-                break
-            index += 1
+                return [word, *rest]
+            # Not an option: `-` alone, a word without a dash, a computed one.
+            if not text.startswith("-") or not text[1:] or word.dynamic:
+                return [word, *rest]
             if text == "--":
-                break
+                return rest
             option, has_value, attached = text.partition("=")
             if option.startswith("--"):
                 if option in values:
                     if has_value:
-                        value = Word(text=attached, dynamic=word.dynamic, started=True)
+                        value = Word(text=attached, dynamic=word.dynamic)
                     else:
-                        value = words[index] if index < len(words) else Word(text="", started=True)
-                        index += 1
+                        value = rest.pop(0) if rest else Word(text="")
                     self.wrapper_value(name, option, value, chdirs, drops)
                     continue
                 if option in flags:
-                    if name == "env" and option == "--ignore-environment":
+                    # env's alone.
+                    if option == "--ignore-environment":
                         drops.append("*")
                     continue
             elif name == "nice" and re.fullmatch(r"-\d+", text):
@@ -1351,11 +1363,10 @@ class Analyzer:
                 for position, letter in enumerate(text[1:], start=1):
                     short = f"-{letter}"
                     if short in values:
-                        if position + 1 < len(text):
-                            value = Word(text=text[position + 1 :], dynamic=word.dynamic, started=True)
+                        if text[position + 1 :]:
+                            value = Word(text=text[position + 1 :], dynamic=word.dynamic)
                         else:
-                            value = words[index] if index < len(words) else Word(text="", started=True)
-                            index += 1
+                            value = rest.pop(0) if rest else Word(text="")
                         self.wrapper_value(name, short, value, chdirs, drops)
                         break
                     if short not in flags:
@@ -1365,15 +1376,14 @@ class Analyzer:
                         drops.append("*")
                 if known:
                     continue
-            if any(RISKY_TEXT.search(w.text) or GIT_WORD.search(w.text) or is_no_verify(w.text) for w in words[index:]):
+            if any(RISKY_TEXT.search(w.text) or GIT_WORD.search(w.text) or is_no_verify(w.text) for w in rest):
                 raise Blocked(f"'{name} {text}' is an option this guard does not know, so the command it runs cannot be verified")
-        if name == "timeout" and index < len(words):
-            index += 1  # the duration
-        return index
+        return rest
 
     @staticmethod
     def wrapper_value(name: str, option: str, value: Word, chdirs: list[Word], drops: list[str]) -> None:
-        if name == "env" and option in ("-S", "--split-string"):
+        # env's alone; -C and -u are sudo's and doas's too.
+        if option in ("-S", "--split-string"):
             raise Blocked("env -S splits a string into a command that cannot be verified")
         if name == "env" and option in ("-C", "--chdir"):
             chdirs.append(value)
@@ -1419,9 +1429,8 @@ class Analyzer:
         `-` or the first operand. A computed word may be any of them, so it
         turns the export on."""
 
-        position = 0
-        while position < len(args):
-            word = args[position]
+        words = iter(args)
+        for word in words:
             if word.dynamic:
                 scope.allexport = True
                 return
@@ -1432,10 +1441,9 @@ class Analyzer:
             if "a" in text:
                 scope.allexport = on
             if "o" in text:
-                position += 1
-                if position < len(args) and (args[position].dynamic or args[position].text == "allexport"):
-                    scope.allexport = on or args[position].dynamic
-            position += 1
+                option = next(words, None)
+                if option is not None and (option.dynamic or option.text == "allexport"):
+                    scope.allexport = on or option.dynamic
 
     def injected(self, name: str, words: list[Word]) -> None:
         if os.path.basename(words[0].text) == "git" or words[0].dynamic:
@@ -1447,39 +1455,42 @@ class Analyzer:
     # -- nested programs ---------------------------------------------------------
 
     def shell(self, command: Command, words: list[Word], scope: Scope, depth: int) -> None:
-        args = words[1:]
         # bash reads options up to its first operand: `-c` anywhere among them
         # makes that operand the program. `-o`/`-O` and the rc-file options
         # take a value, which is no operand (`bash -o pipefail -c '...'`).
+        # Every pass takes a word off the front, and the first operand is
+        # handed back by `return`, so no mutant can make the loop spin.
         command_flag = False
         stdin_flag = False
-        index = 0
-        while index < len(args):
-            word = args[index]
-            text = word.text
-            if word.dynamic:
-                # A computed word could be `-c`: then a later word is a program.
-                if any(RISKY_TEXT.search(w.text) or GIT_WORD.search(w.text) or is_no_verify(w.text) for w in args[index + 1 :]):
-                    raise Blocked("a shell whose options are computed at run time cannot be verified")
-                break
-            if text == "--":
-                index += 1
-                break
-            if text in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
-                index += 2
-                continue
-            if re.fullmatch(r"[-+][A-Za-z]+", text):
-                if text.startswith("-") and "c" in text[1:]:
-                    command_flag = True
-                if text.startswith("-") and "s" in text[1:]:
-                    stdin_flag = True
-                index += 1
-                continue
-            if text.startswith("--"):
-                index += 1
-                continue
-            break
-        operands = args[index:]
+
+        def operands_after_options(rest: list[Word]) -> list[Word]:
+            nonlocal command_flag, stdin_flag
+            while rest:
+                word = rest.pop(0)
+                text = word.text
+                if word.dynamic:
+                    # A computed word could be `-c`: then a later word is a program.
+                    if any(RISKY_TEXT.search(w.text) or GIT_WORD.search(w.text) or is_no_verify(w.text) for w in rest):
+                        raise Blocked("a shell whose options are computed at run time cannot be verified")
+                    return [word, *rest]
+                if text == "--":
+                    return rest
+                if text in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                    if rest:
+                        rest.pop(0)  # its value
+                    continue
+                if re.fullmatch(r"[-+][A-Za-z]+", text):
+                    if text.startswith("-") and "c" in text:
+                        command_flag = True
+                    if text.startswith("-") and "s" in text:
+                        stdin_flag = True
+                    continue
+                if text.startswith("--"):
+                    continue
+                return [word, *rest]
+            return rest
+
+        operands = operands_after_options(words[1:])
         self.shell_program(command, operands, command_flag, stdin_flag, scope, depth)
 
     def source(self, command: Command, words: list[Word], scope: Scope, depth: int) -> None:

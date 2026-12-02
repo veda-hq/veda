@@ -1486,8 +1486,7 @@ def effective_segment(words: list[str]) -> tuple[list[str], bool, bool] | None:
         if name == "time":
             wrapped = True
             index += 1
-            while index < len(words):
-                option = words[index]
+            for option in words[index:]:
                 if option in {"-p", "--"}:
                     index += 1
                     continue
@@ -1498,21 +1497,19 @@ def effective_segment(words: list[str]) -> tuple[list[str], bool, bool] | None:
         if name == "nice":
             wrapped = True
             index += 1
-            while index < len(words):
-                option = words[index]
+            options = iter(words[index:])
+            for option in options:
                 if option == "--":
                     index += 1
                     break
                 if option in {"-n", "--adjustment"}:
-                    if (
-                        index + 1 >= len(words)
-                        or re.fullmatch(r"[+-]?\d+", words[index + 1]) is None
-                    ):
+                    adjustment = next(options, None)
+                    if adjustment is None or re.fullmatch(r"[+-]?\d+", adjustment) is None:
                         return None
                     index += 2
                     continue
                 if option.startswith("--adjustment="):
-                    if re.fullmatch(r"[+-]?\d+", option.split("=", 1)[1]) is None:
+                    if re.fullmatch(r"[+-]?\d+", option.partition("=")[2]) is None:
                         return None
                     index += 1
                     continue
@@ -1526,7 +1523,7 @@ def effective_segment(words: list[str]) -> tuple[list[str], bool, bool] | None:
         if name in {"builtin", "noglob"}:
             wrapped = True
             index += 1
-            if index < len(words) and words[index] == "--":
+            if index in range(len(words)) and words[index] == "--":
                 index += 1
             continue
         return words[index:], wrapped, lookup_modified
@@ -1534,23 +1531,31 @@ def effective_segment(words: list[str]) -> tuple[list[str], bool, bool] | None:
 
 
 def contains_nested_git_c(words: list[str]) -> bool:
-    return any(
-        os.path.basename(word) == "git" and "-C" in words[index + 1 :]
-        for index, word in enumerate(words[1:], start=1)
-    )
+    """Whether a `git` after the first word has a `-C` somewhere after it."""
+
+    _program, *arguments = words
+    # From the end: a `git` with a `-C` already seen is one.
+    c_seen = False
+    for word in reversed(arguments):
+        if word == "-C":
+            c_seen = True
+        elif c_seen and os.path.basename(word) == "git":
+            return True
+    return False
 
 
 def git_is_read_only(words: list[str]) -> bool:
+    _program, *arguments = words
     if any(
         word in {"-c", "--config-env"}
         or word.startswith("--config-env=")
-        for word in words[1:]
+        for word in arguments
     ):
         return False
     index, _target = git_command(words, None)
     if index is None:
         return False
-    if index >= len(words):
+    if index not in range(len(words)):
         return True
     verb = words[index]
     args = words[index + 1 :]
@@ -1582,14 +1587,11 @@ def git_is_read_only(words: list[str]) -> bool:
 def git_globals_are_inert(words: list[str], command_index: int) -> bool:
     """Only `-C` and the reviewed display switches come before the subcommand."""
 
-    index = 1
-    while index < command_index:
-        option = words[index]
+    options = iter(words[1:command_index])
+    for option in options:
         if option == "-C":
-            index += 2
-        elif option in {"--no-pager", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects"}:
-            index += 1
-        else:
+            next(options, None)  # its folder
+        elif option not in {"--no-pager", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects"}:
             return False
     return True
 
@@ -1628,19 +1630,19 @@ def git_config_is_read(args: list[str]) -> bool:
         return False
     reads = subcommand
     positionals = 0
-    index = 1 if subcommand else 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    # A `get` or `list` subcommand counts as a positional below, which
+    # changes nothing: `reads` already holds.
+    words = iter(args)
+    for word in words:
         name, equals, _value = word.partition("=")
         if word in GIT_CONFIG_READERS:
             reads = True
         elif word in GIT_CONFIG_READ_FLAGS:
             continue
         elif word in GIT_CONFIG_READ_VALUES:
-            if index >= len(args) or args[index].startswith("-"):
+            value = next(words, None)
+            if value is None or value.startswith("-"):
                 return False
-            index += 1
         elif word.startswith("--") and equals and name in GIT_CONFIG_READ_VALUES:
             continue
         elif word.startswith("-"):
@@ -1719,10 +1721,8 @@ def git_options_are_listed(
     the repository. Unknown options fail closed.
     """
 
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    for word in words:
         if word == "--":
             return True
         if word.startswith("--"):
@@ -1730,23 +1730,22 @@ def git_options_are_listed(
             if name in long and not equals or name in long_optional:
                 continue
             if name in long_values:
-                if not equals:
-                    if index >= len(args):
-                        return False
-                    index += 1
+                if not equals and next(words, None) is None:
+                    return False
                 continue
             return False
-        if not word.startswith("-") or word == "-":
+        # A word that is not an option reads nothing; `-` alone has no
+        # letters below, so it passes too.
+        if not word.startswith("-"):
             continue
         letters = word[1:]
         if letters.isdigit() and "C" in short_values:
             continue
         for position, letter in enumerate(letters):
             if letter in short_values:
-                if position == len(letters) - 1:
-                    if index >= len(args):
-                        return False
-                    index += 1
+                # The value is the rest of the word, or the next word.
+                if not letters[position + 1 :] and next(words, None) is None:
+                    return False
                 break
             if letter not in short:
                 return False
@@ -1828,34 +1827,34 @@ def git_inspection_outputs(words: list[str], command_index: int) -> list[str] | 
         "--stat-graph-width", "--max-age", "--min-age",
     }
     outputs: list[str] = []
-    index = command_index + 1
-    while index < len(words):
-        option = words[index]
+    verb, *rest = words[command_index:]
+    options = iter(rest)
+    for option in options:
         if option == "--":
             break
         if option == "--output" or option.startswith("--output="):
             if "=" in option:
                 value = shell_option_value(option)
             else:
-                index += 1
-                if index >= len(words):
+                value = next(options, None)
+                if value is None:
                     return None
-                value = words[index]
             if not value or value.startswith("-"):
                 return None
             outputs.append(value)
         elif option in flags:
             pass
         elif option in values or option in {"-n", "-L", "-S", "-G", "-O"}:
-            index += 1
-            if index >= len(words) or words[index].startswith("-"):
+            value = next(options, None)
+            if value is None or value.startswith("-"):
                 return None
-        elif "=" in option and option.split("=", 1)[0] in values | flags:
+        elif "=" in option and option.partition("=")[0] in values | flags:
             pass
-        elif option[:2] in {"-S", "-G"} and len(option) > 2 and words[command_index] in GIT_PICKAXE_VERBS:
+        elif option[:2] in {"-S", "-G"} and verb in GIT_PICKAXE_VERBS:
             # `-S<string>`, `-G<regex>`: git reads the rest of the word as
             # the pickaxe, whatever it spells (`-S--output=x` searches for
-            # that text), so nothing after the letter is an option.
+            # that text), so nothing after the letter is an option. A bare
+            # `-S` or `-G` took the next word above.
             pass
         elif re.fullmatch(r"-(?:[0-9]+|[purszabwiEFPmtRDWgMCB]+|[UMCBnl][0-9]+)", option):
             # Short switches, none naming a file: diff's (`-p`, `-R`, `-W`,
@@ -1865,7 +1864,6 @@ def git_inspection_outputs(words: list[str], command_index: int) -> list[str] | 
             pass
         elif option.startswith("-"):
             return None
-        index += 1
     return outputs
 
 
@@ -1879,26 +1877,26 @@ def git_output_options(words: list[str], command_index: int) -> list[str] | None
     closed. A pathspec after -- is data.
     """
     outputs: list[str] = []
-    index = command_index + 1
-    while index < len(words):
-        option = words[index]
+    _verb, *rest = words[command_index:]
+    options = iter(rest)
+    for option in options:
         if option == "--":
             break
         name, has_value, value = option.partition("=")
         if name == "--output":
             if not has_value:
-                index += 1
-                if index >= len(words):
+                following = next(options, None)
+                if following is None:
                     return None
-                value = words[index]
+                value = following
             else:
                 value = shell_option_value(option)
             if not value or value.startswith("-"):
                 return None
             outputs.append(value)
-        elif len(name) > 2 and "--output".startswith(name):
+        elif name.startswith("--o") and "--output".startswith(name):
+            # An abbreviation of `--output` (`--o` to `--outpu`).
             return None
-        index += 1
     return outputs
 
 

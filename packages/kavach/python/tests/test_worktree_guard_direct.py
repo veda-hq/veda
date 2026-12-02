@@ -532,3 +532,8 @@ class FenceWalk(Folder):
         fence.mkdir()
         # On a case-insensitive filesystem `A` is `a`; on another it is not there.
         self.assertEqual(wg.in_fence(self.work / "A" / "x", fence), (self.work / "A").exists())
+
+    def test_the_missing_parts_of_a_fence_are_read_in_order(self) -> None:
+        fence = self.work / "a" / "b" / "c"
+        self.assertTrue(wg.in_fence(self.work / "A" / "B" / "C" / "x", fence))
+        self.assertFalse(wg.in_fence(self.work / "B" / "A" / "C" / "x", fence))

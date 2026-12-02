@@ -768,6 +768,10 @@ TARGET_DIRECTORY_WRITERS = {
     ),
 }
 
+# The short options that take a value in BSD's (macOS's) install, from its
+# install(1). BSD's cp and ln have none.
+BSD_VALUED_OPTIONS = {"install": "BDfghlMmoT"}
+
 
 def writes_git_config(path: str) -> bool:
     """Whether a literal write target names git's config or hooks, as written or
@@ -1321,7 +1325,12 @@ class Analyzer:
         Past ``--`` both read every word as an operand: ``cp -- -t out
         .git/hooks`` copies into ``.git/hooks``. BSD's ``-S`` takes no value,
         so a ``--`` GNU reads as the suffix ends BSD's options all the same:
-        ``cp -S -- -t out .git/hooks``."""
+        ``cp -S -- -t out .git/hooks``.
+
+        BSD's install has options GNU's lacks or reads as flags, such as
+        ``-D``, that take a value. When one takes the target option as its
+        value, BSD reads on and writes the last word:
+        ``install -D -t out .git/hooks``."""
 
         if name not in TARGET_DIRECTORY_WRITERS:
             return operands
@@ -1355,7 +1364,16 @@ class Analyzer:
                 # lone `-` included, or at a `--` GNU took as a value, and
                 # reads every word after it as a file.
                 operand = any(not re.match("-(?!-\\Z).", earlier.text, re.S) for earlier in operands[:index])
-                return [given, *operands[-1:]] if operand else [given]
+                # BSD's install takes the target option as the value of a
+                # letter that ends the word before it (`-D -t`), or that comes
+                # before it in its own cluster (`-Dt`), and reads on.
+                valued = BSD_VALUED_OPTIONS.get(name, "")
+                taken = bool(valued) and (
+                    any(re.fullmatch(rf"-[^-{valued}]*[{valued}]", earlier.text) for earlier in operands[:index][-1:])
+                    # The cluster has no t before its target letter.
+                    or bool(re.search(rf"[{valued}]", word.text.partition("t")[0]))
+                )
+                return [given, *operands[-1:]] if operand or taken else [given]
         if any(word.dynamic for word in operands):
             return operands
         last = [word for word in operands if not word.text.startswith("-")][-1:]

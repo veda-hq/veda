@@ -1649,6 +1649,35 @@ class WrittenOperands(Direct):
             },
         )
 
+    def test_every_form_gnu_reads_as_the_target_directory(self) -> None:
+        def on(name: str) -> str:
+            return f"'{name}' on '.git/hooks' can disable the repository hooks." + HOOKS
+
+        self.returns(
+            "refused",
+            {
+                # The value attached, by the whole name or a prefix that names it.
+                "cp --target-directory=.git/hooks x": on("cp"),
+                "cp --target=.git/hooks x": on("cp"),
+                "cp --t=.git/hooks x": on("cp"),
+                "cp --t .git/hooks x": on("cp"),
+                "ln --target-directory=.git/hooks x": on("ln"),
+                "install --target-directory=.git/hooks x": on("install"),
+                # -t attached, or last in a cluster.
+                "cp -t.git/hooks x": on("cp"),
+                "cp -rt .git/hooks x": on("cp"),
+                "cp -rt.git/hooks x": on("cp"),
+                "ln -st .git/hooks x": on("ln"),
+                # No target directory: `--` and a name no prefix of it ends options;
+                # past -S (and install's -m) the cluster is a value.
+                "cp -- .git/config out": None,
+                "cp --tx=.git/hooks a": None,
+                "cp -St .git/hooks y": None,
+                "install -mt .git/hooks y": None,
+                "cp --target-directory= out": None,
+            },
+        )
+
     def test_the_last_operand(self) -> None:
         self.returns(
             "refused",

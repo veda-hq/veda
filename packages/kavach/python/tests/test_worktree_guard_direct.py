@@ -8,6 +8,7 @@ import contextlib
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -347,3 +348,187 @@ class UnreadableConstructs(unittest.TestCase):
             for command in ("aaa --version", "zzz --version"):
                 with self.subTest(command=command):
                     self.assertNotIn(moved, wg.unreadable_constructs(command, Path("/")))
+
+
+def unknown(head: str) -> str:
+    return f"`{head}`, a program whose writes the guard does not know"
+
+
+CHAIN = "a chain of commands (`;`, `&&` or `||`)"
+
+
+class WhatIsUnread(Folder):
+    """What `unreadable_constructs` names, command by command."""
+
+    def found(self, command: str) -> list[str]:
+        return wg.unreadable_constructs(command, Path("/"))
+
+    def test_claude_s_version_only_in_its_own_forms(self) -> None:
+        moved = "`claude` with a `BUN_` variable or `NODE_OPTIONS` set, which can load a program before it prints its version"
+        with mock.patch.dict(os.environ, {"BUN_OPTIONS": "x"}):
+            self.assertEqual(self.found("ls x"), [])
+            self.assertNotIn(moved, self.found("claude --version --x"))
+            self.assertEqual(self.found("claude --version; foo y"), [moved, unknown("foo"), CHAIN])
+
+    def test_each_command_of_a_line_is_read(self) -> None:
+        for command, expected in (
+            ("X=1; foo y", [unknown("foo"), CHAIN]),
+            ("python3 -c x; foo y", ["an inline python3 program (`python3 -c`)", unknown("foo"), CHAIN]),
+            ("foo curl x", [unknown("foo")]),
+            ("python3", []),
+            ("\nls", []),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.found(command), expected)
+
+    def test_curl_s_default_config_is_read_past_its_own_word(self) -> None:
+        rc = self.work / ".curlrc"
+        rc.write_text("output = x\n", encoding="utf-8")
+        default = "`curl` where a default config may set its output, or `SSLKEYLOGFILE` or `QLOGDIR` is set (`curl -q` first skips the config)"
+        with mock.patch.object(wg.boundary, "curl_default_configs", lambda: [str(rc)]):
+            self.assertIn(default, self.found("curl http://x"))
+            for command in ("curl -q http://x", "command curl -q http://x", "timeout 5 curl -q http://x"):
+                with self.subTest(command=command):
+                    self.assertNotIn(default, self.found(command))
+
+    def test_a_curl_config_names_only_its_own_command(self) -> None:
+        for head in ("foo", "bar"):
+            with self.subTest(head=head):
+                self.assertIn(unknown(head), self.found(f"curl -K cfg x; {head} y"))
+
+    def test_what_a_line_with_its_own_construct_names(self) -> None:
+        for command, expected in (
+            ("foo <<EOF\nx\nEOF", ["a heredoc (`<<`)"]),
+            ("git push origin x > out", ["an output redirection (`>` to out)"]),
+            ("zzz push $X", []),
+            ("aaa push $X", []),
+            ("git status $X", []),
+            # The verb third, past an option.
+            ("git -p push $X", ["`git push` with an expansion on its line, whose destination the guard cannot place"]),
+            ("git -C $X", []),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.found(command), expected)
+
+    def test_what_git_and_the_runners_leave_unread(self) -> None:
+        for command, expected in (
+            ("foo push x", [unknown("foo")]),
+            ("git -c a=b", [unknown("git")]),
+            (
+                "git -p remote add origin https://example.com/x",
+                [
+                    "`git remote` writing a push destination into the shared config that the guard cannot place "
+                    "(only a URL on a host worktree.pushHosts lists, `github.com`, or this repository itself)"
+                ],
+            ),
+            ("npx git", ["`npx` with `git` on its line, which the guard reads only when `git` is the command itself"]),
+            ("zzz pack --dir b", [unknown("zzz")]),
+            ("aaa pack --dir b", [unknown("aaa")]),
+            ("foo y", [unknown("foo")]),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.found(command), expected)
+
+    def test_items_are_joined_with_commas_and_a_last_and(self) -> None:
+        self.assertEqual(wg.joined(["a"]), "a")
+        self.assertEqual(wg.joined(["a", "b"]), "a and b")
+        self.assertEqual(wg.joined(["a", "b", "c"]), "a, b and c")
+
+
+class Refusals(Folder):
+    def test_a_file_tool_s_unread_path(self) -> None:
+        self.assertEqual(
+            wg.unresolved("Edit", {}, Path("/")),
+            f"{wg.UNRESOLVED}: the file path cannot be read as one place. Give the tool an absolute path inside this worktree.",
+        )
+        self.assertEqual(wg.not_owned("Edit", {}, Path("/"), None), f"{wg.NOT_OWNED}. The tool's file path cannot be read as one place.")
+        self.assertEqual(wg.not_owned("Edit", {}, Path("/"), []), f"{wg.NOT_OWNED}.")
+
+    def test_the_places_a_call_writes_at_most_three_named(self) -> None:
+        places = [Path(f"/p{n}") for n in range(5)]
+        for count, tail in ((3, "`/p0`, `/p1` and `/p2`"), (4, "`/p0`, `/p1`, `/p2` and 1 more"), (5, "`/p0`, `/p1`, `/p2` and 2 more")):
+            with self.subTest(count=count):
+                self.assertEqual(
+                    wg.not_owned("Edit", {}, Path("/"), places[:count]),
+                    f"{wg.NOT_OWNED}. The guard counts this call as writing {tail}.",
+                )
+
+    def test_the_folders_bash_runs_in(self) -> None:
+        with mock.patch.object(wg.boundary, "git_command", lambda words, cwd: (2, Path("/x"))):
+            self.assertEqual(wg.run_folders([(["git", "-C", "x"], Path("/w")), (["ls"], Path("/v"))]), {Path("/x"), Path("/v")})
+
+    def test_a_clone_whose_git_folder_cannot_be_found(self) -> None:
+        with mock.patch.object(wg, "git_dir_of", lambda root: None):
+            self.assertEqual(
+                refusal(lambda: wg.clone_fences(self.work, SimpleNamespace(protected_paths=()), {})),
+                (2, f"BLOCKED: cannot find the git folder of this session's checkout {self.work}\n"),
+            )
+
+
+class PushMarkers(Folder):
+    def test_a_marker_s_pid(self) -> None:
+        for pid, accepted in ((0, False), (1, False), (2, True), (2**53 - 1, True), (2**53, False)):
+            with self.subTest(pid=pid):
+                run = wg.parse_push_run(f'{{"pid": {pid}, "startIdentity": null}}')
+                self.assertEqual(run is not None, accepted)
+
+    def test_ps_answers_only_with_status_0(self) -> None:
+        for returncode, expected in ((0, "x"), (1, None), (-9, None)):
+            def run(argv: list, **options: Any) -> Any:
+                return subprocess.CompletedProcess(argv, returncode, " x \n", "")
+
+            with self.subTest(returncode=returncode), mock.patch.object(wg.subprocess, "run", run):
+                self.assertEqual(wg.ps_field(5, "stat", {}), expected)
+
+    def test_a_live_process_is_probed_with_signal_0(self) -> None:
+        sent: list = []
+        with mock.patch.object(wg.os, "kill", lambda pid, signal: sent.append((pid, signal))), mock.patch.object(
+            wg, "ps_field", lambda pid, field, environment: "S"
+        ):
+            self.assertTrue(wg.process_alive(5))
+        self.assertEqual(sent, [(5, 0)])
+
+    def test_a_push_whose_pid_started_at_another_time_is_gone(self) -> None:
+        for recorded, current, gone in (("a", "b", True), ("b", "a", True), ("a", "a", False)):
+            run = wg.PushRun(5, f"{wg.START_IDENTITY_FORMAT} {recorded}", None)
+            with self.subTest(recorded=recorded, current=current), mock.patch.object(
+                wg, "process_alive", lambda pid: True
+            ), mock.patch.object(wg, "start_identity_of", lambda pid: f"{wg.START_IDENTITY_FORMAT} {current}"):
+                self.assertIs(wg.push_is_gone(run), gone)
+
+    def test_a_marker_that_cannot_be_read_is_passed_over(self) -> None:
+        (self.work / "kavach-push-in-progress.1.json").mkdir()
+        (self.work / "kavach-push-in-progress.2.json").write_text('{"pid": 5, "startIdentity": null}', encoding="utf-8")
+        with mock.patch.object(wg, "git_dir_of", lambda root: self.work), mock.patch.object(wg, "push_is_gone", lambda run: False):
+            run = wg.live_push(self.work)
+        self.assertEqual(run.pid if run else None, 5)
+
+    def test_git_ignores_only_on_status_0(self) -> None:
+        for returncode, expected in ((0, True), (1, False), (-9, False)):
+            with self.subTest(returncode=returncode), mock.patch.object(
+                wg.boundary, "run_git_result", lambda *args: subprocess.CompletedProcess(args, returncode, "", "")
+            ):
+                self.assertIs(wg.git_ignores(self.work, self.work / "x"), expected)
+
+    def test_a_write_during_a_push_names_its_first_changed_file(self) -> None:
+        with mock.patch.object(wg, "live_push", lambda root: wg.PushRun(5, None, None)), mock.patch.object(
+            wg, "git_ignores", lambda root, target: False
+        ):
+            self.assertEqual(
+                refusal(lambda: wg.refuse_during_push("Edit", [self.work / "a", self.work / "b"], self.work)),
+                (
+                    2,
+                    "BLOCKED: this worktree's push (pid 5) is still running, and this edits a, which git does not "
+                    "ignore. Wait for the push to end, then retry. Read-only commands still run, and files git "
+                    "ignores can still be written with Edit or Write.\n",
+                ),
+            )
+            self.assertIn("this command may write in it", refusal(lambda: wg.refuse_during_push("Bash", [self.work], self.work))[1])
+
+
+class FenceWalk(Folder):
+    def test_a_fence_that_exists_is_matched_by_identity_only(self) -> None:
+        fence = self.work / "a"
+        fence.mkdir()
+        # On a case-insensitive filesystem `A` is `a`; on another it is not there.
+        self.assertEqual(wg.in_fence(self.work / "A" / "x", fence), (self.work / "A").exists())

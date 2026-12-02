@@ -5015,10 +5015,12 @@ def gh_api_is_read_only(args: list[str]) -> bool:
         return True
     if endpoint != "graphql":
         return False
-    query = [field for field in fields if field.startswith("query=")]
-    if len(query) != 1 or has_dynamic_markers(query[0]):
-        return False
-    text = query[0].split("=", 1)[1].lstrip()
+    match [field for field in fields if field.startswith("query=")]:
+        case [query]:
+            # Its markers are read with every field's below.
+            text = query.removeprefix("query=").lstrip()
+        case _:
+            return False
     return (
         (text.startswith("{") or text.startswith("query"))
         and "mutation" not in text
@@ -5059,16 +5061,13 @@ def shell_is_read_only(command: str, depth: int = 0) -> bool:
 def without_control_words(words: list[str]) -> list[str] | None:
     """``words`` past its leading unquoted control words and `!`."""
 
-    index = 0
-    while index < len(words):
-        word = words[index]
+    for index, word in enumerate(words):
         if word not in SHELL_CONTROL_WORDS and word != "!":
-            break
+            return words[index:]
         if not isinstance(word, ShellWord) or word.quote_start is not None:
             # `"do"` runs a program named do.
             return None
-        index += 1
-    return words[index:]
+    return []
 
 
 # A loop value substituted for `$name` must mean the same quoted or not: no
@@ -5083,7 +5082,7 @@ def update_bindings(words: list[str], bindings: dict[str, tuple[str, ...]]) -> N
     if not words:
         return
     if words[0] == "for" and for_header_is_read_only(words):
-        values = tuple(words[3:]) if len(words) > 3 else ()
+        values = tuple(words[3:])
         if values and all(
             not has_dynamic_markers(value) and LITERAL_VALUE.fullmatch(value)
             for value in values
@@ -5187,7 +5186,7 @@ def expansion_risk(word: str) -> str | None:
 
 # Parsers that judge options: an unknown word could be any of them, so these
 # take no expansion at all.
-NO_EXPANSION_COMMANDS = {"adb", "date", "env", "node", "nodejs"} | SHELL_INTERPRETERS
+NO_EXPANSION_COMMANDS = {"adb", "date", "env", "node", "nodejs", *SHELL_INTERPRETERS}
 # After a literal `--` these read every operand as a file or pathspec.
 OPERANDS_AFTER_DASHES = {"git", "rg", "sed", "sort"}
 # Parsers that know which of their words can be options and judge expansions
@@ -5234,29 +5233,26 @@ def expansions_are_inert(name: str, args: list[str]) -> bool:
 
     if name in NO_EXPANSION_COMMANDS:
         return not any(expansion_risk(word) for word in args)
-    operands = False
     for word in args:
-        if word == "--" and expansion_risk(word) is None and name in OPERANDS_AFTER_DASHES:
-            operands = True
-            continue
-        risk = expansion_risk(word)
-        if risk is None or operands:
-            continue
-        if risk == "split" and glob_keeps_its_prefix(word):
-            # `codex/*`: every word it expands to starts `codex/`.
-            continue
-        if risk == "split":
-            return False
-        if not isinstance(word, ShellWord) or not word or (
-            word[0] == "$" and not word.protected[0]
-        ):
-            return False
+        match expansion_risk(word):
+            case None:
+                if word == "--" and name in OPERANDS_AFTER_DASHES:
+                    # Every later word is an operand.
+                    return True
+            case "split":
+                # `codex/*`: every word it expands to starts `codex/`.
+                if not glob_keeps_its_prefix(word):
+                    return False
+            case _:
+                # Quoted, so a ShellWord whose every unprotected character
+                # is `$`: an unprotected first character starts an expansion.
+                if isinstance(word, ShellWord) and not word.protected[0]:
+                    return False
     return True
 
 
 def command_positionals(
     args: list[str],
-    *,
     value_options: set[str] | None = None,
     target_options: set[str] | None = None,
 ) -> tuple[list[str], str | None] | None:
@@ -5266,71 +5262,39 @@ def command_positionals(
     targets = target_options or set()
     positionals: list[str] = []
     target_directory: str | None = None
-    index = 0
-    options = True
-    while index < len(args):
-        item = args[index]
-        if options and item == "--":
-            options = False
-            index += 1
-            continue
-        matching_target = next(
-            (
-                option
-                for option in targets
-                if item == option
-                or item.startswith(f"{option}=")
-                or (
-                    option.startswith("-")
-                    and not option.startswith("--")
-                    and item.startswith(option)
-                    and item != option
-                )
-            ),
-            None,
-        )
-        if options and matching_target:
-            if item == matching_target:
-                if index + 1 >= len(args):
-                    return None
-                target_directory = args[index + 1]
-                index += 2
-            elif item.startswith(f"{matching_target}="):
-                target_directory = shell_option_value(item)
-                index += 1
-            else:
-                target_directory = shell_slice(item, len(matching_target))
-                index += 1
-            continue
-        matching_value = next(
-            (
-                option
-                for option in values
-                if item == option
-                or item.startswith(f"{option}=")
-                or (
-                    option.startswith("-")
-                    and not option.startswith("--")
-                    and item.startswith(option)
-                    and item != option
-                )
-            ),
-            None,
-        )
-        if options and matching_value:
-            if item == matching_value:
-                if index + 1 >= len(args):
-                    return None
-                index += 2
-            else:
-                index += 1
-            continue
-        if options and item.startswith("-"):
-            index += 1
-            continue
-        positionals.append(item)
-        index += 1
+    words = iter(args)
+    for item in words:
+        if item == "--":
+            positionals.extend(words)
+        elif item in targets:
+            target_directory = next(words, None)
+            if target_directory is None:
+                return None
+        elif item in values:
+            if next(words, None) is None:
+                return None
+        elif item.startswith("-"):
+            # Any other option word, a value option with its value attached
+            # (`--suffix=x`, `-Sx`) among them: every option here starts `-`.
+            attached = attached_target(item, targets)
+            if attached is not None:
+                target_directory = attached
+        else:
+            positionals.append(item)
     return positionals, target_directory
+
+
+def attached_target(item: str, targets: set[str]) -> str | None:
+    """The directory ``item`` names with one of ``targets`` attached:
+    `--target-directory=dir`, `-t=dir` or `-tdir`."""
+
+    name, equals, _value = item.partition("=")
+    for option in targets:
+        if equals and name == option:
+            return shell_option_value(item)
+        if not option.startswith("--") and item.startswith(option):
+            return shell_slice(item, len(option))
+    return None
 
 
 def option_words(args: list[str], value_options: set[str]) -> tuple[set[str], list[str]]:
@@ -5339,23 +5303,23 @@ def option_words(args: list[str], value_options: set[str]) -> tuple[set[str], li
 
     letters: set[str] = set()
     longs: list[str] = []
-    index = 0
-    while index < len(args):
-        item = args[index]
-        index += 1
+    words = iter(args)
+    for item in words:
         if item == "--":
             break
         if item.startswith("--"):
-            option = item.split("=", 1)[0]
+            option = item.partition("=")[0]
             longs.append(option)
             if option in value_options and "=" not in item:
-                index += 1
-        elif item.startswith("-") and len(item) > 1:
-            for position, letter in enumerate(item[1:]):
+                next(words, None)
+        elif item.startswith("-"):
+            flags = iter(item[1:])
+            for letter in flags:
                 letters.add(letter)
                 if f"-{letter}" in value_options:
-                    if position == len(item) - 2:
-                        index += 1
+                    # The rest of the word is the value, or the next word is.
+                    if next(flags, None) is None:
+                        next(words, None)
                     break
     return letters, longs
 
@@ -5378,7 +5342,7 @@ def link_location(raw: str, base: Path) -> Path | None:
     pure = PurePath(raw)
     if pure.name in {"", ".", ".."}:
         return NOT_AN_ENTRY
-    folder = resolve_shell_path(str(pure.parent), base, empty_is_current=True)
+    folder = resolve_shell_path(str(pure.parent), base)
     return None if folder is None else folder / pure.name
 
 
@@ -5397,16 +5361,17 @@ def link_modes(name: str, args: list[str]) -> set[str]:
         return set()
     letters, longs = option_words(args, LINK_VALUE_OPTIONS)
     modes: set[str] = set()
-    if name == "ln":
-        symbolic = "s" in letters or abbreviates(longs, "--symbolic")
-        modes.add("symbolic" if symbolic else "hard")
-        if "r" in letters or abbreviates(longs, "--relative"):
-            modes.add("relative")
-        return modes
-    if "s" in letters or abbreviates(longs, "--symbolic-link"):
-        modes.add("symbolic")
-    if "l" in letters or abbreviates(longs, "--link"):
-        modes.add("hard")
+    match name:
+        case "ln":
+            symbolic = "s" in letters or abbreviates(longs, "--symbolic")
+            modes.add("symbolic" if symbolic else "hard")
+            if "r" in letters or abbreviates(longs, "--relative"):
+                modes.add("relative")
+        case _:
+            if "s" in letters or abbreviates(longs, "--symbolic-link"):
+                modes.add("symbolic")
+            if "l" in letters or abbreviates(longs, "--link"):
+                modes.add("hard")
     return modes
 
 
@@ -5444,7 +5409,7 @@ def link_sources(
             if place is None or beside is None:
                 return None
             folders.append(place)
-            if beside != NOT_AN_ENTRY:
+            if beside not in {NOT_AN_ENTRY}:
                 folders.append(beside.parent)
     sources = positionals if target_directory is not None else positionals[:-1] or positionals
     targets: list[Path] = []
@@ -5490,20 +5455,24 @@ def relinked_locations(words: list[str], cwd: Path) -> list[Path] | None:
         sources = positionals
     if name != "ln":
         letters, longs = option_words(args, LINK_VALUE_OPTIONS)
-        keeps_links = name == "cp" and (
-            bool(link_modes(name, args))
-            or bool(letters & {"R", "r", "a", "P", "d"})
-            or any(
-                abbreviates(longs, full)
-                for full in ("--recursive", "--archive", "--no-dereference")
-            )
-        )
+        match name:
+            case "cp":
+                keeps_links = (
+                    bool(link_modes(name, args))
+                    or bool(letters & {"R", "r", "a", "P", "d"})
+                    or any(
+                        abbreviates(longs, full)
+                        for full in ("--recursive", "--archive", "--no-dereference")
+                    )
+                )
+            case _:
+                keeps_links = False
         if not keeps_links:
             for raw in sources:
                 place = link_location(raw, cwd)
                 if place is None:
                     return None
-                if place != NOT_AN_ENTRY and (place.is_symlink() or place.is_dir()):
+                if place not in {NOT_AN_ENTRY} and (place.is_symlink() or place.is_dir()):
                     break
             else:
                 return []
@@ -5520,7 +5489,7 @@ def relinked_locations(words: list[str], cwd: Path) -> list[Path] | None:
         place = link_location(raw, cwd)
         if place is None:
             return None
-        if place != NOT_AN_ENTRY:
+        if place not in {NOT_AN_ENTRY}:
             locations.append(place)
     return locations
 
@@ -5534,10 +5503,11 @@ def goes_through(words: list[str], cwd: Path, relinked: list[Path]) -> bool:
         if word.startswith("-") and "=" in word:
             candidates.append(word.split("=", 1)[1])
         for candidate in candidates:
-            parts = PurePath(candidate).parts
-            for end in range(1, len(parts) + 1):
-                place = link_location(str(PurePath(*parts[:end])), cwd)
-                if place is not None and place != NOT_AN_ENTRY and place in relinked:
+            prefix = PurePath()
+            for part in PurePath(candidate).parts:
+                prefix = prefix / part
+                place = link_location(str(prefix), cwd)
+                if place is not None and place not in {NOT_AN_ENTRY} and place in relinked:
                     return True
     return False
 

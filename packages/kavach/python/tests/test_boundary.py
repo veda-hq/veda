@@ -6978,7 +6978,6 @@ class AwkProgramAndGhTest(CompilesCleanly):
             with self.subTest(api=args):
                 self.assertIs(MODULE.gh_api_is_read_only(args), read_only)
 
-
     def test_awk_tokens_after_operands(self) -> None:
         for program, read_only in (
             ('"a" / 2', True),
@@ -6999,6 +6998,443 @@ class AwkProgramAndGhTest(CompilesCleanly):
             with self.subTest(program=program):
                 self.assertIs(MODULE.awk_program_is_read_only(program), read_only)
         self.assertIs(MODULE.gh_api_is_read_only(["-f", "query=query x", "graphql"]), True)
+
+
+class ShellBindingsAndPositionalsTest(CompilesCleanly):
+    @staticmethod
+    def words(text: str) -> list[str]:
+        segments = MODULE.split_commands(text)
+        assert segments is not None
+        return segments[0]
+
+    def test_gh_api_graphql(self) -> None:
+        def quoted(text: str) -> str:
+            # Quoted braces are no brace expansion.
+            return self.words(f"x '{text}'")[1]
+
+        for args, read_only in (
+            (["-H", "x"], False),
+            (["a", "-f", "query=query viewer"], False),
+            (["zzz", "-f", "query=query viewer"], False),
+            (["graphql", "-f", "query=query viewer"], True),
+            (["graphql", "-f", quoted("query={ viewer }")], True),
+            (["graphql", "-f", quoted("query=  { viewer }")], True),
+            (["graphql", "-f", quoted("query={ viewer }"), "-f", "n=1"], True),
+            (["graphql", "-f", "query=viewer"], False),
+            (["graphql", "-f", quoted("query={ viewer }=mutation")], False),
+            (["graphql", "-f", quoted("query={ subscription }")], False),
+            (["graphql", "-f", "query=query viewer", "-f", "1=2"], False),
+            (["graphql", "-f", "query=query viewer", "-f", "n=$x"], False),
+            (["graphql", "-f", "query=query viewer($x)"], False),
+            (["graphql", "-f", "n=1"], False),
+            (["graphql", "-f", "query=query a", "-f", "query=query b"], False),
+        ):
+            with self.subTest(api=args):
+                self.assertIs(MODULE.gh_api_is_read_only(args), read_only)
+
+    def test_shell_is_read_only(self) -> None:
+        def nest(levels: int) -> str:
+            command = "echo x"
+            for _ in range(levels):
+                command = f"echo $({command})"
+            return command
+
+        for command, read_only in (
+            (nest(8), True),
+            (nest(9), False),
+            ("echo curl", True),
+            ("echo curl HOME=x", False),
+            ("echo claude", True),
+            ("echo claude BUN_OPTIONS=x", False),
+        ):
+            with self.subTest(command=command):
+                self.assertIs(MODULE.shell_is_read_only(command), read_only)
+
+    def test_without_control_words(self) -> None:
+        self.assertEqual(MODULE.without_control_words([""]), [""])
+        self.assertEqual(MODULE.without_control_words([]), [])
+        self.assertIsNone(MODULE.without_control_words(["!", "x"]))
+        self.assertEqual(MODULE.without_control_words(self.words("! x")), ["x"])
+        self.assertEqual(MODULE.without_control_words(self.words("do then x y")), ["x", "y"])
+        self.assertIsNone(MODULE.without_control_words(self.words('"do" x')))
+
+    def test_update_bindings(self) -> None:
+        for text, before, after in (
+            ("read x in a", {"REPLY": ("a",)}, {}),
+            ("echo x in a", {}, {}),
+            ("zzz", {"REPLY": ("a",)}, {"REPLY": ("a",)}),
+            ("echo read", {"REPLY": ("a",)}, {"REPLY": ("a",)}),
+            ("read", {"REPLY": ("a",)}, {}),
+            ("x=1 echo", {"x": ("a",)}, {}),
+            ("unset x", {"x": ("a",), "y": ("b",)}, {"y": ("b",)}),
+            ("for x in a b", {}, {"x": ("a", "b")}),
+            ("for x in", {"x": ("a",)}, {}),
+            ("for x", {"x": ("a",)}, {}),
+            ("for x in a $y", {"x": ("a",)}, {}),
+            ("for x in 'a b'", {"x": ("a",)}, {}),
+        ):
+            with self.subTest(text=text):
+                bindings = dict(before)
+                MODULE.update_bindings(self.words(text), bindings)
+                self.assertEqual(bindings, after)
+        bindings = {"x": ("a",)}
+        MODULE.update_bindings([], bindings)
+        self.assertEqual(bindings, {"x": ("a",)})
+
+    def test_bound_variants(self) -> None:
+        word = MODULE.ShellWord
+        self.assertEqual(MODULE.bound_variants(["$x"], {}), [["$x"]])
+        self.assertEqual(MODULE.bound_variants(["$y"], {"x": ("a",)}), [["$y"]])
+        self.assertEqual(
+            MODULE.bound_variants(["$y $x"], {"x": ("a", "b")}), [["$y $x"], ["$y $x"]]
+        )
+        (variant,) = MODULE.bound_variants([word("$y$x", (False,) * 4)], {"x": ("a",)})
+        self.assertEqual(variant, ["$ya"])
+        self.assertEqual(variant[0].protected, (False, False, True))
+        (variant,) = MODULE.bound_variants([word("${x}.", (False,) * 5)], {"x": ("ab",)})
+        self.assertEqual(variant, ["ab."])
+        self.assertEqual(variant[0].protected, (True, True, False))
+        self.assertEqual(
+            MODULE.bound_variants([word("$x", (True, False))], {"x": ("a",)}), [["$x"]]
+        )
+        eight = tuple("abcdefgh")
+        self.assertEqual(len(MODULE.bound_variants(["$a$b"], {"a": eight, "b": eight})), 64)
+        self.assertIsNone(
+            MODULE.bound_variants(["$a$b"], {"a": tuple("abcde"), "b": tuple("abcdefghijklm")})
+        )
+
+    def test_expansion_risk_and_globs(self) -> None:
+        word = MODULE.ShellWord
+        for value, risk in (
+            ("x", None),
+            ("$x", "split"),
+            (word("$x", (False, True)), "quoted"),
+            (word("$x#", (False, True, False)), "split"),
+            (word("$x!", (False, True, True)), "quoted"),
+        ):
+            with self.subTest(word=value):
+                self.assertEqual(MODULE.expansion_risk(value), risk)
+        for value, keeps in (
+            ("a*", False),
+            (word("", ()), False),
+            (word("+*", (False, False)), True),
+            (word("-*", (False, False)), False),
+            (word("*x*", (True, False, False)), True),
+            (word("*x", (False, False)), False),
+            (word("a$x", (False, False, False)), False),
+        ):
+            with self.subTest(glob=value):
+                self.assertIs(MODULE.glob_keeps_its_prefix(value), keeps)
+
+    def test_expansions_are_inert(self) -> None:
+        word = MODULE.ShellWord
+        for name, args, inert in (
+            ("adb", ["x"], True),
+            ("adb", ["$x"], False),
+            ("git", ["x"], True),
+            ("git", ["+", "$x"], False),
+            ("git", ["--", "$x"], True),
+            ("cp", ["--", "$x"], False),
+            ("git", [word("--", (True, True)), "$x"], True),
+            ("git", [word("$x", (False, True))], False),
+            ("git", [word("a$x", (True, False, True))], True),
+            ("git", [word("a*", (False, False))], True),
+            ("git", [word("$x", (False, False))], False),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIs(MODULE.expansions_are_inert(name, args), inert)
+
+    def test_command_positionals(self) -> None:
+        def parse(args: list[str]) -> tuple[list[str], str | None] | None:
+            return MODULE.command_positionals(
+                args,
+                value_options={"-S", "--suffix"},
+                target_options={"-t", "--target-directory"},
+            )
+
+        for args, parsed in (
+            ([], ([], None)),
+            (["a", "b"], (["a", "b"], None)),
+            (["+x", "a"], (["+x", "a"], None)),
+            (["--", "--", "-x"], (["--", "-x"], None)),
+            (["-t", "d", "a"], (["a"], "d")),
+            (["a", "-t", "d"], (["a"], "d")),
+            (["-t", "--"], ([], "--")),
+            (["-t"], None),
+            (["--target-directory", "d"], ([], "d")),
+            (["--target-directory=d", "a"], (["a"], "d")),
+            (["-t=d"], ([], "d")),
+            (["-tdir", "a"], (["a"], "dir")),
+            (["--target-directoryX", "a"], (["a"], None)),
+            (["-x", "a"], (["a"], None)),
+            (["-", "a"], (["a"], None)),
+            (["-S", "s", "a"], (["a"], None)),
+            (["--suffix", "s", "a"], (["a"], None)),
+            (["-S"], None),
+            (["-Ss", "a"], (["a"], None)),
+            (["--suffix=s", "a"], (["a"], None)),
+            (["-S=1", "a"], (["a"], None)),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(parse(args), parsed)
+        self.assertEqual(MODULE.command_positionals(["-t", "a"]), (["a"], None))
+        self.assertEqual(
+            MODULE.command_positionals(["-t", "a"], value_options={"-t"}), ([], None)
+        )
+        self.assertEqual(
+            MODULE.command_positionals(["-t", "a"], target_options={"-t"}), ([], "a")
+        )
+        protected = MODULE.ShellWord("-td", (False, False, True))
+        (_, target) = MODULE.command_positionals([protected], target_options={"-t"})
+        self.assertEqual(target.protected, (True,))
+
+
+class OptionWordsAndLinksTest(CompilesCleanly):
+    """`option_words`, `link_location`, `abbreviates`, `link_modes`,
+    `link_sources`, `relinked_locations`, `goes_through` and
+    `bun_run_is_package_script`, called directly."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.cwd = Path(temporary.name).resolve()
+
+    def test_option_words(self) -> None:
+        for args, parsed in (
+            ([], (set(), [])),
+            (["x", "-a"], ({"a"}, [])),
+            (["-a", "--"], ({"a"}, [])),
+            (["-a", "-b"], ({"a", "b"}, [])),
+            (["-ab"], ({"a", "b"}, [])),
+            # `--` ends the options; `+` and `-` are no options.
+            (["--", "-x"], (set(), [])),
+            (["+", "-x"], ({"x"}, [])),
+            (["+x", "-y"], ({"y"}, [])),
+            (["-", "-x"], ({"x"}, [])),
+            # A long value option takes the next word unless `=` gives it.
+            (["--suffix", "-x"], (set(), ["--suffix"])),
+            (["--suffix"], (set(), ["--suffix"])),
+            (["--suffix", "v", "-x"], ({"x"}, ["--suffix"])),
+            (["--suffix=s", "-x"], ({"x"}, ["--suffix"])),
+            (["--other", "-x"], ({"x"}, ["--other"])),
+            (["--other=a=b", "-x"], ({"x"}, ["--other"])),
+            (["--=a", "-x"], ({"x"}, ["--"])),
+            # A short value option takes the rest of its word, or the next.
+            (["-S"], ({"S"}, [])),
+            (["-S", "-x"], ({"S"}, [])),
+            (["-S", "v", "-x"], ({"S", "x"}, [])),
+            (["-Sbak", "-x"], ({"S", "x"}, [])),
+            (["-Sv", "-x"], ({"S", "x"}, [])),
+            (["-aS", "-x"], ({"a", "S"}, [])),
+            (["-aSv", "-x"], ({"a", "S", "x"}, [])),
+            (["-abS", "-x"], ({"a", "b", "S"}, [])),
+            (["-abSv", "-x"], ({"a", "b", "S", "x"}, [])),
+            (["-abcS", "-x"], ({"a", "b", "c", "S"}, [])),
+            (["-t", "-x", "y"], ({"t"}, [])),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.option_words(args, MODULE.LINK_VALUE_OPTIONS), parsed)
+
+    def test_link_location(self) -> None:
+        cwd = self.cwd
+        for raw, place in (
+            ("x", cwd / "x"),
+            ("a/b", cwd / "a" / "b"),
+            ("a/../b", cwd / "b"),
+            ("/x", Path("/x").resolve()),
+            (".", MODULE.NOT_AN_ENTRY),
+            ("..", MODULE.NOT_AN_ENTRY),
+            ("a/..", MODULE.NOT_AN_ENTRY),
+            ("/", MODULE.NOT_AN_ENTRY),
+            ("", MODULE.NOT_AN_ENTRY),
+            ("x~", None),
+            ("$x", None),
+            ("a*", None),
+            ("-/x", None),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(MODULE.link_location(raw, cwd), place)
+
+    def test_abbreviates(self) -> None:
+        for longs, named in (
+            ([], False),
+            (["--"], False),
+            (["--s"], True),
+            (["--sy"], True),
+            (["--symbolic"], True),
+            (["--x"], False),
+            (["--x", "--sym"], True),
+        ):
+            with self.subTest(longs=longs):
+                self.assertIs(MODULE.abbreviates(longs, "--symbolic"), named)
+
+    def test_link_modes(self) -> None:
+        for name, args, modes in (
+            ("ln", [], {"hard"}),
+            ("ln", ["-s"], {"symbolic"}),
+            ("ln", ["-l"], {"hard"}),
+            ("ln", ["--rel"], {"hard", "relative"}),
+            ("ln", ["-r", "--sym"], {"symbolic", "relative"}),
+            ("cp", [], set()),
+            ("cp", ["-r"], set()),
+            ("cp", ["-s"], {"symbolic"}),
+            ("cp", ["-l"], {"hard"}),
+            ("cp", ["--link", "--symbolic-link"], {"hard", "symbolic"}),
+            ("mv", ["-s"], set()),
+            ("lz", ["-s"], set()),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(MODULE.link_modes(name, args), modes)
+
+    def test_link_sources(self) -> None:
+        cwd = self.cwd
+        for positionals, target, modes, sources in (
+            # The last operand is the link, unless `-t` names its folder.
+            (["a", "b", "c"], None, {"hard"}, [cwd / "a", cwd / "b"]),
+            (["a", "b"], None, {"hard"}, [cwd / "a"]),
+            (["a"], None, {"hard"}, [cwd / "a"]),
+            (["a", "b"], "d", {"hard"}, [cwd / "a", cwd / "b"]),
+            (["a", "b", "c"], "d", {"hard"}, [cwd / "a", cwd / "b", cwd / "c"]),
+            ([], None, {"hard"}, []),
+            (["a"], None, set(), []),
+            # A symbolic link's operand reads from where the link lands.
+            (
+                ["a", "b", "d"],
+                None,
+                {"symbolic"},
+                [cwd / "d" / "a", cwd / "a", cwd / "d" / "b", cwd / "b"],
+            ),
+            (["a", "d"], None, {"symbolic"}, [cwd / "d" / "a", cwd / "a"]),
+            (["a"], None, {"symbolic"}, [cwd / "a"]),
+            (["a"], ".", {"symbolic"}, [cwd / "a"]),
+            (["a"], "sub/d", {"symbolic"}, [cwd / "sub" / "d" / "a", cwd / "sub" / "a"]),
+            (["a", "b"], "sub/d", {"symbolic"}, [
+                cwd / "sub" / "d" / "a", cwd / "sub" / "a", cwd / "sub" / "d" / "b", cwd / "sub" / "b",
+            ]),
+            (["a"], "-", {"symbolic"}, None),
+            (["a", "-"], None, {"symbolic"}, None),
+            (["a", "x~"], None, {"symbolic"}, None),
+            (["$a", "d"], None, {"hard"}, None),
+            ([""], None, {"hard"}, None),
+            (["a", "d"], None, {"hard", "symbolic"}, [cwd / "a", cwd / "d" / "a"]),
+        ):
+            with self.subTest(positionals=positionals, target=target, modes=modes):
+                self.assertEqual(MODULE.link_sources(positionals, target, cwd, modes), sources)
+
+    def test_relinked_locations(self) -> None:
+        cwd = self.cwd
+        (cwd / "f").write_text("x", encoding="utf-8")
+        (cwd / "dir").mkdir()
+        (cwd / "link").symlink_to("f")
+        for words, locations in (
+            (["rm", "a"], []),
+            # `ln` always counts: the last operand, and each name in it.
+            (["ln", "a"], [cwd / "a"]),
+            (["ln", "a", "b"], [cwd / "b", cwd / "b" / "a"]),
+            (["/bin/ln", "a", "b"], [cwd / "b", cwd / "b" / "a"]),
+            (["ln", "a", "b", "c"], [cwd / "c", cwd / "c" / "a", cwd / "c" / "b"]),
+            (["ln", "-t", "d", "a"], [cwd / "d" / "a"]),
+            (["ln", "-t", "d", "a", "b"], [cwd / "d" / "a", cwd / "d" / "b"]),
+            (["ln", "-s", ".."], []),
+            (["ln", "x", "."], [cwd / "x"]),
+            (["ln", "-t"], None),
+            (["ln", "a", "x~"], None),
+            # `cp` counts when it links, copies a tree or keeps links.
+            (["cp", "f", "g"], []),
+            (["cp", "-R", "f", "g"], [cwd / "g", cwd / "g" / "f"]),
+            (["cp", "-l", "f", "g"], [cwd / "g", cwd / "g" / "f"]),
+            (["cp", "--rec", "f", "g"], [cwd / "g", cwd / "g" / "f"]),
+            (["cp", "--x", "f", "g"], []),
+            # `mv` and `cp` count when a source is a symlink or a folder.
+            (["mv", "f", "g"], []),
+            (["mv", "-d", "f", "g"], []),
+            (["mv", "-R", "f", "g"], []),
+            (["mv", "--rec", "f", "g"], []),
+            (["mv", "/", "g"], []),
+            (["mv", "a", "g"], []),
+            (["mv", "dir", "g"], [cwd / "g", cwd / "g" / "dir"]),
+            (["mv", "link", "g"], [cwd / "g", cwd / "g" / "link"]),
+            (["cp", "link", "g"], [cwd / "g", cwd / "g" / "link"]),
+            (["mv", "f", "dir", "g"], [cwd / "g", cwd / "g" / "f", cwd / "g" / "dir"]),
+            (["mv", "x~", "g"], None),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.relinked_locations(words, cwd), locations)
+
+    def test_goes_through(self) -> None:
+        cwd = self.cwd
+        for words, relinked, through in (
+            (["touch", "a/x"], [cwd / "a"], True),
+            (["touch", "a"], [cwd / "a"], True),
+            (["touch", "b/x"], [cwd / "a"], False),
+            (["touch", "x/../a/y"], [cwd / "a"], True),
+            (["touch", ""], [cwd / "a"], False),
+            (["touch"], [cwd / "a"], False),
+            # The program's own name is no path.
+            (["a", "x"], [cwd / "a"], False),
+            # An option's value after `=`, only for a word that starts `-`.
+            (["touch", "--o=a/x"], [cwd / "a"], True),
+            (["touch", "k=a/x"], [cwd / "a"], False),
+            (["touch", "--o=a=b/x"], [cwd / "a"], False),
+            (["touch", "--o=a=b/x"], [cwd / "a=b"], True),
+            # A root is never an entry.
+            (["touch", "/"], [Path("/")], False),
+            (["touch", "/abs/x"], [Path("/abs")], True),
+            (["touch", "$x/a"], [cwd / "a"], False),
+        ):
+            with self.subTest(words=words, relinked=relinked):
+                self.assertIs(MODULE.goes_through(words, cwd, relinked), through)
+
+    def test_bun_run_is_package_script(self) -> None:
+        cwd = self.cwd
+        names = ("s", "+x", "-x", ".x", "a/b", "a\\b", "-")
+        scripts = {name: "true" for name in names}
+        scripts["k"] = 1
+        (cwd / "package.json").write_text(json.dumps({"scripts": scripts}), encoding="utf-8")
+        for words, script in (
+            (["bun", "run", "s"], True),
+            (["bun", "run", "s", "x"], True),
+            (["bun", "run", "+x"], True),
+            (["bun", "run"], False),
+            (["bun"], False),
+            (["bun", "a", "s"], False),
+            (["bun", "x", "s"], False),
+            (["npm", "run", "s"], False),
+            (["bun", "run", "-"], False),
+            (["bun", "run", "-x"], False),
+            (["bun", "run", ".x"], False),
+            (["bun", "run", "a/b"], False),
+            (["bun", "run", "a\\b"], False),
+            (["bun", "run", "k"], False),
+            (["bun", "run", "missing"], False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(MODULE.bun_run_is_package_script(words, cwd), script)
+
+    def test_bun_run_reads_only_a_plain_manifest(self) -> None:
+        manifest = json.dumps({"scripts": {"s": "true"}})
+        for name, write in (
+            ("missing", lambda folder: None),
+            ("bytes", lambda folder: (folder / "package.json").write_bytes(b'{"\xff": 1}')),
+            ("json", lambda folder: (folder / "package.json").write_text("{", encoding="utf-8")),
+            ("list", lambda folder: (folder / "package.json").write_text("[]", encoding="utf-8")),
+            (
+                "symlink",
+                lambda folder: (
+                    (folder / "real.json").write_text(manifest, encoding="utf-8"),
+                    (folder / "package.json").symlink_to("real.json"),
+                ),
+            ),
+        ):
+            with self.subTest(manifest=name), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary).resolve()
+                write(folder)
+                self.assertIs(MODULE.bun_run_is_package_script(["bun", "run", "s"], folder), False)
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary).resolve()
+            (folder / "package.json").write_text(manifest, encoding="utf-8")
+            self.assertIs(MODULE.bun_run_is_package_script(["bun", "run", "s"], folder), True)
 
 
 if __name__ == "__main__":

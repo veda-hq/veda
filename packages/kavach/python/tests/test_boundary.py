@@ -6062,5 +6062,143 @@ class GitPushPlacesTest(CompilesCleanly):
                 self.assertEqual(MODULE.git_remote_url_writes(verb, args), writes)
 
 
+class GitCommandsAndPushesTest(CompilesCleanly):
+    def test_push_destinations(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repository = Path(folder) / "repo"
+            repository.mkdir()
+            git(repository, "init", "-q")
+            empty = MODULE.GitPushConfig({}, [], [])
+            origin = MODULE.GitPushConfig({"origin": ["."]}, [], [])
+            for verb, args, config, destinations in (
+                ("push", ["."], empty, []),
+                ("push", ["../x"], empty, None),
+                ("push", ["https://github.com/o/r"], empty, []),
+                ("push", ["$x"], empty, None),
+                ("push", [], empty, None),
+                ("push", ["--repo", "."], empty, []),
+                ("push", ["--push-option", "."], empty, None),
+                ("push", ["-o", "."], empty, None),
+                ("push", ["--recurse-submodules=check", "."], empty, []),
+                ("push", ["--recurse-submodules=on-demand", "."], empty, None),
+                ("push", ["--bogus"], empty, None),
+                ("push", [], origin, []),
+                ("push", ["origin"], origin, []),
+                ("push", ["other"], origin, None),
+                ("send-pack", ["."], empty, []),
+                ("send-pack", [], empty, []),
+                ("send-pack", ["-u", "."], empty, None),
+                ("send-pack", ["--repo", "."], empty, None),
+                ("send-pack", ["../x"], empty, None),
+            ):
+                with self.subTest(verb=verb, args=args):
+                    with mock.patch.object(MODULE, "git_push_config", return_value=config):
+                        self.assertEqual(MODULE.git_push_destinations(verb, args, repository), destinations)
+
+    def test_assignments_before_git(self) -> None:
+        for prefix, inert in (
+            (["ls", "GIT_DIR=x"], False),
+            (["X=1", "GIT_DIR=x"], False),
+            (["GIT_AUTHOR_NAME=a", "GIT_DIR=x"], False),
+            (["EDITOR=true", "GIT_DIR=x"], False),
+            (["EDITOR=true"], True),
+            (["EDITOR=vim"], False),
+            (["HOME=/x"], False),
+            (["GIT_AUTHOR_NAME=a"], True),
+            (["X=1"], True),
+            (["ls"], True),
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertIs(MODULE.git_prefix_is_inert(prefix), inert)
+
+    def test_runner_programs(self) -> None:
+        for words, programs in (
+            (["git", "bisect", "run", "make", "test"], ["make test"]),
+            (["git", "bisect", "start"], []),
+            (["git", "bisect", "run"], None),
+            (["git", "bisect"], []),
+            (["git", "bisect", "reset", "x"], []),
+            (["git", "am", "run", "x"], []),
+            (["git", "zzz", "-x", "c"], []),
+            (["git", "rebase", "-x", "c"], ["c"]),
+            (["git", "rebase", "-xc"], ["c"]),
+            (["git", "rebase", "-qxc"], ["c"]),
+            (["git", "rebase", "-qx", "c", "-x", "d"], ["c", "d"]),
+            (["git", "rebase", "-xc", "-x", "d"], ["c", "d"]),
+            (["git", "rebase", "--exec", "c"], ["c"]),
+            (["git", "rebase", "--e=c", "--exec", "d"], ["c", "d"]),
+            (["git", "rebase", "--exec"], None),
+            (["git", "rebase", "--e"], None),
+            (["git", "rebase", "-x"], None),
+            (["git", "rebase", "main"], []),
+            (["git", "rebase", "--", "-x", "c"], ["c"]),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.git_runner_programs(words, 1), programs)
+
+    def test_git_command(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            for words, cwd, found in (
+                (["git"], base, (1, base)),
+                (["git", "log"], base, (1, base)),
+                (["git", "log", "-x"], base, (1, base)),
+                (["git", "-p", "log"], base, (2, base)),
+                (["git", "-p", "-p", "-C", "d", "log"], base, (5, (base / "d").resolve())),
+                (["git", "-C", "d", "log"], base, (3, (base / "d").resolve())),
+                (["git", "-C", "d", "log"], None, (3, None)),
+                (["git", "-C", "", "log"], base, (3, base.resolve())),
+                (["git", "-C", "$x", "log"], base, (None, None)),
+                (["git", "-C"], base, (None, None)),
+                (["git", "--git-dir"], base, (None, None)),
+                (["git", "--git-dir", "x", "log"], base, (3, base)),
+                (["git", "--git-dir=x", "log"], base, (2, base)),
+                (["git", "-c=x", "log"], base, (None, None)),
+                (["git", "--exec-path=x", "log"], base, (2, base)),
+                (["git", "--exec-path", "log"], base, (2, base)),
+                (["git", "-x", "log"], base, (None, None)),
+            ):
+                with self.subTest(words=words, cwd=cwd):
+                    self.assertEqual(MODULE.git_command(words, cwd), found)
+
+    def test_shell_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            self.assertEqual(MODULE.resolve_shell_path("+x", base), (base / "+x").resolve())
+            self.assertIsNone(MODULE.resolve_shell_path("-", base))
+            self.assertIsNone(MODULE.resolve_shell_path("", base))
+            self.assertEqual(MODULE.resolve_shell_path("", base, empty_is_current=True), base.resolve())
+            quoted = MODULE.ShellWord("~/a", (True, False, False))
+            self.assertEqual(MODULE.resolve_shell_path(quoted, base), (base / "~/a").resolve())
+            bare = MODULE.ShellWord("~/a", (False, False, False))
+            self.assertEqual(MODULE.resolve_shell_path(bare, base), (Path.home() / "a").resolve())
+
+    def test_branch_and_remote_reads(self) -> None:
+        for args, read_only in (
+            ([], True),
+            (["--show-current"], True),
+            (["--abc"], False),
+            (["+x"], False),
+            (["x"], False),
+            (["-a"], True),
+            (["--list", "b"], True),
+            (["--contains=x", "b"], True),
+        ):
+            with self.subTest(branch=args):
+                self.assertIs(MODULE.branch_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["-v"], True),
+            (["-v", "--verbose"], True),
+            (["-v", "get-url", "o"], True),
+            (["get-url"], False),
+            (["show", "o"], True),
+            (["-v", "show", "-n", "o"], True),
+            (["add", "o", "u"], False),
+        ):
+            with self.subTest(remote=args):
+                self.assertIs(MODULE.remote_is_read_only(args), read_only)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6351,5 +6351,138 @@ class ReadersAndSedTest(CompilesCleanly):
                 self.assertEqual(MODULE.sed_line_end(script, start), end)
 
 
+class SedProgramAndAdbTest(CompilesCleanly):
+    def test_sed_text_and_labels(self) -> None:
+        for script, start, end in (
+            ("a\\x\n", 0, 3),
+            ("a\nb", 0, 1),
+            ("a\tb\n", 0, 3),
+            ("ab\\", 0, 4),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(MODULE.sed_line_end(script, start), end)
+        for script, end in (("lab;p", 3), ("lab}", 3), ("lab\n", 3), ("lab", 3)):
+            with self.subTest(label=script):
+                self.assertEqual(MODULE.sed_label_end(script, 0), end)
+
+    def test_sed_programs(self) -> None:
+        for script, brackets, read_only in (
+            ("p", False, True),
+            ("", False, True),
+            ("  ;{}!p", False, True),
+            ("#c\np", False, True),
+            ('"', False, False),
+            ("k", False, False),
+            ("1p", False, True),
+            ("$p", False, True),
+            ("1,3p", False, True),
+            ("1~2p", False, True),
+            ("/a/p", False, True),
+            ("/a/Ip", False, True),
+            ("/a/IMp", False, True),
+            ("\\%a%p", False, True),
+            ("\\", False, False),
+            ("/a", False, False),
+            ("/a/w x", False, False),
+            ("w x", False, False),
+            ("W x", False, False),
+            ("e", False, False),
+            ("q5", False, True),
+            ("q 5;p", False, True),
+            ("l 70", False, True),
+            ("z", False, True),
+            ("a text\np", False, True),
+            ("i\\\ntext", False, True),
+            ("c x", False, True),
+            ("r file", False, True),
+            ("R file", False, True),
+            (":lab;p", False, True),
+            ("b lab", False, True),
+            ("t;p", False, True),
+            ("v", False, True),
+            ("s/a/b/", False, True),
+            ("s/a/b/g", False, True),
+            ("s/a/b/3p", False, True),
+            ("s/a/b/w x", False, False),
+            ("s/a/b/e", False, False),
+            ("s/a/b/;b end", False, True),
+            ("s", False, False),
+            ("s\na\nb\n", False, False),
+            ("s\\a\\b\\", False, False),
+            ("s/a/b", False, False),
+            ("s/a", False, False),
+            ("sλaλbλ", False, True),
+            ("y/ab/xy/", False, True),
+            ("y/ab/xy/g", False, True),
+            ("y/[/]/x/", True, False),
+            ("s/[/]/x/", True, True),
+            ("s/[/]/x/", False, False),
+            # The replacement is read without brackets in either reading.
+            ("s/a/[/]/", True, False),
+            # A text argument may end past the script; the scan goes on
+            # after a comment, a text command and a label.
+            ("a\\", False, True),
+            ("#c\nw x", False, False),
+            ("a x\nw y", False, False),
+            ("b lab;w x", False, False),
+        ):
+            with self.subTest(script=script, brackets=brackets):
+                self.assertIs(MODULE.sed_program_is_read_only(script, brackets), read_only)
+
+    def test_adb(self) -> None:
+        for subcommands in ("devices", "connect", "shell"):
+            with self.subTest(subcommand=subcommands):
+                self.assertIn(subcommands, MODULE.ADB_DEVICE_SUBCOMMANDS)
+        for args, index in (
+            ([], None),
+            (["devices"], 0),
+            (["-d", "devices"], 1),
+            (["-s", "X", "devices"], 2),
+            (["-d", "-e", "-s", "X", "shell"], 4),
+            (["-s"], None),
+            (["-d"], None),
+            (["-x", "devices"], None),
+            (["--version"], 0),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.adb_subcommand(args), index)
+        for args, read_only in (
+            ([], True),
+            (["-d"], True),
+            (["-c"], False),
+            (["-dc"], False),
+            (["-b", "main"], True),
+            (["-bmain"], True),
+            (["-b"], False),
+            (["-db", "main", "-c"], False),
+            (["-dbmain", "-c"], False),
+            # A one-letter value attached, at each place in the cluster.
+            (["-bx", "-c"], False),
+            (["-dbx", "-c"], False),
+            (["-v", "brief", "-d"], True),
+            (["--last"], True),
+            (["--bogus"], False),
+            (["*:S"], True),
+            (["-", "-c"], False),
+        ):
+            with self.subTest(logcat=args):
+                self.assertIs(MODULE.logcat_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["-l"], True),
+            (["-a"], False),
+            (["-l", "x"], False),
+            (["battery"], True),
+            (["battery", "set"], False),
+            (["battery", "com.x.y"], True),
+            (["battery", "-a"], True),
+        ):
+            with self.subTest(dumpsys=args):
+                self.assertIs(bool(MODULE.dumpsys_is_read_only(args)), read_only)
+        for line, read_only in (("getprop", True), ("getprop a b", True), ("getprop a b c", False)):
+            with self.subTest(line=line):
+                self.assertIs(MODULE.device_command_is_read_only(line), read_only)
+
+
 if __name__ == "__main__":
     unittest.main()

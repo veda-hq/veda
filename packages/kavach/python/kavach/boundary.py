@@ -3641,81 +3641,88 @@ def sed_delimited(script: str, index: int, delimiter: str, brackets: bool) -> in
 def sed_line_end(script: str, index: int) -> int:
     """Index of the end of a text argument, following `\\`-newline continuations."""
     while index < len(script):
-        if script[index] == "\\":
+        char = script[index]
+        if char == "\\":
             index += 2
             continue
-        if script[index] == "\n":
+        if char == "\n":
             return index
-        index += 1
+        index += len(char)
     return index
+
+
+# A regex address from its first character: `/`, or `\` and its delimiter.
+SED_ADDRESS = re.compile(r"/|\\([\s\S])")
+# What may follow a regex address, a bare command, and end a label.
+SED_ADDRESS_FLAGS = re.compile(r"[IM]*")
+SED_BARE_TAIL = re.compile(r"[ \t0-9]*")
+SED_LABEL = re.compile(r"[^;\n}]*")
+# `s` and `y`, and whether each is `s` (a pattern BSD reads brackets in, and
+# flags after it).
+SED_REPLACE_COMMANDS = {"s": True, "y": False}
 
 
 def sed_program_is_read_only(script: str, brackets: bool) -> bool:
     index = 0
-    length = len(script)
-    while index < length:
+    while index < len(script):
         char = script[index]
         if char in " \t\n;{}!":
-            index += 1
+            index += len(char)
             continue
         if char == "#":
             index = sed_line_end(script, index)
             continue
         # Addresses: a line number, `$`, `first~step`, `+N`, or a regex.
         if char.isdigit() or char in "$,~+":
-            index += 1
+            index += len(char)
             continue
-        if char in "/\\":
-            if char == "\\":
-                if index + 1 >= length:
-                    return False
-                delimiter = script[index + 1]
-                index += 2
-            else:
-                delimiter = "/"
-                index += 1
-            end = sed_delimited(script, index, delimiter, brackets)
+        address = SED_ADDRESS.match(script, index)
+        if address:
+            end = sed_delimited(script, address.end(), address.group(1) or "/", brackets)
             if end is None:
                 return False
-            index = end
-            while index < length and script[index] in "IM":
-                index += 1
+            index = SED_ADDRESS_FLAGS.match(script, end).end()
             continue
-        index += 1
+        index += len(char)
         if char in "wWe":
             return False
         if char in SED_BARE_COMMANDS:
-            while index < length and script[index] in " \t0123456789":
-                index += 1
+            index = SED_BARE_TAIL.match(script, index).end()
             continue
-        if char in "aicrR:bTtv":
-            index = sed_line_end(script, index) if char in "aicrR" else sed_label_end(script, index)
+        if char in "aicrR":
+            index = sed_line_end(script, index)
             continue
-        if char in "sy":
-            if index >= length or script[index] in "\\\n":
-                return False
-            delimiter = script[index]
-            index += 1
-            for part in range(2):
-                end = sed_delimited(script, index, delimiter, brackets and part == 0 and char == "s")
-                if end is None:
+        if char in ":bTtv":
+            index = sed_label_end(script, index)
+            continue
+        substitute = SED_REPLACE_COMMANDS.get(char)
+        if substitute is None:
+            return False
+        delimiter = script[index : index + 1]
+        if not delimiter or delimiter in "\\\n":
+            return False
+        index += len(delimiter)
+        # The pattern, then the replacement or the second set.
+        end = sed_delimited(script, index, delimiter, brackets and substitute)
+        if end is None:
+            return False
+        end = sed_delimited(script, end, delimiter, False)
+        if end is None:
+            return False
+        index = end
+        if substitute:
+            for flag in script[index:]:
+                if not (flag.isdigit() or flag in "gpiImMwe"):
+                    break
+                if flag in "we":
                     return False
-                index = end
-            if char == "s":
-                while index < length and (script[index].isdigit() or script[index] in "gpiImMwe"):
-                    if script[index] in "we":
-                        return False
-                    index += 1
-            continue
-        return False
+                index += len(flag)
     return True
 
 
 def sed_label_end(script: str, index: int) -> int:
     """End of a label: GNU stops at `;`, so the rest is parsed as commands."""
-    while index < len(script) and script[index] not in ";\n}":
-        index += 1
-    return index
+    return SED_LABEL.match(script, index).end()
 
 
 def node_is_read_only(args: list[str]) -> bool:
@@ -3862,7 +3869,8 @@ ADB_WAIT = re.compile(
 # Subcommands whose only host effect is reading host files or talking to the
 # server. `emu` and `ppp` are absent on purpose: the emulator console can
 # write host files (`screenrecord start <file>`), and `ppp` runs a host pppd.
-ADB_DEVICE_SUBCOMMANDS = ADB_READ_SUBCOMMANDS | {
+ADB_DEVICE_SUBCOMMANDS = {
+    *ADB_READ_SUBCOMMANDS,
     "connect",
     "disable-verity",
     "disconnect",
@@ -3960,19 +3968,18 @@ def adb_subcommand(args: list[str]) -> int | None:
     """
 
     index = 0
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if item in ADB_FLAGS:
             index += 1
-            continue
-        if item in ADB_VALUE_OPTIONS:
-            if index + 1 >= len(args):
+        elif item in ADB_VALUE_OPTIONS:
+            if next(words, None) is None:
                 return None
             index += 2
-            continue
-        if item.startswith("-") and item not in {"--version", "--help"}:
+        elif item.startswith("-") and item not in {"--version", "--help"}:
             return None
-        return index
+        else:
+            return index
     return None
 
 
@@ -3986,25 +3993,20 @@ def logcat_is_read_only(args: list[str]) -> bool:
     command.
     """
 
-    index = 0
-    while index < len(args):
-        item = args[index]
-        index += 1
+    words = iter(args)
+    for item in words:
         if item.startswith("--"):
             if not LOGCAT_LONG.fullmatch(item):
                 return False
-            continue
-        if not item.startswith("-") or item == "-":
-            continue
-        for position, letter in enumerate(item[1:], start=1):
-            if letter in LOGCAT_VALUE_FLAGS:
-                if position == len(item) - 1:
-                    if index >= len(args):
+        elif shell_option_word(item):
+            for position, letter in enumerate(item[1:], start=1):
+                if letter in LOGCAT_VALUE_FLAGS:
+                    # Its value is the rest of the word, or the next word.
+                    if not item[position + 1 :] and next(words, None) is None:
                         return False
-                    index += 1
-                break
-            if letter not in LOGCAT_FLAGS:
-                return False
+                    break
+                if letter not in LOGCAT_FLAGS:
+                    return False
     return True
 
 

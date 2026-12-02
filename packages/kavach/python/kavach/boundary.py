@@ -1954,7 +1954,20 @@ def git_long_option(name: str, options: frozenset[str]) -> str | None:
     if name in options:
         return name
     matches = [option for option in options if option.startswith(name)]
-    return matches[0] if len(name) > len("--") and len(matches) == 1 else None
+    if LONG_OPTION_NAME.match(name) is None or len(matches) != 1:
+        return None
+    (match,) = matches
+    return match
+
+
+# A long option's name: `--` and at least one character more.
+LONG_OPTION_NAME = re.compile(r"--.", re.DOTALL)
+
+
+def shell_option_word(word: str) -> bool:
+    """Whether ``word`` is an option: `-` and at least one character more."""
+
+    return word.startswith("-") and bool(word[1:])
 
 
 # `git merge-file` options, from git 2.54's `git merge-file -h`.
@@ -1963,6 +1976,7 @@ GIT_MERGE_FILE_FLAGS = frozenset({
     "--union", "--quiet",
 })
 GIT_MERGE_FILE_VALUES = frozenset({"--diff-algorithm", "--marker-size"})
+GIT_MERGE_FILE_OPTIONS = frozenset({*GIT_MERGE_FILE_FLAGS, *GIT_MERGE_FILE_VALUES})
 
 
 def git_merge_file_outputs(args: list[str]) -> list[str] | None:
@@ -1974,34 +1988,28 @@ def git_merge_file_outputs(args: list[str]) -> list[str] | None:
     not know, or other than three operands, fails closed."""
     operands: list[str] = []
     prints = False
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    for word in words:
         if word == "--":
-            operands.extend(args[index:])
-            break
-        if word.startswith("--"):
+            operands.extend(words)
+        elif word.startswith("--"):
             name, has_value, _ = word.partition("=")
-            option = git_long_option(name, GIT_MERGE_FILE_FLAGS | GIT_MERGE_FILE_VALUES)
+            option = git_long_option(name, GIT_MERGE_FILE_OPTIONS)
             if option is None:
                 return None
             if option in GIT_MERGE_FILE_VALUES:
-                if not has_value:
-                    if index >= len(args):
-                        return None
-                    index += 1
+                if not has_value and next(words, None) is None:
+                    return None
             elif has_value:
                 return None
             prints = prints or option in {"--stdout", "--object-id"}
-        elif word.startswith("-") and word != "-":
+        elif shell_option_word(word):
             letters = word[1:]
             for position, letter in enumerate(letters):
                 if letter == "L":
-                    if position + 1 == len(letters):
-                        if index >= len(args):
-                            return None
-                        index += 1
+                    # Its label is the rest of the word, or the next word.
+                    if not letters[position + 1 :] and next(words, None) is None:
+                        return None
                     break
                 if letter == "p":
                     prints = True
@@ -2042,19 +2050,17 @@ def git_credential_store_outputs(args: list[str]) -> list[str] | None:
     abbreviation of ``--file``. Without one, ``store`` and ``erase`` write
     ``~/.git-credentials``, outside any worktree: unproven."""
     files: list[str] = []
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    for word in words:
         name, has_value, _ = word.partition("=")
-        if len(name) > len("--") and "--file".startswith(name):
+        if name.startswith("--f") and "--file".startswith(name):
             if has_value:
                 value = shell_option_value(word)
-            elif index < len(args):
-                value = args[index]
-                index += 1
             else:
-                return None
+                following = next(words, None)
+                if following is None:
+                    return None
+                value = following
             if not value or value.startswith("-"):
                 return None
             files.append(value)
@@ -2068,7 +2074,7 @@ def git_long_prefix(word: str, option: str) -> bool:
     of it, from three characters on (``--e`` for ``--exec``). An ambiguous
     abbreviation counts too: that only refuses more."""
     name = word.partition("=")[0]
-    return name.startswith("--") and len(name) > len("--") and option.startswith(name)
+    return LONG_OPTION_NAME.match(name) is not None and option.startswith(name)
 
 
 # Options that make git run a program, per verb: the remote side of a
@@ -2128,12 +2134,18 @@ def git_trailer_outputs(args: list[str]) -> list[str] | None:
     it prints and writes nothing."""
     if not any(git_long_prefix(word, "--in-place") for word in args):
         return []
+    return git_operands(args)
+
+
+def git_operands(args: list[str]) -> list[str]:
+    """Every word that is not an option, and every word after the first `--`."""
+
     dashes = False
     outputs: list[str] = []
     for word in args:
         if word == "--" and not dashes:
             dashes = True
-        elif dashes or not word.startswith("-") or word == "-":
+        elif dashes or not shell_option_word(word):
             outputs.append(word)
     return outputs
 
@@ -2144,19 +2156,17 @@ def git_object_dir_outputs(args: list[str]) -> list[str] | None:
     its graph or index into that folder. A missing or option-like value is
     unproven."""
     outputs: list[str] = []
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    for word in words:
         if not git_long_prefix(word, "--object-dir"):
             continue
         if "=" in word:
             value = shell_option_value(word)
-        elif index < len(args):
-            value = args[index]
-            index += 1
         else:
-            return None
+            following = next(words, None)
+            if following is None:
+                return None
+            value = following
         if not value or value.startswith("-"):
             return None
         outputs.append(value)
@@ -2171,7 +2181,7 @@ def git_mailsplit_outputs(args: list[str]) -> list[str] | None:
     in. An option this reader does not know is unproven."""
     outputs: list[str] = []
     for word in args:
-        if word == "--" or not word.startswith("-") or word == "-":
+        if word == "--" or not shell_option_word(word):
             break
         if word.startswith("-o"):
             value = shell_slice(word, 2)
@@ -2187,14 +2197,14 @@ def git_mailinfo_outputs(args: list[str]) -> list[str] | None:
     """``git mailinfo <msg> <patch>`` writes both. Every word that is not
     an option counts, an ``--encoding`` or ``--quoted-cr`` value too, which
     only refuses more."""
-    dashes = False
-    outputs: list[str] = []
-    for word in args:
-        if word == "--" and not dashes:
-            dashes = True
-        elif dashes or not word.startswith("-") or word == "-":
-            outputs.append(word)
-    return outputs
+    return git_operands(args)
+
+
+# The option fast-export and read-tree write with, and its shortest spelling.
+GIT_TOP_RELATIVE_OPTIONS = {
+    "fast-export": ("--export-marks", "--export-marks"),
+    "read-tree": ("--index-output", "--i"),
+}
 
 
 def git_top_relative_outputs(verb: str, args: list[str]) -> list[str] | None:
@@ -2218,31 +2228,22 @@ def git_top_relative_outputs(verb: str, args: list[str]) -> list[str] | None:
     if verb in {"commit-graph", "multi-pack-index"}:
         return git_object_dir_outputs(args)
     if verb == "pack-objects":
-        dashes = False
-        for word in args:
-            if word == "--" and not dashes:
-                dashes = True
-            elif dashes or not word.startswith("-") or word == "-":
-                outputs.append(shell_suffixed(word, "-pack"))
-        return outputs
-    option = "--export-marks" if verb == "fast-export" else "--index-output"
-    shortest = len(option) if verb == "fast-export" else len("--i")
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+        return [shell_suffixed(word, "-pack") for word in git_operands(args)]
+    option, shortest = GIT_TOP_RELATIVE_OPTIONS[verb]
+    words = iter(args)
+    for word in words:
         name, has_value, _ = word.partition("=")
-        if not (name.startswith("--") and len(name) > len("--") and option.startswith(name)):
+        if not git_long_prefix(name, option):
             continue
-        if len(name) < shortest:
+        if not name.startswith(shortest):
             return None
         if has_value:
             value = shell_option_value(word)
-        elif index < len(args):
-            value = args[index]
-            index += 1
         else:
-            return None
+            following = next(words, None)
+            if following is None:
+                return None
+            value = following
         if not value or value.startswith("-"):
             return None
         outputs.append(value)

@@ -1771,6 +1771,54 @@ class WrittenOperands(Direct):
             },
         )
 
+    def test_past_a_double_dash_every_word_is_an_operand(self) -> None:
+        def on(name: str, path: str = ".git/hooks") -> str:
+            return f"'{name}' on '{path}' can disable the repository hooks." + HOOKS
+
+        self.returns(
+            "refused",
+            {
+                # Past `--`, GNU and BSD both write into the last word.
+                "cp -- -t out .git/hooks": on("cp"),
+                "cp -- -tout .git/hooks": on("cp"),
+                "cp -- --target-directory=out .git/hooks": on("cp"),
+                "cp -- --t out .git/hooks": on("cp"),
+                "cp -r -- -t out .git/hooks": on("cp"),
+                'cp "--" -t out .git/hooks': on("cp"),
+                "ln -- -t out .git/hooks": on("ln"),
+                "ln -s -- -t out .git/hooks": on("ln"),
+                "install -- -t out .git/hooks": on("install"),
+                "install -- a -x/../.git/hooks": on("install", "-x/../.git/hooks"),
+                "install a -- -x/../.git/hooks": on("install", "-x/../.git/hooks"),
+                # GNU reads `--` as -S's suffix; BSD's -S takes no value, so
+                # `--` ends its options.
+                "cp -S -- -t out .git/hooks": on("cp"),
+                "install -S -- -t out .git/hooks": on("install"),
+                "install -S -- a -x/../.git/hooks": on("install", "-x/../.git/hooks"),
+                # Here GNU writes into .git/hooks, its target.
+                "cp -S -- -t .git/hooks x": on("cp"),
+                # GNU writes out and BSD fails on the option: refused all the same.
+                "cp --suffix -- -t out .git/config": on("cp", ".git/config"),
+                "ln -S -- -t out .git/config": on("ln", ".git/config"),
+                # A target option before `--` is GNU's destination, and BSD fails on it.
+                "cp -t out -- .git/config": None,
+                "cp -t out -- -x .git/config": None,
+                "cp -t -- .git/config": None,
+                "cp -t out .git/config --": None,
+                # Past `--`, -t is a file and its git path a source.
+                "cp -- -t .git/hooks x": None,
+                "cp -- --target-directory=.git/hooks x": None,
+                "cp a -- -t .git/hooks x": None,
+                "ln -- -t .git/hooks x": None,
+                # Past `--`, -S and -m are files too, and y the destination.
+                "cp -- .git/config -S y": None,
+                "install -- .git/config -m y": None,
+                # The sources stay reads.
+                "cp -- .git/config out": None,
+                "cp --": None,
+            },
+        )
+
 
 class Wrappers(Direct):
     """``skip_wrapper`` reads a wrapper's own options to find the command

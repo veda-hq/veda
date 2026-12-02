@@ -5195,6 +5195,7 @@ class TokenizeTailTest(CompilesCleanly):
             ("echo $ x", ["echo", "$", "x"]),
             # `$((` is arithmetic, `$( (` is not, four characters in.
             ("echo $((pwd))", None),
+            ("echo  $((pwd))", None),
             ("echo $( pwd)", ["echo", "$( pwd)"]),
         ))
 

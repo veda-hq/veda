@@ -1819,6 +1819,56 @@ class WrittenOperands(Direct):
             },
         )
 
+    def test_bsd_install_takes_the_target_option_as_a_value(self) -> None:
+        def on(path: str = ".git/hooks") -> str:
+            return f"'install' on '{path}' can disable the repository hooks." + HOOKS
+
+        self.returns(
+            "refused",
+            {
+                # BSD's -B, -D, -M and -T take -t as their value, and BSD
+                # writes into the last word.
+                "install -D -t out .git/hooks": on(),
+                "install -Dt out .git/hooks": on(),
+                "install -pD -t out .git/hooks": on(),
+                "install -pDt out .git/hooks": on(),
+                "install -B -t out .git/hooks": on(),
+                "install -T -t out .git/hooks": on(),
+                "install -M -t out .git/hooks": on(),
+                "install -D -t out .git/config": on(".git/config"),
+                "install -D --target-directory out .git/hooks": on(),
+                "install -D --target-directory=out x .git/hooks": on(),
+                "install -Dtout x .git/hooks": on(),
+                # GNU reads -D as -S's suffix; BSD's -S is a flag.
+                "install -S -D -t out .git/hooks": on(),
+                # BSD rejects -t as the value, and GNU has no such letter.
+                "install -l -t out .git/hooks": on(),
+                "install -h -t out .git/hooks": on(),
+                "install -f -t out .git/hooks": on(),
+                # -D is -m's value; BSD then fails on the mode.
+                "install -m -D -t out .git/hooks": on(),
+                # One operand is left, and BSD fails.
+                "install -D --target-directory=out .git/hooks": on(),
+                "install -D --t=out .git/hooks": on(),
+                "install -Dtout .git/hooks": on(),
+                # Refused on main already: x is BSD's first operand.
+                "install -D x -t out .git/hooks": on(),
+                # The value takes a letter of its own, so BSD reads -t, and fails.
+                "install -DD -t out .git/hooks": None,
+                "install -Bx -t out .git/hooks": None,
+                "install -D -p -t out .git/config": None,
+                # GNU's target, and BSD fails on -t.
+                "install -t out .git/hooks": None,
+                "install -p -t out .git/config": None,
+                # A BSD-valued letter in the target's value is no option.
+                "install -tout .git/config": None,
+                # BSD's cp and ln take no value.
+                "cp -D -t out .git/hooks": None,
+                "cp -Dt out .git/hooks": None,
+                "ln -D -t out .git/hooks": None,
+            },
+        )
+
 
 class Wrappers(Direct):
     """``skip_wrapper`` reads a wrapper's own options to find the command

@@ -1369,7 +1369,7 @@ def refuse_target(
     fenced = fence_of(target, root, fences)
     if fenced is not None:
         (place, what), how = fenced
-        where = "is inside" if how == "inside" else "holds"
+        where = "is inside" if how in {"inside"} else "holds"
         boundary.deny(f"mutation target {target} {where} {place}, {what}; {way_out}")
     boundary.deny(denial(target, root, primary, folders))
 
@@ -1400,18 +1400,17 @@ def reviewed(
         refuse_during_push("Bash", [root, *declared], root)
         return True
     named = boundary.reviewed_cli_named(command, entries)
-    if named is None:
-        return False
-    listed = ", ".join(" ".join(subcommand.words) for subcommand in named.subcommands)
-    boundary.deny(
-        f"{UNRESOLVED}: {named.program} is a reviewed CLI here (worktree.reviewedCLIs), "
-        "and runs only as one plain command from this worktree's root: "
-        f"`{named.program}` itself (no path, no variable before it), one listed subcommand "
-        f"({listed}), then words that are literal: text in single quotes, or in double quotes "
-        "with no $, backtick or backslash inside; no redirection, pipe, chain, comment, glob "
-        "or `$(...)`. Write long text to a file under .tmp/ and pass the file where the "
-        "subcommand takes one."
-    )
+    if named is not None:
+        listed = ", ".join(" ".join(subcommand.words) for subcommand in named.subcommands)
+        boundary.deny(
+            f"{UNRESOLVED}: {named.program} is a reviewed CLI here (worktree.reviewedCLIs), "
+            "and runs only as one plain command from this worktree's root: "
+            f"`{named.program}` itself (no path, no variable before it), one listed subcommand "
+            f"({listed}), then words that are literal: text in single quotes, or in double quotes "
+            "with no $, backtick or backslash inside; no redirection, pipe, chain, comment, glob "
+            "or `$(...)`. Write long text to a file under .tmp/ and pass the file where the "
+            "subcommand takes one."
+        )
     return False
 
 
@@ -1470,10 +1469,10 @@ def other_sessions_worktree(
     if not scan.owners:
         return OtherSessionsFinding(None, problem)
     owners = scan.owners
-    if len(owners) == 1:
-        sessions, whose = "another live session works", "that session's"
-    else:
+    if owners[1:]:
         sessions, whose = f"{len(owners)} other live sessions work", "their"
+    else:
+        sessions, whose = "another live session works", "that session's"
     if own is None:
         # No `cd` to the main checkout: writes there are refused. Rule
         # `cd-out-of-worktree` lets this `cd` through (veda#641).
@@ -1524,7 +1523,7 @@ def judge_other_sessions_worktree(
     try:
         message, scan = other_sessions_worktree(data.get("session_id"), root, loaded, environ)
     except Exception as error:
-        if mode == "refuse":
+        if mode in {"refuse"}:
             raise
         message = None
         refusal_log.record(
@@ -1539,7 +1538,7 @@ def judge_other_sessions_worktree(
         note_scan("let the call through")
         return None
     fire = rules.Fire(OTHER_SESSIONS_WORKTREE, mode, message, refuses_from)
-    if mode == "refuse":
+    if mode in {"refuse"}:
         note_scan("refused the call")
         refusal_log.label(OTHER_SESSIONS_WORKTREE, mode)
         print(rules.refusal([fire]), file=sys.stderr)
@@ -1565,7 +1564,8 @@ def main() -> None:
         # there): `cd <worktree>` is a read. Before this, every call from such
         # a folder was refused, the `cd` back included, for the rest of the
         # session (veda#335).
-        if data.get("tool_name") == "Bash":
+        # A tuple, not a set: a malformed payload's tool_name may be unhashable.
+        if data.get("tool_name") in ("Bash",):
             values = data.get("tool_input")
             command = boundary.tool_command(values) if isinstance(values, dict) else ""
             if command and boundary.shell_is_read_only(command):
@@ -1585,7 +1585,8 @@ def main() -> None:
     values = data.get("tool_input")
     if not isinstance(values, dict):
         boundary.deny("missing tool input")
-    if tool == "Bash":
+    bash = tool in ("Bash",)
+    if bash:
         command = boundary.tool_command(values)
         if command and boundary.shell_is_read_only(command):
             return
@@ -1598,7 +1599,7 @@ def main() -> None:
             return
     # Only the shell parser reads these (a file tool is never given them), and
     # finding them costs git starts, so an Edit or Write does not pay for them.
-    read_namespaces = harness_state_roots(root, primary) if tool == "Bash" else ()
+    read_namespaces = harness_state_roots(root, primary) if bash else ()
     segments: list[Any] = []
     targets = mutation_targets(tool, values, cwd, read_namespaces, segments, loaded.push_hosts)
     memory = claude_memory_root(primary)
@@ -1638,7 +1639,7 @@ def main() -> None:
     # The consumer's `protectedPaths` hold in either kind of owned checkout.
     fences += protected_fences(root, loaded)
     way_out = CLONE_WAY_OUT if clone else WORKTREE_WAY_OUT
-    if tool == "Bash" and boundary.trusted_request(
+    if bash and boundary.trusted_request(
         boundary.tool_command(values), cwd, root, trusted
     ):
         # A script the consumer reviewed and trusts, reached only after
@@ -1647,7 +1648,7 @@ def main() -> None:
         refuse_during_push(tool, [root], root)
         allow()
         return
-    if tool == "Bash" and reviewed(
+    if bash and reviewed(
         boundary.tool_command(values), cwd, root, primary, loaded.reviewed_clis, fences, way_out
     ):
         allow()
@@ -1667,7 +1668,7 @@ def main() -> None:
             or folders.holds(target)
         ):
             refuse_target(target, root, primary, fences, folders, way_out)
-    if fences and tool == "Bash":
+    if fences and bash:
         refuse_named_root(segments, root, fences, read_namespaces, way_out, loaded.push_hosts)
         # git and package managers write paths their command lines do not
         # name (`clone_writers`). In an owned clone they are judged by all

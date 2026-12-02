@@ -4471,48 +4471,44 @@ def xargs_is_read_only(args: list[str]) -> bool:
         # `-I {}`: an empty brace pair is no brace expansion in bash or zsh.
         return not has_dynamic_markers(word.replace("{}", ""))
 
-    index = 0
-    while index < len(args):
-        item = args[index]
+    command: str | None = None
+    words = iter(args)
+    for item in words:
         if not literal(item):
             return False
         if item == "--":
-            index += 1
+            command = next(words, None)
             break
         if item.startswith("--"):
             parsed = long_option_kinds(item, XARGS_LONG_OPTIONS)
             if parsed is None:
                 return False
-            kind, value = parsed
-            index += 1
-            if kind == "value" and value is None:
-                if index >= len(args) or not literal(args[index]):
+            # A value option with its value in the next word.
+            if parsed == ("value", None):
+                following = next(words, None)
+                if following is None or not literal(following):
                     return False
-                index += 1
-            continue
-        if not item.startswith("-") or item == "-":
+        elif not shell_option_word(item):
+            command = item
             break
-        cluster = item[1:]
-        index += 1
-        for position, flag in enumerate(cluster):
-            if flag in "nLPsdEIJRSa":
-                if position == len(cluster) - 1:
-                    if index >= len(args) or not literal(args[index]):
-                        return False
-                    index += 1
-                break
-            if flag in "il":
-                break
-            if flag not in "0rtpxo":
-                return False
-    if index == len(args):
+        else:
+            cluster = item[1:]
+            for position, flag in enumerate(cluster):
+                if flag in "nLPsdEIJRSa":
+                    # Its value is the rest of the cluster, or the next word.
+                    if not cluster[position + 1 :]:
+                        following = next(words, None)
+                        if following is None or not literal(following):
+                            return False
+                    break
+                if flag in "il":
+                    break
+                if flag not in "0rtpxo":
+                    return False
+    if command is None:
         return True
-    command = args[index]
-    return (
-        os.path.basename(command) == command
-        and not has_dynamic_markers(command)
-        and command in READ_COMMANDS
-    )
+    # A member of READ_COMMANDS is a bare name, never a path.
+    return not has_dynamic_markers(command) and command in READ_COMMANDS
 
 
 def tee_is_read_only(args: list[str]) -> bool:
@@ -4530,8 +4526,7 @@ def tee_is_read_only(args: list[str]) -> bool:
             or re.fullmatch(r"-[aip]+", item)
         ):
             continue
-        if options and item.startswith("-"):
-            return False
+        # Any other option word is a file here, and no option is /dev/null.
         files.append(item)
     return all(item == os.devnull and expansion_risk(item) is None for item in files)
 
@@ -4542,9 +4537,10 @@ def file_is_read_only(args: list[str]) -> bool:
     for item in args:
         if item == "--":
             return True
-        if item.startswith("--") and len(item) > 2 and "--compile".startswith(item.partition("=")[0]):
+        # `--` itself returned above; `--=x` names nothing but `--compile`'s prefix.
+        if item.startswith("--") and "--compile".startswith(item.partition("=")[0]):
             return False
-        if item.startswith("-") and not item.startswith("--") and "C" in item[1:]:
+        if item.startswith("-") and not item.startswith("--") and "C" in item:
             return False
     return True
 
@@ -4557,9 +4553,7 @@ def base64_is_read_only(args: list[str]) -> bool:
     """
 
     operands = [word for word in args if word not in {"-d", "-D", "--decode"}]
-    return len(operands) <= 1 and not any(
-        word.startswith("-") and word != "-" for word in operands
-    )
+    return len(operands) <= 1 and not any(shell_option_word(word) for word in operands)
 
 
 # `openssl x509` options that only print what a certificate holds. Left out:
@@ -4578,16 +4572,12 @@ def openssl_is_read_only(args: list[str]) -> bool:
 
     if args[:1] != ["x509"]:
         return False
-    index = 1
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args[1:])
+    for word in words:
         if word in OPENSSL_X509_FLAGS:
             continue
-        if word in OPENSSL_X509_VALUES and index < len(args):
-            index += 1
-            continue
-        return False
+        if word not in OPENSSL_X509_VALUES or next(words, None) is None:
+            return False
     return True
 
 
@@ -4619,12 +4609,13 @@ CURL_URL = re.compile(r"(?:https?|file)://", re.IGNORECASE)
 def curl_value_is_read_only(option: str, value: str) -> bool:
     """Whether ``value`` for curl's ``option`` (its short letter) writes nothing."""
 
-    if option == "-X":
-        return value in {"GET", "HEAD"}
-    if option == "-o":
-        return value == "/dev/null"
-    if option == "-w":
-        return not curl_write_out_writes(value) and not has_dynamic_markers(value)
+    match option:
+        case "-X":
+            return value in {"GET", "HEAD"}
+        case "-o":
+            return value == "/dev/null"
+        case "-w":
+            return not curl_write_out_writes(value) and not has_dynamic_markers(value)
     return True
 
 
@@ -4695,36 +4686,28 @@ def curl_is_read_only(args: list[str]) -> bool:
 
     if curl_inherits_writes(args):
         return False
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    for word in words:
         if word.startswith("--"):
             if word in CURL_LONG_FLAGS:
                 continue
-            if word in CURL_LONG_VALUES and index < len(args):
-                if not curl_value_is_read_only(CURL_LONG_VALUES[word], args[index]):
-                    return False
-                index += 1
-                continue
-            return False
-        if word.startswith("-") and len(word) > 1:
+            if word not in CURL_LONG_VALUES:
+                return False
+            value = next(words, None)
+            if value is None or not curl_value_is_read_only(CURL_LONG_VALUES[word], value):
+                return False
+        elif shell_option_word(word):
             for position, letter in enumerate(word[1:], start=1):
                 if letter in CURL_SHORT_FLAGS:
                     continue
                 if letter not in CURL_SHORT_VALUES:
                     return False
-                value = word[position + 1 :]
-                if not value:
-                    if index >= len(args):
-                        return False
-                    value = args[index]
-                    index += 1
-                if not curl_value_is_read_only(f"-{letter}", value):
+                # Its value is the rest of the word, or the next word.
+                value = word[position + 1 :] or next(words, None)
+                if value is None or not curl_value_is_read_only(f"-{letter}", value):
                     return False
                 break
-            continue
-        if CURL_URL.match(word) is None:
+        elif CURL_URL.match(word) is None:
             return False
     return True
 
@@ -4764,9 +4747,6 @@ def curl_config_is_unproven(segments: list[list[str]]) -> bool:
     `curl_environment_is_moved`'s.
     """
 
-    words = [word for segment in segments for word in segment]
-    if not any(os.path.basename(word) == "curl" for word in words):
-        return False
     for segment in segments:
         curl_at = next(
             (i for i, word in enumerate(segment) if os.path.basename(word) == "curl"),
@@ -4774,26 +4754,23 @@ def curl_config_is_unproven(segments: list[list[str]]) -> bool:
         )
         if curl_at is None:
             continue
-        args = segment[curl_at + 1 :]
-        for index, word in enumerate(args):
-            following = args[index + 1] if index + 1 < len(args) else ""
+        _curl, *args = segment[curl_at:]
+        for word, following in zip(args, [*args[1:], ""]):
             if word.startswith("--"):
-                name = word[2:].split("=", 1)[0].lower()
+                name = word[2:].partition("=")[0].lower()
                 if name and "config".startswith(name):
                     return True
-                if name and len(name) > 1 and "write-out".startswith(name) and (
-                    curl_write_out_writes(following)
-                ):
+                # `--write-out` from `--wr`: `--w` is ambiguous to curl.
+                if name[1:] and "write-out".startswith(name) and curl_write_out_writes(following):
                     return True
                 continue
-            if word.startswith("-") and len(word) > 1:
-                cluster = word[1:]
-                if "K" in cluster:
+            if shell_option_word(word):
+                if "K" in word:
                     return True
-                if "w" in cluster:
-                    value = cluster[cluster.index("w") + 1 :] or following
-                    if curl_write_out_writes(value):
-                        return True
+                # The `-w` value is the rest of the cluster, or the next word.
+                _, w, attached = word.partition("w")
+                if w and curl_write_out_writes(attached or following):
+                    return True
             if "%output" in word.lower():
                 return True
     return False
@@ -4828,9 +4805,8 @@ def awk_is_read_only(args: list[str]) -> bool:
     operands). Operands are input files or `name=value` assignments.
     """
 
-    index = 0
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if expansion_risk(item) == "split":
             # It may become several words, `-f file` among them.
             return False
@@ -4839,19 +4815,17 @@ def awk_is_read_only(args: list[str]) -> bool:
             # program sits would then differ by implementation.
             return False
         if item in {"-F", "-v"}:
-            if index + 1 < len(args) and expansion_risk(args[index + 1]) == "split":
+            value = next(words, None)
+            if value is not None and expansion_risk(value) == "split":
                 return False
-            index += 2
-            continue
-        if item.startswith(("-F", "-v")):
-            index += 1
-            continue
-        if item.startswith("-") and item != "-":
-            return False
-        break
-    if index >= len(args):
+        elif not item.startswith(("-F", "-v")):
+            if shell_option_word(item):
+                return False
+            program = item
+            break
+    else:
+        # No program.
         return False
-    program = args[index]
     return not has_dynamic_markers(program) and awk_program_is_read_only(program)
 
 

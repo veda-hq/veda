@@ -6668,5 +6668,207 @@ class DeviceAndSegmentsTest(CompilesCleanly):
                 )
 
 
+class TextToolsAndCurlTest(CompilesCleanly):
+    def test_xargs(self) -> None:
+        for args, read_only in (
+            ([], True),
+            (["ls"], True),
+            (["ls", "-Q"], True),
+            (["rm"], False),
+            (["/bin/ls"], False),
+            (["--", "ls"], True),
+            (["--", "rm"], False),
+            (["--"], True),
+            (["-0", "ls"], True),
+            (["-n", "1", "ls"], True),
+            (["-n1", "ls"], True),
+            (["-n"], False),
+            (["-n", "$x", "ls"], False),
+            (["-I", "{}", "ls"], True),
+            (["-0n", "1", "ls"], True),
+            (["-i", "ls"], True),
+            (["-Q", "ls"], False),
+            (["--null", "ls"], True),
+            (["--max-args", "1", "ls"], True),
+            (["--max-args"], False),
+            (["--max-args=1", "ls"], True),
+            (["--bogus", "ls"], False),
+            (["$x"], False),
+            (["-0", "-n", "1", "-r", "ls"], True),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.xargs_is_read_only(args), read_only)
+
+    def test_tee_file_base64_openssl(self) -> None:
+        for args, read_only in (
+            ([], True),
+            (["/dev/null"], True),
+            (["-a", "/dev/null"], True),
+            (["-ai", "/dev/null"], True),
+            (["--append", "/dev/null"], True),
+            (["--output-error", "/dev/null"], True),
+            (["--output-error=warn", "/dev/null"], True),
+            (["--", "/dev/null"], True),
+            (["--", "-a"], False),
+            (["--", "--", "/dev/null"], False),
+            (["/dev/null", "--", "-a"], False),
+            (["-", "/dev/null"], False),
+            (["x"], False),
+            (["-x"], False),
+        ):
+            with self.subTest(tee=args):
+                self.assertIs(MODULE.tee_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["x"], True),
+            (["--", "-C"], True),
+            (["-C", "x"], False),
+            (["-bC"], False),
+            (["-b"], True),
+            (["--compile"], False),
+            (["--com=x"], False),
+            (["--=x"], False),
+            (["--brief"], True),
+        ):
+            with self.subTest(file=args):
+                self.assertIs(MODULE.file_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["-d"], True),
+            (["-d", "x"], True),
+            (["x", "y"], False),
+            (["-"], True),
+            (["-o", "x"], False),
+        ):
+            with self.subTest(base64=args):
+                self.assertIs(MODULE.base64_is_read_only(args), read_only)
+        for args, read_only in (
+            (["x509"], True),
+            (["x509", "-noout", "-text"], True),
+            (["x509", "-in", "c.pem", "-noout"], True),
+            (["x509", "-in"], False),
+            (["x509", "-out", "x"], False),
+            (["x509", "-noout", "-out", "x"], False),
+            (["req"], False),
+            (["zzz"], False),
+            ([], False),
+        ):
+            with self.subTest(openssl=args):
+                self.assertIs(MODULE.openssl_is_read_only(args), read_only)
+
+    def test_curl(self) -> None:
+        for option, value, read_only in (
+            ("-w", "code", True),
+            ("-w", "@f", False),
+            ("-w", "%output{x}", False),
+            ("-w", "$x", False),
+            ("-X", "GET", True),
+            ("-X", "POST", False),
+            ("-o", "/dev/null", True),
+            ("-o", "x", False),
+            ("-H", "x", True),
+        ):
+            with self.subTest(option=option, value=value):
+                self.assertIs(MODULE.curl_value_is_read_only(option, value), read_only)
+        with mock.patch.object(MODULE, "curl_inherits_writes", return_value=False):
+            for args, read_only in (
+                (["https://x"], True),
+                (["x"], False),
+                (["-s", "https://x"], True),
+                (["-sS", "https://x"], True),
+                (["-sSo", "/dev/null", "https://x"], True),
+                (["-o/dev/null", "https://x"], True),
+                (["-o", "x", "https://x"], False),
+                (["-o"], False),
+                (["-sZ", "https://x"], False),
+                (["-H", "a: b", "-s", "https://x"], True),
+                (["--silent", "https://x"], True),
+                (["--output", "/dev/null", "https://x"], True),
+                (["--output", "x", "https://x"], False),
+                (["--output"], False),
+                (["--bogus", "https://x"], False),
+                (["-", "https://x"], False),
+                (["--header", "a: b", "--fail", "https://x"], True),
+            ):
+                with self.subTest(curl=args):
+                    self.assertIs(MODULE.curl_is_read_only(args), read_only)
+        for segments, unproven in (
+            ([["ls"]], False),
+            ([["zz", "-K", "x"]], False),
+            ([["aa", "-K", "x"]], False),
+            ([["curl", "-K", "x"]], True),
+            ([["/usr/bin/curl", "-sK", "x"]], True),
+            ([["env", "-K", "curl", "u"]], False),
+            ([["a", "-K", "b", "curl", "u"]], False),
+            ([["curl", "--config", "x"]], True),
+            ([["curl", "--c", "x"]], True),
+            ([["curl", "--con=x"]], True),
+            ([["curl", "-w", "@f", "u"]], True),
+            ([["curl", "-w@f", "u"]], True),
+            ([["curl", "-sw", "@f"]], True),
+            ([["curl", "-w", "%{x}", "u"]], False),
+            ([["curl", "--write-out", "@f"]], True),
+            ([["curl", "--wr", "@f"]], True),
+            ([["curl", "--w", "@f"]], False),
+            ([["curl", "--write-out", "x", "-K", "y"]], True),
+            ([["curl", "u", "%output{x}"]], True),
+            ([["ls"], ["curl", "-K", "x"]], True),
+            ([["ls", "-K"], ["curl", "u"]], False),
+        ):
+            with self.subTest(segments=segments):
+                self.assertIs(MODULE.curl_config_is_unproven(segments), unproven)
+
+    def test_awk(self) -> None:
+        for args, read_only in (
+            (["NR==1"], True),
+            (["NR==1", "f"], True),
+            ([], False),
+            (["-F", ":", "NR==1"], True),
+            (["-F:", "NR==1"], True),
+            (["-v", "a=1", "NR==1"], True),
+            (["-va=1", "NR==1"], True),
+            (["-F"], False),
+            (["-x", "NR==1"], False),
+            (["--", "NR==1"], False),
+            (["-f", "p"], False),
+            (["$x"], False),
+            (["-", "x"], True),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(bool(MODULE.awk_is_read_only(args)), read_only)
+
+    def test_option_ends(self) -> None:
+        for args, read_only in (
+            (["+"], False),
+            (["+", "cat"], False),
+            (["--", "cat", "-n"], True),
+            (["--null", "rm"], False),
+            (["--replace", "rm"], False),
+            (["--max-args=1", "cat"], True),
+            (["--max-args", "1", "cat"], True),
+            (["-n1", "rm"], False),
+            (["-n1", "cat"], True),
+            (["-iz", "cat"], True),
+        ):
+            with self.subTest(xargs=args):
+                self.assertIs(MODULE.xargs_is_read_only(args), read_only)
+        for args, read_only in (
+            (["-a", "x"], False),
+            (["-a", "/dev/null"], True),
+            (["-z"], False),
+            (["-"], False),
+            (["--", "-a"], False),
+            (["--", "/dev/null"], True),
+        ):
+            with self.subTest(tee=args):
+                self.assertIs(MODULE.tee_is_read_only(args), read_only)
+        self.assertIs(MODULE.file_is_read_only(["+", "-C"]), False)
+        self.assertIs(MODULE.curl_value_is_read_only("-H", "@headers"), True)
+        self.assertIs(MODULE.curl_value_is_read_only("-w", "@format"), False)
+        with mock.patch.object(MODULE, "curl_inherits_writes", return_value=False):
+            self.assertIs(MODULE.curl_is_read_only(["--silent", "--bogus"]), False)
+        self.assertIs(MODULE.printf_is_read_only([]), True)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -749,6 +749,11 @@ GIT_CONFIG_FILE = re.compile(
 )
 
 
+# The writers that take a target directory, each with its short options that
+# take a value (GNU coreutils' cp, ln and install).
+TARGET_DIRECTORY_WRITERS = {"cp": "S", "ln": "S", "install": "Sgmo"}
+
+
 def writes_git_config(path: str) -> bool:
     """Whether a literal write target names git's config or hooks, as written or
     with `.`, `..` and doubled slashes resolved (`.git/./config`, `.git//config`,
@@ -1279,18 +1284,33 @@ class Analyzer:
     @staticmethod
     def written_operands(name: str, operands: list[Word]) -> list[Word]:
         """The operands ``name`` may write. cp, ln and install write only their
-        destination (the last operand, or ``-t DIR``), so copying .git/config
-        out is a read; every other writer is judged on all its operands."""
+        destination (the last operand, or the target directory), so copying
+        .git/config out is a read; every other writer is judged on all its
+        operands.
 
-        if name not in ("cp", "ln", "install"):
+        The target directory is given as GNU reads it: ``-t DIR``, ``-tDIR``,
+        the last letter of a cluster (``-rt DIR``), or ``--target-directory``
+        with its value attached or next, by any prefix that names it
+        (``--target=DIR``, ``--t DIR``)."""
+
+        if name not in TARGET_DIRECTORY_WRITERS:
             return operands
         for index, word in enumerate(operands):
-            if word.text in ("-t", "--target-directory"):
-                target = operands[index + 1 : index + 2]
-                if target:
-                    return target
-            if word.text.startswith("--target-directory="):
-                return [word]
+            option, equals, attached = word.text.partition("=")
+            # Past a short option that takes a value, the rest of the cluster
+            # is that value: `cp -Stmp` sets a suffix, and has no -t.
+            cluster = re.fullmatch(rf"-[^-{TARGET_DIRECTORY_WRITERS[name]}]*?t(.*)", word.text, re.S)
+            if len(option) > 2 and "--target-directory".startswith(option):
+                value = attached if equals else ""
+            elif cluster:
+                value = cluster.group(1)
+            else:
+                continue
+            if value:
+                return [Word(text=value, dynamic=word.dynamic)]
+            target = operands[index + 1 : index + 2]
+            if target:
+                return target
         if any(word.dynamic for word in operands):
             return operands
         plain = [word for word in operands if not word.text.startswith("-")]

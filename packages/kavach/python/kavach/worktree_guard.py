@@ -818,7 +818,8 @@ def unreadable_constructs(
             # is not a second unknown program.
             continue
         if head in INTERPRETERS or re.fullmatch(r"python[0-9]+(\.[0-9]+)*", head):
-            inline = next((word.text for word in words[1:] if word.text in inline_flags(head)), None)
+            # The interpreter's own word is never one of its flags.
+            inline = next((word.text for word in words if word.text in inline_flags(head)), None)
             if inline is not None:
                 add(f"an inline {head} program (`{head} {inline}`)")
             elif any(not word.text.startswith("-") for word in words[1:]):
@@ -831,23 +832,24 @@ def unreadable_constructs(
             # as a construct, so name the push whose destination it hides.
             texts = [word.text for word in words]
             verb, _ = boundary.git_command(texts, None)
-            if verb is not None and verb < len(texts) and texts[verb] in {"push", "send-pack"}:
+            if verb is not None and texts[verb : verb + 1] in (["push"], ["send-pack"]):
                 add(f"`git {texts[verb]}` with an expansion on its line, whose destination the guard cannot place")
         if not own and boundary.mutation_directories(
             shlex.join(word.text for word in words), cwd, push_hosts=push_hosts
         ) is None:
             texts = [word.text for word in words]
+            args = texts[1:]
             verb, _ = boundary.git_command(texts, None) if head == "git" else (None, None)
-            if verb is not None and verb < len(texts) and texts[verb] in {"push", "send-pack"}:
+            # git_command's verb is a word's index, or len(texts) with none.
+            named = texts[verb : verb + 1] if verb is not None else []
+            if named in (["push"], ["send-pack"]):
                 add(
                     f"`git {texts[verb]}` to a repository the guard cannot place "
                     f"(only a URL on a host worktree.pushHosts lists, {listed(push_hosts)}, "
                     "or this repository itself, is placed)"
                 )
             elif (
-                verb is not None
-                and verb < len(texts)
-                and texts[verb] in {"remote", "config", "fetch", "pull"}
+                named in (["remote"], ["config"], ["fetch"], ["pull"])
                 and boundary.git_remote_url_writes(texts[verb], texts[verb + 1 :]) not in (None, ([], [], []))
             ):
                 add(
@@ -855,18 +857,18 @@ def unreadable_constructs(
                     "that the guard cannot place (only a URL on a host worktree.pushHosts lists, "
                     f"{listed(push_hosts)}, or this repository itself)"
                 )
-            elif verb is not None and verb < len(texts):
+            elif named:
                 # An alias, a verb git does not list, or a form of a known
                 # verb the guard does not place (`config core.fsmonitor`).
                 add(f"`git {shown(texts[verb])}`, a git command or option whose writes the guard does not read")
-            elif head in boundary.GIT_RUNNERS and any(os.path.basename(text) == "git" for text in texts[1:]):
+            elif head in boundary.GIT_RUNNERS and any(os.path.basename(text) == "git" for text in args):
                 # `pnpm add git` names a package, but is refused the same
                 # way: the word, not where it sits, is what fails closed.
                 add(
                     f"`{head}` with `git` on its line, which the guard reads only "
                     "when `git` is the command itself"
                 )
-            elif head == "pnpm" and boundary.pnpm_folder_unplaced(texts[1:], cwd):
+            elif head == "pnpm" and boundary.pnpm_folder_unplaced(args, cwd):
                 add(
                     "`pnpm` with a folder the guard cannot place: one named before the "
                     "subcommand and moved again after it (`--dir`, `-C`, `-w`, `-r`, `--filter`, "
@@ -874,20 +876,19 @@ def unreadable_constructs(
                     "`pack` folder not named once before `pack`; name the folder once, before the "
                     "subcommand (`pnpm --dir <folder> pack`)"
                 )
-            elif head in boundary.GIT_RUNNERS and boundary.runner_runs_shell_program(head, texts[1:]):
+            elif head in boundary.GIT_RUNNERS and boundary.runner_runs_shell_program(head, args):
                 add(
                     f"`{head}` handing a shell a program (`sh -c`, or its own shell mode), "
                     "which the guard does not read"
                 )
-            elif head in boundary.GIT_RUNNERS and boundary.runner_runs_inline_program(head, texts[1:]):
+            elif head in boundary.GIT_RUNNERS and boundary.runner_runs_inline_program(head, args):
                 add(
                     f"`{head}` handing an interpreter an inline program or its standard input "
                     "(`node -e`, `python3 -c`, or no script), or an option the guard does not "
                     "list for it, which the guard does not read"
                 )
-            elif head in boundary.GIT_RUNNERS and boundary.runner_program_targets(
-                head, texts[1:], cwd, push_hosts=push_hosts
-            ) is None:
+            # Any other program's is [], never None: no runner, no slot.
+            elif boundary.runner_program_targets(head, args, cwd, push_hosts=push_hosts) is None:
                 add(
                     f"`{head}` starting a program the guard reads as it would without `{head}` and "
                     "cannot prove (`deno eval`, `xargs`), a package or tool it would download or put "
@@ -921,7 +922,8 @@ def listed(hosts: Sequence[str]) -> str:
 
 
 def joined(items: list[str]) -> str:
-    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+    # "A", "A and B", "A, B and C": with one item, the empty list before it drops out.
+    return " and ".join(filter(None, [", ".join(items[:-1]), items[-1]]))
 
 
 def unresolved(
@@ -934,7 +936,7 @@ def unresolved(
     it could not be read and the way out. The leading words stay as they
     were, so earlier logs and searches still match."""
 
-    if tool != "Bash":
+    if tool not in ("Bash",):
         return (
             f"{UNRESOLVED}: the file path cannot be read as one place. "
             "Give the tool an absolute path inside this worktree."
@@ -965,7 +967,7 @@ def run_folders(segments: list[Any]) -> set[Path]:
     folders: set[Path] = set()
     for words, current, *_rest in segments:
         folder = current
-        if os.path.basename(words[0]) == "git":
+        if os.path.basename(words[0]) in {"git"}:
             _verb, git_target = boundary.git_command(list(words), current)
             folder = git_target or current
         folders.add(folder)
@@ -985,17 +987,18 @@ def not_owned(
     the places it writes. The leading words stay as they were, so earlier
     logs and searches still match."""
 
-    if targets is None and tool != "Bash":
+    bash = tool in ("Bash",)
+    if targets is None and not bash:
         return f"{NOT_OWNED}. The tool's file path cannot be read as one place."
     # A folder a command runs in is counted as a write there with every
     # file it names: it comes last, said as that, so the files show first.
-    folders = run_folders(segments or []) if tool == "Bash" else set()
+    folders = run_folders(segments or []) if bash else set()
     unique = list(dict.fromkeys(targets or []))
     places = [place for place in unique if place not in folders] + [
         place for place in unique if place in folders
     ]
     if not places:
-        if tool != "Bash":
+        if not bash:
             return f"{NOT_OWNED}."
         found = unreadable_found(boundary.tool_command(values), cwd, push_hosts)
         if not found:
@@ -1188,7 +1191,7 @@ def refuse_during_push(tool: object, targets: list[Path], root: Path) -> None:
     run = live_push(root)
     if run is None:
         return
-    if tool == "Bash":
+    if tool in ("Bash",):
         what = "this command may write in it"
     else:
         changed = [target for target in inside if not git_ignores(checkout, target.resolve())]
@@ -1272,9 +1275,12 @@ def in_fence(target: Path, fence: Path) -> bool:
     if boundary.is_inside(resolved, fence):
         return True
     anchor, rest = fence, []
-    while not os.path.lexists(anchor) and anchor != anchor.parent:
-        rest.insert(0, anchor.name.casefold())
-        anchor = anchor.parent
+    # The fence is resolved, so the walk ends at the root, which exists:
+    # one step at most for each part of it.
+    for _part in fence.parts:
+        if not os.path.lexists(anchor):  # once it exists, the rest of the walk stays put
+            rest.insert(0, anchor.name.casefold())
+            anchor = anchor.parent
     for ancestor in (resolved, *resolved.parents):
         try:
             same = os.path.samefile(ancestor, anchor)

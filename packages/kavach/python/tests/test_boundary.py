@@ -5632,6 +5632,7 @@ class GitFileWritersTest(CompilesCleanly):
             (["m", "-x"], []),
             (["--", "-x"], []),
             (["-", "-x"], []),
+            (["-+"], None),
             (["-d3", "-ofoo"], ["foo"]),
             (["--keep-cr"], []),
         ):

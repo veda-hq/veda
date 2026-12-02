@@ -1992,8 +1992,7 @@ def git_merge_file_outputs(args: list[str]) -> list[str] | None:
     for word in words:
         if word == "--":
             operands.extend(words)
-            break
-        if word.startswith("--"):
+        elif word.startswith("--"):
             name, has_value, _ = word.partition("=")
             option = git_long_option(name, GIT_MERGE_FILE_OPTIONS)
             if option is None:

@@ -4374,8 +4374,8 @@ def option_words_are_read_only(
             parsed = long_option_kinds(item, long_options)
             if parsed is None:
                 return None
-            kind, value = parsed
-            if kind == "value" and value is None and next(words, None) is None:
+            # A value option with its value in the next word.
+            if parsed == ("value", None) and next(words, None) is None:
                 return None
         elif shell_option_word(item):
             cluster = item[1:]
@@ -4483,8 +4483,8 @@ def xargs_is_read_only(args: list[str]) -> bool:
             parsed = long_option_kinds(item, XARGS_LONG_OPTIONS)
             if parsed is None:
                 return False
-            kind, value = parsed
-            if kind == "value" and value is None:
+            # A value option with its value in the next word.
+            if parsed == ("value", None):
                 following = next(words, None)
                 if following is None or not literal(following):
                     return False
@@ -4526,8 +4526,7 @@ def tee_is_read_only(args: list[str]) -> bool:
             or re.fullmatch(r"-[aip]+", item)
         ):
             continue
-        if options and item.startswith("-"):
-            return False
+        # Any other option word is a file here, and no option is /dev/null.
         files.append(item)
     return all(item == os.devnull and expansion_risk(item) is None for item in files)
 
@@ -4610,12 +4609,13 @@ CURL_URL = re.compile(r"(?:https?|file)://", re.IGNORECASE)
 def curl_value_is_read_only(option: str, value: str) -> bool:
     """Whether ``value`` for curl's ``option`` (its short letter) writes nothing."""
 
-    if option == "-X":
-        return value in {"GET", "HEAD"}
-    if option == "-o":
-        return value == "/dev/null"
-    if option == "-w":
-        return not curl_write_out_writes(value) and not has_dynamic_markers(value)
+    match option:
+        case "-X":
+            return value in {"GET", "HEAD"}
+        case "-o":
+            return value == "/dev/null"
+        case "-w":
+            return not curl_write_out_writes(value) and not has_dynamic_markers(value)
     return True
 
 
@@ -4747,9 +4747,6 @@ def curl_config_is_unproven(segments: list[list[str]]) -> bool:
     `curl_environment_is_moved`'s.
     """
 
-    words = [word for segment in segments for word in segment]
-    if not any(os.path.basename(word) == "curl" for word in words):
-        return False
     for segment in segments:
         curl_at = next(
             (i for i, word in enumerate(segment) if os.path.basename(word) == "curl"),
@@ -4849,7 +4846,7 @@ def awk_program_is_read_only(program: str) -> bool:
     in_print = False
     parens = 0
     braces = 0
-    while index < len(program):
+    while index in range(len(program)):
         character = program[index]
         following = program[index + 1 : index + 2]
         if character == '"':
@@ -4896,7 +4893,7 @@ def awk_program_is_read_only(program: str) -> bool:
             continue
         if character == ">" and in_print:
             return False
-        if character in "+-" and following == character:
+        if character + following in {"++", "--"}:
             # `x++` keeps an operand before it; `++x` had none to keep.
             index += 2
             continue
@@ -4928,10 +4925,11 @@ def awk_program_is_read_only(program: str) -> bool:
 AWK_STRING = re.compile(r'"(?:[^"\\\n]|\\[\s\S])*"')
 AWK_REGEX = re.compile(r"/(?:[^/\\\n\[]|\\[\s\S]|\[[\s\S][^\]]*\])*/")
 AWK_COMMENT = re.compile(r"#[^\n]*")
-# A name's letters, digits and `_` (its first is a letter or `_`), and a
-# number's letters, digits and dots.
-AWK_WORD = re.compile(r"\w*")
-AWK_NUMBER = re.compile(r"(?:[^\W_]|\.)*")
+# A name: its first character (a letter or `_`), then letters, digits and
+# `_`. A number: its first character (a digit or `.`), then letters, digits
+# and dots. Each takes its first character whatever it is.
+AWK_WORD = re.compile(r".\w*", re.DOTALL)
+AWK_NUMBER = re.compile(r".(?:[^\W_]|\.)*", re.DOTALL)
 
 
 # `gh` subcommands that only read GitHub. An extension cannot shadow a built-in

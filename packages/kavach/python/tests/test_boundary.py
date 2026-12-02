@@ -6557,6 +6557,8 @@ class DeviceAndSegmentsTest(CompilesCleanly):
                 (["backup", "-all", "-f", "b.ab"], at("b.ab")),
                 (["backup", "-f"], None),
                 (["backup", "-fb.ab"], None),
+                (["backup", "-fb"], None),
+                (["abc"], None),
                 (["keygen", "k"], at("k", "k.pub")),
                 (["keygen"], None),
                 (["keygen", "a", "b"], None),
@@ -6609,6 +6611,7 @@ class DeviceAndSegmentsTest(CompilesCleanly):
             (["--", "-r"], False),
             (["--", "x"], True),
             (["x", "-r"], False),
+            (["+x"], False),
             (["PATH"], False),
         ):
             with self.subTest(read=args):
@@ -6834,6 +6837,38 @@ class TextToolsAndCurlTest(CompilesCleanly):
             with self.subTest(args=args):
                 self.assertIs(bool(MODULE.awk_is_read_only(args)), read_only)
 
+    def test_option_ends(self) -> None:
+        for args, read_only in (
+            (["+"], False),
+            (["+", "cat"], False),
+            (["--", "cat", "-n"], True),
+            (["--null", "rm"], False),
+            (["--replace", "rm"], False),
+            (["--max-args=1", "cat"], True),
+            (["--max-args", "1", "cat"], True),
+            (["-n1", "rm"], False),
+            (["-n1", "cat"], True),
+            (["-iz", "cat"], True),
+        ):
+            with self.subTest(xargs=args):
+                self.assertIs(MODULE.xargs_is_read_only(args), read_only)
+        for args, read_only in (
+            (["-a", "x"], False),
+            (["-a", "/dev/null"], True),
+            (["-z"], False),
+            (["-"], False),
+            (["--", "-a"], False),
+            (["--", "/dev/null"], True),
+        ):
+            with self.subTest(tee=args):
+                self.assertIs(MODULE.tee_is_read_only(args), read_only)
+        self.assertIs(MODULE.file_is_read_only(["+", "-C"]), False)
+        self.assertIs(MODULE.curl_value_is_read_only("-H", "@headers"), True)
+        self.assertIs(MODULE.curl_value_is_read_only("-w", "@format"), False)
+        with mock.patch.object(MODULE, "curl_inherits_writes", return_value=False):
+            self.assertIs(MODULE.curl_is_read_only(["--silent", "--bogus"]), False)
+        self.assertIs(MODULE.printf_is_read_only([]), True)
+
 
 class AwkProgramAndGhTest(CompilesCleanly):
     def test_awk_programs(self) -> None:
@@ -6942,6 +6977,28 @@ class AwkProgramAndGhTest(CompilesCleanly):
         ):
             with self.subTest(api=args):
                 self.assertIs(MODULE.gh_api_is_read_only(args), read_only)
+
+
+    def test_awk_tokens_after_operands(self) -> None:
+        for program, read_only in (
+            ('"a" / 2', True),
+            ("# c\nsystem", False),
+            ("/a/ / 2", True),
+            ("x |1", False),
+            ("(1", False),
+            ("a|~b", False),
+            ("a||(b)", True),
+            ("a || /)/", True),
+            ("print 1;; x > 1", True),
+            ("a +/)/", True),
+            ("a - /)/", True),
+            ("((a))", True),
+            ("{{a}}", True),
+            ("{print 1} x > 1", True),
+        ):
+            with self.subTest(program=program):
+                self.assertIs(MODULE.awk_program_is_read_only(program), read_only)
+        self.assertIs(MODULE.gh_api_is_read_only(["-f", "query=query x", "graphql"]), True)
 
 
 if __name__ == "__main__":

@@ -4842,52 +4842,35 @@ def awk_program_is_read_only(program: str) -> bool:
     """
 
     index = 0
-    length = len(program)
     operand = False
     in_print = False
     parens = 0
     braces = 0
-    while index < length:
+    while index in range(len(program)):
         character = program[index]
+        following = program[index + 1 : index + 2]
         if character == '"':
-            index += 1
-            while index < length and program[index] != '"':
-                if program[index] == "\n":
-                    return False
-                index += 2 if program[index] == "\\" else 1
-            if index >= length:
+            string = AWK_STRING.match(program, index)
+            if string is None:
                 return False
-            index += 1
+            index = string.end()
             operand = True
             continue
         if character == "#":
-            newline = program.find("\n", index)
-            index = length if newline < 0 else newline
+            index = AWK_COMMENT.match(program, index).end()
             continue
         if character in " \t\r":
-            index += 1
+            index += len(character)
             continue
         if character == "/" and not operand:
-            index += 1
-            while index < length and program[index] != "/":
-                if program[index] == "\n":
-                    return False
-                if program[index] == "[":
-                    close = program.find("]", index + 2)
-                    if close < 0:
-                        return False
-                    index = close + 1
-                    continue
-                index += 2 if program[index] == "\\" else 1
-            if index >= length:
+            regex = AWK_REGEX.match(program, index)
+            if regex is None:
                 return False
-            index += 1
+            index = regex.end()
             operand = True
             continue
         if character.isalpha() or character == "_":
-            end = index
-            while end < length and (program[end].isalnum() or program[end] == "_"):
-                end += 1
+            end = AWK_WORD.match(program, index).end()
             word = program[index:end]
             if word == "system":
                 return False
@@ -4896,22 +4879,21 @@ def awk_program_is_read_only(program: str) -> bool:
             operand = word not in AWK_KEYWORDS_BEFORE_OPERAND
             index = end
             continue
-        if character.isdigit() or (character == "." and program[index + 1 : index + 2].isdigit()):
-            while index < length and (program[index].isalnum() or program[index] == "."):
-                index += 1
+        if character.isdigit() or (character == "." and following.isdigit()):
+            index = AWK_NUMBER.match(program, index).end()
             operand = True
             continue
         if character in "@`\\":
             return False
         if character == "|":
-            if program[index + 1 : index + 2] != "|":
+            if following != "|":
                 return False
             index += 2
             operand = False
             continue
         if character == ">" and in_print:
             return False
-        if character in "+-" and program[index + 1 : index + 2] == character:
+        if character + following in {"++", "--"}:
             # `x++` keeps an operand before it; `++x` had none to keep.
             index += 2
             continue
@@ -4932,8 +4914,22 @@ def awk_program_is_read_only(program: str) -> bool:
         elif character in ";\n":
             in_print = False
         operand = character in ")]"
-        index += 1
-    return parens == 0 and braces == 0
+        index += len(character)
+    return not parens and not braces
+
+
+# awk's tokens, each from its first character. A string or regex that does
+# not close on its line (a newline escaped by `\` aside) does not match. In a
+# regex, a bracket expression runs past the character after its `[` to the
+# next `]`.
+AWK_STRING = re.compile(r'"(?:[^"\\\n]|\\[\s\S])*"')
+AWK_REGEX = re.compile(r"/(?:[^/\\\n\[]|\\[\s\S]|\[[\s\S][^\]]*\])*/")
+AWK_COMMENT = re.compile(r"#[^\n]*")
+# A name: its first character (a letter or `_`), then letters, digits and
+# `_`. A number: its first character (a digit or `.`), then letters, digits
+# and dots. Each takes its first character whatever it is.
+AWK_WORD = re.compile(r".\w*", re.DOTALL)
+AWK_NUMBER = re.compile(r".(?:[^\W_]|\.)*", re.DOTALL)
 
 
 # `gh` subcommands that only read GitHub. An extension cannot shadow a built-in
@@ -4984,34 +4980,29 @@ def gh_api_is_read_only(args: list[str]) -> bool:
     flags = {"--paginate", "--slurp", "-i", "--include", "--silent", "--verbose"}
     fields: list[str] = []
     endpoint: str | None = None
-    index = 0
-    while index < len(args):
-        item = args[index]
-        index += 1
+    words = iter(args)
+    for item in words:
         if item in values:
             # A value option with nothing after it would take the next word
             # in another reading: refuse rather than guess the endpoint.
-            if index >= len(args):
+            if next(words, None) is None:
                 return False
-            index += 1
             continue
-        if item.startswith("--") and "=" in item and item.split("=", 1)[0] in values:
+        name, equals, attached = item.partition("=")
+        if item.startswith("--") and equals and name in values:
             continue
         if item in flags:
             continue
         if item in {"-X", "--method"} or item.startswith("--method="):
-            method = item.split("=", 1)[1] if "=" in item else (
-                args[index] if index < len(args) else ""
-            )
-            index += 0 if "=" in item else 1
+            method = attached if equals else next(words, "")
             if method.upper() != "GET":
                 return False
             continue
         if item in {"-f", "-F", "--field", "--raw-field"}:
-            if index >= len(args):
+            field = next(words, None)
+            if field is None:
                 return False
-            fields.append(args[index])
-            index += 1
+            fields.append(field)
             continue
         if item.startswith("-"):
             return False

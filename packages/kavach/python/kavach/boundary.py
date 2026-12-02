@@ -2782,6 +2782,8 @@ def git_transport_operands(
 GIT_REMOTE_SCHEMES = re.compile(r"(?:https?|ssh|git)://[^/]")
 GIT_HELPER_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*::")
 GIT_SCHEME_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+# A URL's authority: everything up to a `/`, `?` or `#`.
+URL_AUTHORITY = re.compile(r"[^/?#]*")
 
 
 # The hosts a push may go to when the settings list none
@@ -2808,22 +2810,23 @@ def git_url_local_path(url: str, hosts: Sequence[str] = DEFAULT_PUSH_HOSTS) -> s
         return None
     if GIT_REMOTE_SCHEMES.match(url):
         # `/`, `?` and `#` each end the authority (`http://localhost#x/r`).
-        authority = re.split(r"[/?#]", url.split("://", 1)[1], maxsplit=1)[0]
+        authority = URL_AUTHORITY.match(url.partition("://")[2]).group()
         return "" if git_host_is_listed(authority, hosts) else None
     if url.startswith("file://"):
-        rest = url[len("file://"):]
-        slash = rest.find("/")
-        return None if slash < 0 or "%" in rest else rest[slash:]
+        rest = url.removeprefix("file://")
+        _host, slash, path = rest.partition("/")
+        return None if not slash or "%" in rest else slash + path
     if GIT_SCHEME_URL.match(url):
         return None
-    colon, slash = url.find(":"), url.find("/")
-    if colon >= 0 and not (0 <= slash < colon):
-        # scp-like `[user@]host:path`, or `[user@][host]:path` for IPv6.
-        if url.startswith("[") or "@[" in url.partition(":")[0] + ":":
-            closing = url.find("]")
-            authority = url[: closing + 1] if closing >= 0 else url
+    before, colon, _ = url.partition(":")
+    if colon and "/" not in before:
+        # scp-like `[user@]host:path`, or `[user@][host]:path` for IPv6,
+        # whose authority runs to the first `]` (or is all of it).
+        if url.startswith("[") or "@[" in before:
+            head, closing, _ = url.partition("]")
+            authority = head + closing
         else:
-            authority = url[:colon]
+            authority = before
         return "" if git_host_is_listed(authority, hosts) else None
     return None if url.startswith("~") else url
 
@@ -2837,7 +2840,8 @@ def git_url_host(authority: str) -> str | None:
         return None
     if host.startswith("["):
         host = host[1:].partition("]")[0]
-    elif host.count(":") == 1:
+    elif host.count(":") < 2:
+        # A port, or none; two colons or more are an IPv6 address.
         host = host.partition(":")[0]
     host = host.rstrip(".").lower()
     return host or None
@@ -2865,9 +2869,9 @@ def git_host_is_this_machine(authority: str) -> bool:
         return True
     if host == "localhost" or host.endswith(".localhost"):
         return True
-    names = {socket.gethostname().lower().rstrip(".")}
-    names |= {name.removesuffix(".local") for name in names} | {f"{name.removesuffix('.local')}.local" for name in names}
-    if host in names:
+    name = socket.gethostname().lower().rstrip(".")
+    bare = name.removesuffix(".local")
+    if host in {name, bare, f"{bare}.local"}:
         return True
     try:
         address = ipaddress.ip_address(host)
@@ -2939,13 +2943,12 @@ def git_push_config(cwd: Path) -> GitPushConfig | None:
             return None
         section, _, rest = key.partition(".")
         subsection, _, name = rest.rpartition(".")
-        if section == "remote" and not subsection:
-            config.defaults.append(value)
-        elif section == "remote":
-            config.remotes.setdefault(subsection, []).append(value)
-        elif section == "url":
+        if section == "url":
             config.rewrites.append((subsection, value))
+        elif section == "remote" and subsection:
+            config.remotes.setdefault(subsection, []).append(value)
         else:
+            # `remote.pushDefault`, or a branch's `remote`/`pushRemote`.
             config.defaults.append(value)
     return config
 
@@ -2984,6 +2987,29 @@ GIT_REMOTE_ADD_FLAGS = frozenset({"-f", "--fetch", "--no-fetch", "--tags", "--no
 GIT_REMOTE_ADD_VALUES = frozenset({"-t", "--track", "-m", "--master"})
 
 
+class GitRemoteUrlOptions(NamedTuple):
+    """The options of a `git remote` subcommand that writes a URL."""
+
+    flags: frozenset[str]
+    # Taking the next word.
+    values: frozenset[str]
+    # Taking `=<value>`.
+    attached: frozenset[str]
+    # Dropping a URL rather than writing one.
+    drop: frozenset[str]
+
+
+GIT_REMOTE_URL_OPTIONS = {
+    "add": GitRemoteUrlOptions(
+        GIT_REMOTE_ADD_FLAGS, GIT_REMOTE_ADD_VALUES,
+        frozenset({"--mirror", "--track", "--master"}), frozenset(),
+    ),
+    "set-url": GitRemoteUrlOptions(
+        frozenset({"--push", "--add"}), frozenset(), frozenset(), frozenset({"--delete"}),
+    ),
+}
+
+
 class GitConfigWrites(NamedTuple):
     """What a git command writes into the config that a push reads
     (`git_remote_url_writes`)."""
@@ -3010,13 +3036,15 @@ def git_remote_url_writes(verb: str, args: list[str]) -> GitConfigWrites | None:
         settings: list[tuple[str, str]] = []
         if git_config_file_outputs(args, settings) is None:
             return None
-        branch = [value for key, value in settings if key.partition(".")[0].lower() == "branch"]
-        urls = [value for key, value in settings if key.partition(".")[0].lower() != "branch"]
+        # Each setting is a remote's URL or a branch's remote.
+        branch = [value for key, value in settings if key.lower().startswith("branch.")]
+        urls = [value for key, value in settings if not key.lower().startswith("branch.")]
         return GitConfigWrites(urls, branch, [])
     if verb in {"fetch", "pull"}:
+        # `--set-upstream`, abbreviated to `--set` at the shortest.
         upstream = [
             word for word in args
-            if git_long_prefix(word, "--set-upstream") and len(word.partition("=")[0]) >= len("--set")
+            if git_long_prefix(word, "--set-upstream") and word.startswith("--set")
         ]
         if not upstream:
             return GitConfigWrites([], [], [])
@@ -3030,45 +3058,37 @@ def git_remote_url_writes(verb: str, args: list[str]) -> GitConfigWrites | None:
         return GitConfigWrites([], [], [])
     # `git remote -v add`: only `-v`/`--verbose` may come before the
     # subcommand (git 2.54); any other option there is not read.
-    while args and args[0] in {"-v", "--verbose"}:
-        args = args[1:]
-    if args and args[0].startswith("-"):
+    words = iter(args)
+    subcommand = next((word for word in words if word not in {"-v", "--verbose"}), None)
+    if subcommand is None:
+        return GitConfigWrites([], [], [])
+    if subcommand.startswith("-"):
         return None
-    if args and args[0] == "rename":
+    if subcommand == "rename":
         # `git remote rename [--[no-]progress] <old> <new>` moves <old>'s
         # URLs to <new> (git 2.54 moved `../backup` into `remote.origin.url`),
         # so another session's `git push <new>` goes where <old> did.
-        names = [word for word in args[1:] if word not in {"--progress", "--no-progress"}]
+        names = [word for word in words if word not in {"--progress", "--no-progress"}]
         if any(word.startswith("-") for word in names):
             return None
         return GitConfigWrites([], [], names[:1])
-    if not args or args[0] not in {"add", "set-url"}:
+    options = GIT_REMOTE_URL_OPTIONS.get(subcommand)
+    if options is None:
         return GitConfigWrites([], [], [])
     operands: list[str] = []
-    index = 1
-    while index < len(args):
-        word = args[index]
-        index += 1
+    for word in words:
         if word == "--":
-            operands.extend(args[index:])
-            break
-        if not word.startswith("-"):
+            operands.extend(words)
+        elif not word.startswith("-"):
             operands.append(word)
-        elif args[0] == "set-url" and word in {"--push", "--add"}:
-            continue
-        elif args[0] == "set-url" and word == "--delete":
+        elif word in options.drop:
             return GitConfigWrites([], [], [])
-        elif args[0] == "add" and (word in GIT_REMOTE_ADD_FLAGS or word.startswith("--mirror=")):
-            continue
-        elif args[0] == "add" and word in GIT_REMOTE_ADD_VALUES:
-            index += 1
-        elif args[0] == "add" and word.partition("=")[0] in GIT_REMOTE_ADD_VALUES - {"-t", "-m"}:
-            continue
-        else:
+        elif word in options.values:
+            next(words, None)
+        elif word not in options.flags and word.partition("=")[0] not in options.attached:
             return None
-    if len(operands) < 2:
-        return GitConfigWrites([], [], [])
-    return GitConfigWrites([operands[1]], [], [])
+    # `<name> <url>`: the URL is the second operand.
+    return GitConfigWrites(operands[1:2], [], [])
 
 
 def git_destination_is_placed(

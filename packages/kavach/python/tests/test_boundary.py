@@ -5313,5 +5313,196 @@ class EffectiveSegmentTest(CompilesCleanly):
                 self.assertEqual(MODULE.effective_segment(words), segment)
 
 
+class EffectiveSegmentWrappersTest(CompilesCleanly):
+    def test_time_nice_and_builtin(self) -> None:
+        for words, segment in (
+            (["time", "-p", "-x", "ls"], None),
+            (["time", "ls", "-l"], (["ls", "-l"], True, False)),
+            (["time", "env", "ls"], (["ls"], True, False)),
+            (["time", "--", "ls"], (["ls"], True, False)),
+            (["nice", "ls"], (["ls"], True, False)),
+            (["nice", "-n", "5", "ls"], (["ls"], True, False)),
+            (["nice", "-n"], None),
+            (["nice", "-n", "x", "ls"], None),
+            (["nice", "--adjustment", "-3", "ls"], (["ls"], True, False)),
+            (["nice", "--adjustment=5", "ls"], (["ls"], True, False)),
+            (["nice", "--adjustment=x"], None),
+            (["nice", "-5", "ls"], (["ls"], True, False)),
+            (["nice", "--", "-x"], (["-x"], True, False)),
+            (["nice", "-", "ls"], None),
+            (["nice", "+5"], None),
+            (["nice", "-n", "5", "-3", "ls"], (["ls"], True, False)),
+            (["nice", "--adjustment=5", "-3", "ls"], (["ls"], True, False)),
+            (["nice", "-5", "-3", "ls"], (["ls"], True, False)),
+            (["nice", "ls", "-l"], (["ls", "-l"], True, False)),
+            (["nice", "env", "ls"], (["ls"], True, False)),
+            (["builtin"], ([], True, False)),
+            (["builtin", "--", "ls"], (["ls"], True, False)),
+            (["builtin", "ls"], (["ls"], True, False)),
+            (["builtin", "-", "ls"], (["-", "ls"], True, False)),
+            (["noglob", "ls"], (["ls"], True, False)),
+            (["builtin", "env", "ls"], (["ls"], True, False)),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.effective_segment(words), segment)
+
+
+class GitReadersTest(CompilesCleanly):
+    def test_a_nested_git_c(self) -> None:
+        for words, nested in (
+            (["x", "git", "-C"], True),
+            (["x", "/usr/bin/git", "y", "-C", "d"], True),
+            (["git", "-C", "x"], False),
+            (["x", "git"], False),
+            (["x", "-C", "git"], False),
+            (["x", "ls", "-C"], False),
+            (["x", "a", "-C"], False),
+            (["x", "git", "-A"], False),
+            (["x", "git", "y", "-D"], False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(MODULE.contains_nested_git_c(words), nested)
+
+    def test_git_reads(self) -> None:
+        for words, read_only in (
+            (["git", "-c", "a=b", "log"], False),
+            (["git", "--config-env=a=B", "log"], False),
+            (["git"], True),
+            (["git", "stash", "show"], True),
+            (["git", "stash", "list"], True),
+            (["git", "-C", "x", "stash", "show", "--output=f"], False),
+            (["git", "stash", "show", "--bogus"], False),
+            (["git", "zzz", "show"], False),
+            (["git", "zzz", "list"], False),
+            (["git", "aaa", "list"], False),
+            (["git", "worktree", "list"], True),
+            (["git", "worktree", "prune"], False),
+            (["git", "worktree"], False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(MODULE.git_is_read_only(words), read_only)
+
+    def test_global_options(self) -> None:
+        for words, command_index, inert in (
+            (["git", "log"], 1, True),
+            (["git", "-C", "d", "--no-pager", "log"], 4, True),
+            (["git", "-C"], 2, True),
+            (["git", "-P", "log"], 2, False),
+            (["git", "--bogus", "log"], 2, False),
+            (["git", "--no-pager", "--bogus", "log"], 3, False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(MODULE.git_globals_are_inert(words, command_index), inert)
+
+    def test_config_reads(self) -> None:
+        for args, read in (
+            ([], False),
+            (["key"], True),
+            (["key", "value"], False),
+            (["get", "a"], True),
+            (["get", "--unset"], False),
+            (["list"], True),
+            (["set", "a", "b"], False),
+            (["--get", "a"], True),
+            (["--global", "a"], True),
+            (["--global", "--list"], True),
+            (["--file", "f", "--list"], True),
+            (["--file", "f", "a"], True),
+            (["--file"], False),
+            (["--file", "-x"], False),
+            (["--file=f", "--list"], True),
+            (["--foo=bar", "key"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.git_config_is_read(args), read)
+
+    def test_listed_options(self) -> None:
+        table = ("ni", "Ce", frozenset({"--flag"}), frozenset({"--val"}), frozenset({"--opt"}))
+        for args, listed in (
+            ([], True),
+            (["-", "--bogus"], False),
+            (["--", "--bogus"], True),
+            (["--flag", "--bogus"], False),
+            (["--flag=x"], False),
+            (["--opt"], True),
+            (["--opt=x", "--bogus"], False),
+            (["--val"], False),
+            (["--val", "--bogus"], True),
+            (["--val", "v", "--bogus"], False),
+            (["--val=v"], True),
+            (["--val=v", "--bogus"], False),
+            (["--bogus"], False),
+            (["pattern", "--bogus"], False),
+            (["-3", "--bogus"], False),
+            (["-n"], True),
+            (["-x"], False),
+            (["-C"], False),
+            (["-C", "v"], True),
+            (["-C", "--bogus"], True),
+            (["-C5", "--bogus"], False),
+            (["-Cn", "--bogus"], False),
+            (["-nC"], False),
+            (["-nC", "--bogus"], True),
+            (["-nC", "v", "--bogus"], False),
+            (["-nCx", "--bogus"], False),
+            (["-niC", "--bogus"], True),
+            (["-niCx", "--bogus"], False),
+            (["-in", "--bogus"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.git_options_are_listed(args, *table), listed)
+        self.assertIs(MODULE.git_options_are_listed(["-3"], "n", "e", frozenset(), frozenset(), frozenset()), False)
+
+    def test_inspection_outputs(self) -> None:
+        for words, command_index, outputs in (
+            (["git", "log", "-"], 1, None),
+            (["git", "log", "--", "--output=x"], 1, []),
+            (["git", "log", "--output=a", "--output", "b"], 1, ["a", "b"]),
+            (["git", "log", "--output"], 1, None),
+            (["git", "log", "--output="], 1, None),
+            (["git", "log", "--output", "-x"], 1, None),
+            (["git", "log", "--author", "x", "--oneline"], 1, []),
+            (["git", "log", "--author"], 1, None),
+            (["git", "log", "--author", "-x"], 1, None),
+            (["git", "log", "-n", "5"], 1, []),
+            (["git", "log", "--decorate=short"], 1, []),
+            (["git", "log", "--format=a=b"], 1, []),
+            (["git", "log", "--bogus=x"], 1, None),
+            (["git", "log", "-Sfoo"], 1, []),
+            (["git", "log", "-Gx"], 1, []),
+            (["git", "log", "-S", "foo"], 1, []),
+            (["git", "ls-files", "-Sfoo"], 1, None),
+            (["git", "log", "-p", "x"], 1, []),
+            (["git", "-C", "d", "log", "--output", "o"], 3, ["o"]),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.git_inspection_outputs(words, command_index), outputs)
+
+    def test_output_options(self) -> None:
+        for words, command_index, outputs in (
+            (["git", "x", "-", "--output=f"], 1, ["f"]),
+            (["git", "x", "--", "--output=f"], 1, []),
+            (["git", "x", "--output"], 1, None),
+            (["git", "x", "--output", "f"], 1, ["f"]),
+            (["git", "x", "--output", "-x"], 1, None),
+            (["git", "x", "--output=", "y"], 1, None),
+            (["git", "x", "--outp=f"], 1, None),
+            (["git", "x", "--o"], 1, None),
+            (["git", "x", "--other", "-o"], 1, []),
+            (["git", "-C", "d", "x", "--output", "f"], 3, ["f"]),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.git_output_options(words, command_index), outputs)
+
+    def test_destinations_by_verb(self) -> None:
+        for words, destinations in (
+            (["git", "add", "-o", "x"], []),
+            (["git", "commit", "--file=x"], []),
+            (["git", "archive", "-o", "x", "HEAD"], ["x"]),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.git_destination_operands(words, 1), destinations)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1695,6 +1695,46 @@ class WrittenOperands(Direct):
             },
         )
 
+    def test_the_value_of_an_option_is_no_operand(self) -> None:
+        def on(name: str, path: str = ".git/hooks") -> str:
+            return f"'{name}' on '{path}' can disable the repository hooks." + HOOKS
+
+        hook = ".git/hooks/pre-commit"
+        self.returns(
+            "refused",
+            {
+                # -t is the suffix, so the last operand is the destination.
+                "cp -S -t x .git/hooks": on("cp"),
+                "cp -rS -t x .git/hooks": on("cp"),
+                "cp --suffix -t x .git/hooks": on("cp"),
+                "cp --su -t x .git/hooks": on("cp"),
+                "ln -S -t x .git/hooks": on("ln"),
+                "install -m -t x .git/hooks": on("install"),
+                "cp -S -t .git/hooks x": None,
+                # A value after the operands is no destination.
+                "cp a .git/hooks -S bak": on("cp"),
+                "cp a .git/hooks --sp always": on("cp"),
+                "cp a .git/hooks --no-p mode": on("cp"),
+                "install x .git/hooks/pre-commit -m 755": on("install", hook),
+                "install x .git/hooks/pre-commit -o root": on("install", hook),
+                "install x .git/hooks/pre-commit -g wheel": on("install", hook),
+                "install x .git/hooks/pre-commit --mode 755": on("install", hook),
+                "install x .git/hooks/pre-commit --strip-program strip": on("install", hook),
+                "cp .git/config out -S bak": None,
+                # A value attached takes no next word.
+                "cp -Sbak -t .git/hooks x": on("cp"),
+                "cp --suffix=bak -t .git/hooks x": on("cp"),
+                "cp a .git/hooks --suffix= x": None,
+                # --strip is an option of its own, no prefix of --strip-program.
+                "install --strip -t .git/hooks x": on("install"),
+                # A name that is no option, or names two, takes no value.
+                "cp a .git/hooks --suffixes bak": None,
+                "cp --s -t x .git/hooks": None,
+                # BSD stops reading options at the first operand: -S is a file.
+                "cp a -S .git/hooks": on("cp"),
+            },
+        )
+
 
 class Wrappers(Direct):
     """``skip_wrapper`` reads a wrapper's own options to find the command

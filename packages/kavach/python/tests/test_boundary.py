@@ -5718,6 +5718,7 @@ class GitConfigAndDestinationsTest(CompilesCleanly):
             (["--rename-section", "--unset", "a"], None),
             (["-e"], None),
             (["-e", "core.x"], None),
+            (["-ze", "core.x"], None),
             (["edit"], None),
             (["--add", "user.name", "x"], []),
             (["--bool", "user.name", "x"], []),
@@ -5845,6 +5846,7 @@ class GitConfigAndDestinationsTest(CompilesCleanly):
             (["-b", "-x"], None),
             (["-qb", "main", "r", "d"], ["d"]),
             (["-bx", "r", "d"], ["d"]),
+            (["-qbx", "r", "d"], ["d"]),
             (["-z", "r"], None),
             (["-qz"], None),
         ):
@@ -5853,6 +5855,10 @@ class GitConfigAndDestinationsTest(CompilesCleanly):
         for args, outputs in (([], []), (["d"], ["d"]), (["d", "e"], None), (["-b", "main", "d"], ["d"])):
             with self.subTest(args=args):
                 self.assertEqual(MODULE.git_repository_destinations(args, MODULE.GIT_INIT_OPTIONS, max_operands=1), outputs)
+        # The last of as many operands as can be, three here.
+        self.assertEqual(
+            MODULE.git_repository_destinations(["a", "b", "c"], MODULE.GIT_CLONE_OPTIONS, max_operands=3), ["c"]
+        )
 
     def test_push_options(self) -> None:
         self.assertEqual(MODULE.git_negatable("--a", "--b"), {"--a", "--b", "--no-a", "--no-b"})
@@ -5868,6 +5874,7 @@ class GitConfigAndDestinationsTest(CompilesCleanly):
             (["--repo=r"], ([], [("--repo", "r")])),
             (["--repo"], None),
             (["--no-repo"], ([], [("--repo", "")])),
+            (["--no-thin"], ([], [])),
             (["--force"], ([], [])),
             (["--force=x"], None),
             (["--force-with-lease=x"], ([], [])),

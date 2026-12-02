@@ -5178,5 +5178,137 @@ class TokenizeSubstitutionTest(CompilesCleanly):
         self.assertIsNone(MODULE.tokenize_command(command, 1))
 
 
+class TokenizeTailTest(CompilesCleanly):
+    def assert_tokens(self, cases: tuple[tuple[str, list[str] | None], ...]) -> None:
+        for command, tokens in cases:
+            with self.subTest(command=command):
+                self.assertEqual(MODULE.tokenize_command(command), tokens)
+
+    def test_a_dollar_and_what_follows_it(self) -> None:
+        self.assert_tokens((
+            # A continuation joins only a dollar to `(`.
+            ("echo !\\\n(x)", ["echo", "!", "(", "x", ")"]),
+            ("echo a\\\n(x)", ["echo", "a", "(", "x", ")"]),
+            ("echo $\\\n!", ["echo", "$!"]),
+            # `(` after anything but a dollar is an operator.
+            ("echo (pwd)", ["echo", "(", "pwd", ")"]),
+            ("echo $ x", ["echo", "$", "x"]),
+            # `$((` is arithmetic, `$( (` is not, four characters in.
+            ("echo $((pwd))", None),
+            ("echo $( pwd)", ["echo", "$( pwd)"]),
+        ))
+
+    def test_double_quotes_protect_all_but_a_dollar(self) -> None:
+        for command, protected in (('echo "a b"', (True, True, True)), ('echo "a$b"', (True, False, True))):
+            with self.subTest(command=command):
+                tokens = MODULE.tokenize_command(command)
+                assert tokens is not None
+                self.assertEqual(tokens[1].protected, protected)
+
+    def test_comments_and_output_redirections(self) -> None:
+        self.assert_tokens((
+            ("echo a #x\nls", ["echo", "a", ";", "ls"]),
+            ("echo #x", ["echo"]),
+            ("echo !x", ["echo", "!x"]),
+            ("echo a%>/dev/null", ["echo", "a%"]),
+            ("echo a &?/dev/null", ["echo", "a", "&", "?/dev/null"]),
+            ("echo 2&>/dev/null", ["echo", "2"]),
+            ("echo 2>/dev/null", ["echo"]),
+        ))
+
+    def test_process_substitution_and_input_redirections(self) -> None:
+        self.assert_tokens((
+            ("echo =(pwd)", ["echo", "=", "(", "pwd", ")"]),
+            ("echo a;(pwd)", ["echo", "a", ";", "(", "pwd", ")"]),
+            ("cat <(echo a) b", ["cat", "/dev/fd/63", "b"]),
+            ("cat < < a", None),
+            ("cat <a<b", ["cat"]),
+            ("cat 2<a", ["cat"]),
+            ("cat 2< a", ["cat"]),
+            ("cat <<<'a b'", ["cat"]),
+            ("cat <'a b' c", ["cat", "c"]),
+            ("cat <&3 x", ["cat", "x"]),
+            ("cat <&- x", ["cat", "x"]),
+            ("cat <&3x", None),
+            ("cat <&", None),
+        ))
+
+    def test_operators(self) -> None:
+        self.assert_tokens((("echo a&&b", ["echo", "a", "&&", "b"]), ("a\nb", ["a", ";", "b"])))
+        tokens = MODULE.tokenize_command("a&&b")
+        assert tokens is not None
+        self.assertTrue(tokens[1].operator)
+        self.assertEqual(tokens[1].protected, (False, False))
+
+    def test_split_commands_nests_eight_deep(self) -> None:
+        command = "echo a"
+        for _ in range(8):
+            command = f"echo $({command})"
+        self.assertIsNotNone(MODULE.split_commands(command))
+        self.assertIsNone(MODULE.split_commands(f"echo $({command})"))
+
+
+class EffectiveSegmentTest(CompilesCleanly):
+    def test_wrappers_are_read_off(self) -> None:
+        for words, segment in (
+            (["a/", "x"], (["a/", "x"], False, False)),
+            (["then", "env", "ls"], (["ls"], True, False)),
+            (["!", "ls"], (["ls"], True, False)),
+            (["!", "env", "ls"], (["ls"], True, False)),
+            (["A=1", "ls"], (["ls"], True, False)),
+            (["PATH=x", "ls"], (["ls"], True, True)),
+            (["time", "ls"], (["ls"], True, False)),
+            (["command"], ([], True, False)),
+            (["command", "-v", "ls"], (["true"], False, False)),
+            (["command", "-V"], (["true"], False, False)),
+            (["command", "-p", "ls"], (["ls"], True, True)),
+            (["command", "--", "ls"], (["ls"], True, False)),
+            (["command", "-", "x"], (["-", "x"], True, False)),
+            (["command", "ls", "-p"], (["ls", "-p"], True, False)),
+            (["command", "env", "ls"], (["ls"], True, False)),
+            (["env", "-u"], None),
+            (["env", "-u", "PATH", "ls"], (["ls"], True, True)),
+            (["env", "-u", "HOME", "ls"], (["ls"], True, False)),
+            (["env", "-u", "ZZZ", "ls"], (["ls"], True, False)),
+            (["env", "-i", "-u", "PATH"], ([], True, True)),
+            (["env", "-i", "ls"], (["ls"], True, True)),
+            (["env", "--ignore-environment", "ls"], (["ls"], True, True)),
+            (["env", "--", "ls"], (["ls"], True, False)),
+            (["env", "-", "ls"], None),
+            (["env", "-x"], None),
+            (["env", "-C", "x"], None),
+            (["env", "--chdir=x"], None),
+            (["env", "-S", "x"], None),
+            (["env", "--split-string=x"], None),
+            (["env", "--unset=PATH", "ls"], (["ls"], True, True)),
+            (["env", "--unset=PATH=x", "ls"], (["ls"], True, False)),
+            (["env", "--unset=HOME", "ls"], (["ls"], True, False)),
+            (["env", "--unset=ZZZ", "ls"], (["ls"], True, False)),
+            (["env", "A=1", "ls"], (["ls"], True, False)),
+            (["env", "PATH=x", "ls"], (["ls"], True, True)),
+            (["env", "ls", "-l"], (["ls", "-l"], True, False)),
+            (["env", "nice", "ls"], (["ls"], True, False)),
+            (["exec", "-a"], None),
+            (["exec", "-a", "x", "ls"], (["ls"], True, False)),
+            (["exec", "-c", "ls"], (["ls"], True, True)),
+            (["exec", "-l", "ls"], (["ls"], True, False)),
+            (["exec", "--", "ls"], (["ls"], True, False)),
+            (["exec", "-x"], None),
+            (["exec", "ls", "-l"], (["ls", "-l"], True, False)),
+            (["exec", "env", "ls"], (["ls"], True, False)),
+            # Each option is read on to the next one.
+            (["env", "-u", "HOME", "-i", "ls"], (["ls"], True, True)),
+            (["env", "--", "-i", "ls"], (["ls"], True, True)),
+            (["env", "--unset=HOME", "-i", "ls"], (["ls"], True, True)),
+            (["env", "A=1", "-i", "ls"], (["ls"], True, True)),
+            (["env", "-i", "-u", "HOME", "ls"], (["ls"], True, True)),
+            (["exec", "-a", "x", "-c", "ls"], (["ls"], True, True)),
+            (["exec", "-l", "-c", "ls"], (["ls"], True, True)),
+            (["command", "--", "-p", "ls"], (["ls"], True, True)),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.effective_segment(words), segment)
+
+
 if __name__ == "__main__":
     unittest.main()

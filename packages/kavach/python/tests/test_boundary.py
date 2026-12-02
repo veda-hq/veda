@@ -6094,6 +6094,19 @@ class GitCommandsAndPushesTest(CompilesCleanly):
                 with self.subTest(verb=verb, args=args):
                     with mock.patch.object(MODULE, "git_push_config", return_value=config):
                         self.assertEqual(MODULE.git_push_destinations(verb, args, repository), destinations)
+            # No checkout, or no config answer.
+            outside = Path(folder) / "outside"
+            outside.mkdir()
+            self.assertIsNone(MODULE.git_push_destinations("push", ["."], outside))
+            with mock.patch.object(MODULE, "git_push_config", return_value=None):
+                self.assertIsNone(MODULE.git_push_destinations("push", ["."], repository))
+            # A legacy `.git/remotes` file may name the repository.
+            (repository / ".git" / "remotes").mkdir()
+            (repository / ".git" / "remotes" / "other").write_text("URL: .\n", encoding="utf-8")
+            for args in ([], ["other"]):
+                with self.subTest(legacy=args):
+                    with mock.patch.object(MODULE, "git_push_config", return_value=empty):
+                        self.assertIsNone(MODULE.git_push_destinations("push", args, repository))
 
     def test_assignments_before_git(self) -> None:
         for prefix, inert in (
@@ -6114,6 +6127,7 @@ class GitCommandsAndPushesTest(CompilesCleanly):
     def test_runner_programs(self) -> None:
         for words, programs in (
             (["git", "bisect", "run", "make", "test"], ["make test"]),
+            (["git", "bisect", "run", "make"], ["make"]),
             (["git", "bisect", "start"], []),
             (["git", "bisect", "run"], None),
             (["git", "bisect"], []),
@@ -6172,6 +6186,7 @@ class GitCommandsAndPushesTest(CompilesCleanly):
             self.assertEqual(MODULE.resolve_shell_path(quoted, base), (base / "~/a").resolve())
             bare = MODULE.ShellWord("~/a", (False, False, False))
             self.assertEqual(MODULE.resolve_shell_path(bare, base), (Path.home() / "a").resolve())
+            self.assertIsNone(MODULE.resolve_shell_path("a~b", base))
 
     def test_branch_and_remote_reads(self) -> None:
         for args, read_only in (
@@ -6183,6 +6198,8 @@ class GitCommandsAndPushesTest(CompilesCleanly):
             (["-a"], True),
             (["--list", "b"], True),
             (["--contains=x", "b"], True),
+            # A word the shell built, not one interned like a literal.
+            (["".join(["--", "contains"]), "x", "b"], True),
         ):
             with self.subTest(branch=args):
                 self.assertIs(MODULE.branch_is_read_only(args), read_only)

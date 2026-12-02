@@ -6231,5 +6231,125 @@ class GitCommandsAndPushesTest(CompilesCleanly):
                 self.assertIs(MODULE.remote_is_read_only(args), read_only)
 
 
+class ReadersAndSedTest(CompilesCleanly):
+    def test_remote_show_and_options(self) -> None:
+        for args, read_only in (
+            (["show"], False),
+            (["show", "-v"], False),
+            (["show", "-a"], False),
+            (["show", "-n", "o"], True),
+            (["zzz", "x"], False),
+            (["get-url", "--all", "o"], True),
+            (["get-url", "-x"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.remote_is_read_only(args), read_only)
+        for args, allow, safe in (
+            ([], False, True),
+            (["-l"], False, True),
+            (["-l", "-z"], False, False),
+            (["--sort"], False, False),
+            (["--sort", "x"], False, True),
+            (["--sort", "x", "-z"], False, False),
+            (["--sort", "-l", "-z"], False, False),
+            (["--sort=x"], False, True),
+            (["--sort=x", "-z"], False, False),
+            (["-z"], True, False),
+            (["b"], False, False),
+            (["b"], True, True),
+            (["-l", "b"], True, True),
+        ):
+            with self.subTest(args=args, allow=allow):
+                self.assertIs(MODULE.option_list_is_safe(args, {"-l"}, {"--sort"}, allow), safe)
+
+    def test_date(self) -> None:
+        for args, read_only in (
+            (["+%s"], True),
+            (["-u"], True),
+            (["-I"], True),
+            (["--iso-8601"], True),
+            (["--iso-8601=date"], True),
+            (["-Ihours"], True),
+            (["--rfc-3339=date"], True),
+            (["--date=x"], True),
+            (["+%s", "-x"], False),
+            (["-u", "-x"], False),
+            (["-I", "-x"], False),
+            (["--iso-8601=date", "-x"], False),
+            (["-Ihours", "-x"], False),
+            (["--date=x", "-x"], False),
+            (["202601011200"], False),
+            (["-s", "x"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.date_is_read_only(args), read_only)
+
+    def test_sed_options(self) -> None:
+        for args, read_only in (
+            (["p"], True),
+            ([], False),
+            (["-n", "p", "f"], True),
+            (["-e", "p"], True),
+            (["-ep"], True),
+            (["-nep"], True),
+            (["-ne", "p"], True),
+            (["-e"], False),
+            (["--expression=p"], True),
+            (["--expression", "p"], True),
+            (["--e=p"], True),
+            (["--expression"], False),
+            (["-i", "p"], False),
+            (["--in-place", "p"], False),
+            (["--i", "p"], False),
+            (["--s", "p"], True),
+            (["--line-length=5", "p"], True),
+            (["--line-length", "5", "p"], True),
+            (["-l", "5", "p"], True),
+            (["-l", "w", "p"], True),
+            (["-l"], False),
+            (["--bogus", "p"], False),
+            (["--=x", "p"], False),
+            (["-f", "x"], False),
+            (["--file=x"], False),
+            (["-z", "p"], True),
+            (["-x", "p"], False),
+            (["--", "p"], True),
+            (["-", "p"], False),
+            (["--", "-n"], False),
+            (["w out"], False),
+            (["s/a/b/w x"], False),
+            # GNU ends a pattern at its first `/`, BSD reads `[/]` whole:
+            # one reading or the other fails each.
+            (["s/[/]/"], False),
+            (["s/[/]/x/"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.sed_is_read_only(args), read_only)
+
+    def test_sed_delimited(self) -> None:
+        for script, start, delimiter, brackets, end in (
+            ("a/", 0, "/", False, 2),
+            ("a\\//", 0, "/", False, 4),
+            ("a\\", 0, "/", False, None),
+            ("a\nb/", 0, "/", False, None),
+            ("a\nb\t", 0, "\t", False, None),
+            ("a\nb\n", 0, "\n", False, 2),
+            ("a\tb/", 0, "/", False, 4),
+            ("[/]/", 0, "/", True, 4),
+            ("[/]/", 0, "/", False, 2),
+            ("[^]/]/", 0, "/", True, 6),
+            ("[]/]/", 0, "/", True, 5),
+            ("[/", 0, "/", True, None),
+            ("xx[/]/", 0, "/", True, 6),
+            ("aλ", 0, "λ", False, 2),
+            ("λaλ", 1, "λ", False, 3),
+        ):
+            with self.subTest(script=script, delimiter=delimiter, brackets=brackets):
+                self.assertEqual(MODULE.sed_delimited(script, start, delimiter, brackets), end)
+        for script, start, end in (("a\\\nb\nc", 0, 4), ("abc", 0, 3), ("a\\", 0, 3), ("ab\n", 1, 2)):
+            with self.subTest(script=script):
+                self.assertEqual(MODULE.sed_line_end(script, start), end)
+
+
 if __name__ == "__main__":
     unittest.main()

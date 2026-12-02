@@ -3476,27 +3476,18 @@ def option_list_is_safe(
     value_options: set[str],
     allow_positionals: bool,
 ) -> bool:
-    index = 0
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if item in safe_flags:
-            index += 1
             continue
-        matching = next(
-            (option for option in value_options if item == option),
-            None,
-        )
-        if matching:
-            if index + 1 >= len(args):
+        if item in value_options:
+            if next(words, None) is None:
                 return False
-            index += 2
             continue
         if any(item.startswith(f"{option}=") for option in value_options):
-            index += 1
             continue
         if item.startswith("-") or not allow_positionals:
             return False
-        index += 1
     return True
 
 
@@ -3557,6 +3548,10 @@ SED_LONG_OPTIONS = {
     "version": "flag",
 }
 SED_BARE_COMMANDS = set("=dDgGhHnNpPxzFlLqQ")
+# The short options that take a value, and whether it is a program.
+SED_SHORT_VALUES = {"e": True, "l": False}
+# A bracket expression from its `[`: `]` first (after any `^`) is a member.
+SED_BRACKET = re.compile(r"\[\^?\]?[^\]]*\]")
 
 
 def sed_is_read_only(args: list[str]) -> bool:
@@ -3568,49 +3563,50 @@ def sed_is_read_only(args: list[str]) -> bool:
     is refused rather than guessed at.
     """
     programs: list[str] = []
-    index = 0
     operands: list[str] = []
-    while index < len(args):
-        item = args[index]
-        index += 1
+    words = iter(args)
+    for item in words:
         if item == "--":
-            operands.extend(args[index:])
-            break
-        if item.startswith("--"):
+            operands.extend(words)
+        elif item.startswith("--"):
             name, has_value, attached = item[2:].partition("=")
             kinds = {kind for option, kind in SED_LONG_OPTIONS.items() if option.startswith(name)}
-            if not name or not kinds or kinds & {"writes", "unknown"} or len(kinds) > 1 and "program" in kinds:
+            # An empty name abbreviates every option, `--in-place` among
+            # them; no other prefix of `--expression` abbreviates another
+            # option, so an ambiguous one never hides a program.
+            if not kinds or kinds & {"writes", "unknown"}:
                 return False
             if "program" in kinds or "value" in kinds:
                 if has_value:
                     value = attached
-                elif index < len(args):
-                    value = args[index]
-                    index += 1
                 else:
-                    return False
+                    following = next(words, None)
+                    if following is None:
+                        return False
+                    value = following
                 if "program" in kinds:
                     programs.append(value)
-            continue
-        if item.startswith("-") and item != "-":
+        elif shell_option_word(item):
             cluster = item[1:]
             for position, flag in enumerate(cluster):
                 if flag in "iIf":
                     return False
-                if flag in "el":
+                is_program = SED_SHORT_VALUES.get(flag)
+                if is_program is not None:
+                    # The value is the rest of the cluster, or the next word.
                     value = cluster[position + 1 :]
                     if not value:
-                        if index >= len(args):
+                        following = next(words, None)
+                        if following is None:
                             return False
-                        value = args[index]
-                        index += 1
-                    if flag == "e":
+                        value = following
+                    if is_program:
                         programs.append(value)
                     break
                 if flag not in "nsuzrEb":
                     return False
-            continue
-        operands.append(item)
+        else:
+            operands.append(item)
     if not programs:
         if not operands:
             return False
@@ -3631,19 +3627,14 @@ def sed_delimited(script: str, index: int, delimiter: str, brackets: bool) -> in
         if char == "\n" and delimiter != "\n":
             return None
         if brackets and char == "[":
-            start = index + 1
-            if script[start : start + 1] == "^":
-                start += 1
-            if script[start : start + 1] == "]":
-                start += 1
-            close = script.find("]", start)
-            if close == -1:
+            bracket = SED_BRACKET.match(script, index)
+            if bracket is None:
                 return None
-            index = close + 1
+            index = bracket.end()
             continue
+        index += len(char)
         if char == delimiter:
-            return index + 1
-        index += 1
+            return index
     return None
 
 

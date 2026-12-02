@@ -2725,6 +2725,14 @@ GIT_SEND_PACK_OPTIONS: GitTransportTable = (
 )
 
 
+# Each transport verb's option table, and whether it is push, which reads
+# `--repo`, `--recurse-submodules` and the config.
+GIT_TRANSPORT_VERBS = {
+    "push": (GIT_PUSH_OPTIONS, True),
+    "send-pack": (GIT_SEND_PACK_OPTIONS, False),
+}
+
+
 def git_transport_operands(
     args: list[str], table: GitTransportTable
 ) -> tuple[list[str], list[tuple[str, str]]] | None:
@@ -3128,13 +3136,13 @@ def git_push_destinations(
     (`git_is_this_repository`); a network URL only when its host is one of
     ``hosts`` (`git_destination_is_placed`).
     """
-    table = GIT_PUSH_OPTIONS if verb == "push" else GIT_SEND_PACK_OPTIONS
+    table, push = GIT_TRANSPORT_VERBS[verb]
     parsed = git_transport_operands(args, table)
     if parsed is None:
         return None
     operands, values = parsed
     repository: str | None = operands[0] if operands else None
-    if verb == "push":
+    if push:
         for name, value in values:
             if name == "--recurse-submodules" and value not in {"check", "no"}:
                 # `on-demand` and `only` push each submodule to its own remote.
@@ -3149,7 +3157,8 @@ def git_push_destinations(
     if state is None:
         return None
     top, _linked, primary = state
-    if verb == "send-pack":
+    if not push:
+        # send-pack reads no config.
         urls = [str(repository)]
     else:
         config = git_push_config(cwd)
@@ -3189,7 +3198,10 @@ GIT_GLOBAL_FLAGS = frozenset({
 GIT_GLOBAL_VALUES = frozenset({
     "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--attr-source",
 })
-GIT_GLOBAL_ATTACHED = GIT_GLOBAL_VALUES - {"-c"} | {"--exec-path", "--list-cmds"}
+GIT_GLOBAL_ATTACHED = frozenset({
+    *(name for name in GIT_GLOBAL_VALUES if name.startswith("--")),
+    "--exec-path", "--list-cmds",
+})
 
 # The git verbs this guard places, from git 2.54's `git --list-cmds=main`.
 # Each writes only into the repository and its work tree, or names what else
@@ -3309,26 +3321,24 @@ def git_runner_programs(words: list[str], command_index: int) -> list[str] | Non
     if verb != "rebase":
         return []
     programs: list[str] = []
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
-        name, has_value, _ = word.partition("=")
-        if name.startswith("--") and len(name) > len("--") and "--exec".startswith(name):
-            if has_value:
+    words = iter(args)
+    for word in words:
+        if git_long_prefix(word, "--exec"):
+            if "=" in word:
                 programs.append(shell_option_value(word))
                 continue
         elif word.startswith("-") and not word.startswith("--") and "x" in word:
             position = word.index("x")
-            if position + 1 < len(word):
+            # The program is the rest of the word, or the next word.
+            if word[position + 1 :]:
                 programs.append(shell_slice(word, position + 1))
                 continue
         else:
             continue
-        if index >= len(args):
+        program = next(words, None)
+        if program is None:
             return None
-        programs.append(args[index])
-        index += 1
+        programs.append(program)
     return programs
 
 
@@ -3340,31 +3350,32 @@ def git_command(words: list[str], cwd: Path | None) -> tuple[int | None, Path | 
 
     index = 1
     target = cwd
-    while index < len(words) and words[index].startswith("-"):
-        option = words[index]
+    options = iter(words[1:])
+    for option in options:
+        if not option.startswith("-"):
+            break
         if option == "-C":
-            if index + 1 >= len(words):
+            folder = next(options, None)
+            if folder is None:
                 return None, None
             if target is not None:
-                target = resolve_shell_path(words[index + 1], target, empty_is_current=True)
+                target = resolve_shell_path(folder, target, empty_is_current=True)
                 if target is None:
                     return None, None
             index += 2
-            continue
-        if option in GIT_GLOBAL_VALUES:
-            if index + 1 >= len(words):
+        elif option in GIT_GLOBAL_VALUES:
+            if next(options, None) is None:
                 return None, None
             index += 2
-            continue
-        if option in GIT_GLOBAL_FLAGS or option.partition("=")[0] in GIT_GLOBAL_ATTACHED:
+        elif option in GIT_GLOBAL_FLAGS or option.partition("=")[0] in GIT_GLOBAL_ATTACHED:
             index += 1
-            continue
-        return None, None
+        else:
+            return None, None
     return index, target
 
 
 def resolve_shell_path(
-    raw_value: str, base: Path, *, empty_is_current: bool = False
+    raw_value: str, base: Path, empty_is_current: bool = False
 ) -> Path | None:
     if empty_is_current and not raw_value:
         return base.resolve()
@@ -3417,15 +3428,12 @@ def branch_is_read_only(args: list[str]) -> bool:
 
 
 def remote_is_read_only(args: list[str]) -> bool:
-    if not args or all(arg in {"-v", "--verbose"} for arg in args):
+    # Only `-v`/`--verbose` come before the verb; with no verb, a listing.
+    words = iter(args)
+    verb = next((word for word in words if word not in {"-v", "--verbose"}), None)
+    if verb is None:
         return True
-    prefix = 0
-    while prefix < len(args) and args[prefix] in {"-v", "--verbose"}:
-        prefix += 1
-    if prefix >= len(args):
-        return True
-    verb = args[prefix]
-    rest = args[prefix + 1 :]
+    rest = list(words)
     if verb == "get-url":
         return bool(rest) and all(
             item in {"--all", "--push"} or not item.startswith("-") for item in rest

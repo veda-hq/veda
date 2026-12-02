@@ -5504,5 +5504,161 @@ class GitReadersTest(CompilesCleanly):
                 self.assertEqual(MODULE.git_destination_operands(words, 1), destinations)
 
 
+class GitFileWritersTest(CompilesCleanly):
+    def test_long_option_names(self) -> None:
+        for name, options, option in (
+            ("--x", {"--x"}, "--x"),
+            ("--", {"--x"}, None),
+            ("-", {"--x"}, None),
+            ("--q", {"--x"}, None),
+            ("--a", {"--ab", "--ac"}, None),
+            ("--abc", {"--abcd", "--x"}, "--abcd"),
+        ):
+            with self.subTest(name=name, options=options):
+                self.assertEqual(MODULE.git_long_option(name, frozenset(options)), option)
+        for word, prefix in (
+            ("--", False), ("-", False), ("--e", True), ("--exec=x", True), ("--x", False), ("e", False),
+        ):
+            with self.subTest(word=word):
+                self.assertIs(MODULE.git_long_prefix(word, "--exec"), prefix)
+        for word, option in (("-", False), ("--", True), ("-x", True), ("x", False), ("", False)):
+            with self.subTest(word=word):
+                self.assertIs(MODULE.shell_option_word(word), option)
+
+    def test_merge_file(self) -> None:
+        for args, outputs in (
+            (["a", "b", "c"], ["a"]),
+            (["-p", "a", "b", "c"], []),
+            (["--stdout", "a", "b", "c"], []),
+            (["--object-id", "a", "b", "c"], []),
+            (["-q", "a", "b", "c"], ["a"]),
+            (["-z", "a", "b", "c"], None),
+            (["-D", "x", "a", "b", "c"], None),
+            (["-L", "x", "a", "b", "c"], ["a"]),
+            (["-Lx", "a", "b", "c"], ["a"]),
+            (["-L"], None),
+            (["-qL", "x", "a", "b", "c"], ["a"]),
+            (["-pL"], None),
+            (["-", "b", "c"], ["-"]),
+            (["--", "-a", "b", "c"], ["-a"]),
+            (["a", "b", "c", "d"], None),
+            (["a", "b"], None),
+            (["--marker-size", "7", "a", "b", "c"], ["a"]),
+            (["--marker-size=7", "a", "b", "c"], ["a"]),
+            (["--marker-size"], None),
+            (["--quiet=x", "a", "b", "c"], None),
+            (["--bogus", "a", "b", "c"], None),
+            (["--diff3", "a", "b", "c"], ["a"]),
+            (["--o", "a", "b", "c"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_merge_file_outputs(args), outputs)
+
+    def test_fast_import_and_credential_store(self) -> None:
+        for args, outputs in (
+            (["--export-marks="], None),
+            (["--export-marks=m"], ["m"]),
+            (["--export-marks"], None),
+            (["--export-marks=-x"], None),
+            (["--relative-marks"], None),
+            (["--export-pack-edges=e"], ["e"]),
+            (["--quiet"], []),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_fast_import_outputs(args), outputs)
+        for args, files in (
+            (["--file", "f", "store"], ["f"]),
+            (["--f=f", "store"], ["f"]),
+            (["--fi", "f"], ["f"]),
+            (["--f", "a", "--file=b"], ["a", "b"]),
+            (["--file"], None),
+            (["--file="], None),
+            (["--file", "-x"], None),
+            (["store"], None),
+            (["erase"], None),
+            (["get"], []),
+            (["--fx", "store"], None),
+            (["-f", "x", "store"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_credential_store_outputs(args), files)
+
+    def test_programs_git_runs(self) -> None:
+        for verb, args, runs in (
+            ("grep", ["-iO"], True),
+            ("grep", ["-i"], False),
+            ("grep", ["--O"], False),
+            ("grep", ["xO"], False),
+            ("log", ["-iO"], False),
+            ("zzz", ["-O"], False),
+            ("aaa", ["-O"], False),
+            ("log", ["xO"], False),
+            ("log", ["--O"], False),
+            ("push", ["--e=x"], True),
+            ("apply", ["--uns"], True),
+            ("apply", ["--un"], False),
+        ):
+            with self.subTest(verb=verb, args=args):
+                self.assertIs(MODULE.git_runs_program(verb, args), runs)
+
+    def test_operand_writers(self) -> None:
+        for args, outputs in (
+            (["a"], []),
+            (["--in-place", "a", "--", "-b", "--"], ["a", "-b", "--"]),
+            (["--in-place", "-"], ["-"]),
+            (["--in-place", "-x", "y"], ["y"]),
+            (["--in", "t"], ["t"]),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_trailer_outputs(args), outputs)
+        self.assertEqual(MODULE.git_mailinfo_outputs(["msg", "patch"]), ["msg", "patch"])
+        self.assertEqual(MODULE.git_mailinfo_outputs(["-k", "msg", "--", "-p"]), ["msg", "-p"])
+        for args, outputs in (
+            (["--object-dir", "d"], ["d"]),
+            (["--obj=d"], ["d"]),
+            (["--object-dir"], None),
+            (["--object-dir="], None),
+            (["--object-dir", "-x"], None),
+            (["write", "--object-dir", "a", "--object-dir=b"], ["a", "b"]),
+            (["write"], []),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_object_dir_outputs(args), outputs)
+        for args, outputs in (
+            (["-oout", "m"], ["out"]),
+            (["-o"], None),
+            (["-b", "-oout"], ["out"]),
+            (["-x"], None),
+            (["m", "-x"], []),
+            (["--", "-x"], []),
+            (["-", "-x"], []),
+            (["-+"], None),
+            (["-d3", "-ofoo"], ["foo"]),
+            (["--keep-cr"], []),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_mailsplit_outputs(args), outputs)
+
+    def test_top_relative_writers(self) -> None:
+        for verb, args, outputs in (
+            ("pack-objects", ["base"], ["base-pack"]),
+            ("pack-objects", ["--x", "b", "--", "-c"], ["b-pack", "-c-pack"]),
+            ("fast-export", ["--export-marks=m"], ["m"]),
+            ("fast-export", ["--export-marks", "m"], ["m"]),
+            ("fast-export", ["--export-m=m"], None),
+            ("fast-export", ["--export-marks"], None),
+            ("fast-export", ["--export-marks=-x"], None),
+            ("fast-export", ["--x", "a"], []),
+            ("read-tree", ["--i=o"], ["o"]),
+            ("read-tree", ["--index-output", "o", "x"], ["o"]),
+            ("read-tree", ["--", "--i=o"], ["o"]),
+            ("read-tree", ["--x"], []),
+            ("interpret-trailers", ["--in-place", "t"], ["t"]),
+            ("commit-graph", ["--object-dir=d"], ["d"]),
+        ):
+            with self.subTest(verb=verb, args=args):
+                self.assertEqual(MODULE.git_top_relative_outputs(verb, args), outputs)
+
+
 if __name__ == "__main__":
     unittest.main()

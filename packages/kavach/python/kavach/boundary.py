@@ -5253,7 +5253,6 @@ def expansions_are_inert(name: str, args: list[str]) -> bool:
 
 def command_positionals(
     args: list[str],
-    *,
     value_options: set[str] | None = None,
     target_options: set[str] | None = None,
 ) -> tuple[list[str], str | None] | None:

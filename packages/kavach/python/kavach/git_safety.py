@@ -749,9 +749,24 @@ GIT_CONFIG_FILE = re.compile(
 )
 
 
-# The writers that take a target directory, each with its short options that
-# take a value (GNU coreutils' cp, ln and install).
-TARGET_DIRECTORY_WRITERS = {"cp": "S", "ln": "S", "install": "Sgmo"}
+# The writers that take a target directory (GNU coreutils' cp, ln and install):
+# each one's short options that take a value, and its long options that take
+# one, each by the shortest prefix GNU reads as that option.
+TARGET_DIRECTORY_WRITERS = {
+    "cp": ("St", {"--no-preserve": "--no-p", "--sparse": "--sp", "--suffix": "--su", "--target-directory": "--t"}),
+    "ln": ("St", {"--suffix": "--su", "--target-directory": "--t"}),
+    "install": (
+        "Sgmot",
+        {
+            "--group": "--g",
+            "--mode": "--m",
+            "--owner": "--o",
+            "--strip-program": "--strip-",
+            "--suffix": "--su",
+            "--target-directory": "--t",
+        },
+    ),
+}
 
 
 def writes_git_config(path: str) -> bool:
@@ -1291,30 +1306,44 @@ class Analyzer:
         The target directory is given as GNU reads it: ``-t DIR``, ``-tDIR``,
         the last letter of a cluster (``-rt DIR``), or ``--target-directory``
         with its value attached or next, by any prefix that names it
-        (``--target=DIR``, ``--t DIR``)."""
+        (``--target=DIR``, ``--t DIR``).
+
+        Every other option that takes a value takes it the same way, so its
+        value is no operand: in ``cp -S -t x .git/hooks``, ``-t`` is the
+        suffix and ``.git/hooks`` the destination. A reader that stops at the
+        first operand, as BSD's does, takes the last word that is no option
+        instead, so that word is judged too: ``cp a -S .git/hooks``."""
 
         if name not in TARGET_DIRECTORY_WRITERS:
             return operands
-        for index, word in enumerate(operands):
-            option, equals, attached = word.text.partition("=")
+        shorts, longs = TARGET_DIRECTORY_WRITERS[name]
+        plain: list[Word] = []
+        rest = iter(operands)
+        for word in rest:
+            option, equals, value = word.text.partition("=")
+            named = next((full for full, shortest in longs.items() if option.startswith(shortest) and full.startswith(option)), "")
             # Past a short option that takes a value, the rest of the cluster
             # is that value: `cp -Stmp` sets a suffix, and has no -t.
-            cluster = re.fullmatch(rf"-[^-{TARGET_DIRECTORY_WRITERS[name]}]*?t(.*)", word.text, re.S)
-            if len(option) > 2 and "--target-directory".startswith(option):
-                value = attached if equals else ""
+            cluster = re.fullmatch(rf"-[^-{shorts}]*([{shorts}])(.*)", word.text, re.S)
+            if named:
+                target = named.endswith("target-directory")
+                # An empty --target-directory= reads the next word.
+                attached = bool(value) or bool(equals) and not target
             elif cluster:
-                value = cluster.group(1)
+                target = cluster.group(1).endswith("t")
+                value = cluster.group(2)
+                attached = bool(value)
             else:
+                if not word.text.startswith("-"):
+                    plain.append(word)
                 continue
-            if value:
-                return [Word(text=value, dynamic=word.dynamic)]
-            target = operands[index + 1 : index + 2]
-            if target:
-                return target
+            given = Word(text=value, dynamic=word.dynamic) if attached else next(rest, None)
+            if target and given:
+                return [given]
         if any(word.dynamic for word in operands):
             return operands
-        plain = [word for word in operands if not word.text.startswith("-")]
-        return plain[-1:] if plain else operands
+        last = [word for word in operands if not word.text.startswith("-")][-1:]
+        return plain[-1:] + last if plain else operands
 
     def skip_wrapper(self, rest: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]) -> None:
         """Take a wrapper and its own options off the front of ``rest``,

@@ -1671,6 +1671,8 @@ class WrittenOperands(Direct):
                 # No target directory: `--` and a name no prefix of it ends options;
                 # past -S (and install's -m) the cluster is a value.
                 "cp -- .git/config out": None,
+                # A lone `-` is a file, no prefix of --target-directory.
+                "cp - .git/hooks y": None,
                 "cp --tx=.git/hooks a": None,
                 "cp -St .git/hooks y": None,
                 "install -mt .git/hooks y": None,

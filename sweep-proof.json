@@ -1,0 +1,18 @@
+{
+ "slice": 515,
+ "module": "boundary",
+ "first": 1025,
+ "last": 1220,
+ "expect": [
+  {
+   "text": "if quote == \"'\":",
+   "operator": "ReplaceComparisonOperator_Eq_GtE",
+   "nth": 1
+  },
+  {
+   "text": "if quote == \"'\":",
+   "operator": "ReplaceComparisonOperator_Eq_GtE",
+   "nth": 1
+  }
+ ]
+}

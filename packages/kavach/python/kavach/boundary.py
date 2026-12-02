@@ -2725,6 +2725,14 @@ GIT_SEND_PACK_OPTIONS: GitTransportTable = (
 )
 
 
+# Each transport verb's option table, and whether it is push, which reads
+# `--repo`, `--recurse-submodules` and the config.
+GIT_TRANSPORT_VERBS = {
+    "push": (GIT_PUSH_OPTIONS, True),
+    "send-pack": (GIT_SEND_PACK_OPTIONS, False),
+}
+
+
 def git_transport_operands(
     args: list[str], table: GitTransportTable
 ) -> tuple[list[str], list[tuple[str, str]]] | None:
@@ -2782,6 +2790,8 @@ def git_transport_operands(
 GIT_REMOTE_SCHEMES = re.compile(r"(?:https?|ssh|git)://[^/]")
 GIT_HELPER_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*::")
 GIT_SCHEME_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+# A URL's authority: everything up to a `/`, `?` or `#`.
+URL_AUTHORITY = re.compile(r"[^/?#]*")
 
 
 # The hosts a push may go to when the settings list none
@@ -2808,22 +2818,23 @@ def git_url_local_path(url: str, hosts: Sequence[str] = DEFAULT_PUSH_HOSTS) -> s
         return None
     if GIT_REMOTE_SCHEMES.match(url):
         # `/`, `?` and `#` each end the authority (`http://localhost#x/r`).
-        authority = re.split(r"[/?#]", url.split("://", 1)[1], maxsplit=1)[0]
+        authority = URL_AUTHORITY.match(url.partition("://")[2]).group()
         return "" if git_host_is_listed(authority, hosts) else None
     if url.startswith("file://"):
-        rest = url[len("file://"):]
-        slash = rest.find("/")
-        return None if slash < 0 or "%" in rest else rest[slash:]
+        rest = url.removeprefix("file://")
+        _host, slash, path = rest.partition("/")
+        return None if not slash or "%" in rest else slash + path
     if GIT_SCHEME_URL.match(url):
         return None
-    colon, slash = url.find(":"), url.find("/")
-    if colon >= 0 and not (0 <= slash < colon):
-        # scp-like `[user@]host:path`, or `[user@][host]:path` for IPv6.
-        if url.startswith("[") or "@[" in url.partition(":")[0] + ":":
-            closing = url.find("]")
-            authority = url[: closing + 1] if closing >= 0 else url
+    before, colon, _ = url.partition(":")
+    if colon and "/" not in before:
+        # scp-like `[user@]host:path`, or `[user@][host]:path` for IPv6,
+        # whose authority runs to the first `]` (or is all of it).
+        if url.startswith("[") or "@[" in before:
+            head, closing, _ = url.partition("]")
+            authority = head + closing
         else:
-            authority = url[:colon]
+            authority = before
         return "" if git_host_is_listed(authority, hosts) else None
     return None if url.startswith("~") else url
 
@@ -2837,7 +2848,8 @@ def git_url_host(authority: str) -> str | None:
         return None
     if host.startswith("["):
         host = host[1:].partition("]")[0]
-    elif host.count(":") == 1:
+    elif host.count(":") < 2:
+        # A port, or none; two colons or more are an IPv6 address.
         host = host.partition(":")[0]
     host = host.rstrip(".").lower()
     return host or None
@@ -2865,9 +2877,9 @@ def git_host_is_this_machine(authority: str) -> bool:
         return True
     if host == "localhost" or host.endswith(".localhost"):
         return True
-    names = {socket.gethostname().lower().rstrip(".")}
-    names |= {name.removesuffix(".local") for name in names} | {f"{name.removesuffix('.local')}.local" for name in names}
-    if host in names:
+    name = socket.gethostname().lower().rstrip(".")
+    bare = name.removesuffix(".local")
+    if host in {name, bare, f"{bare}.local"}:
         return True
     try:
         address = ipaddress.ip_address(host)
@@ -2939,13 +2951,12 @@ def git_push_config(cwd: Path) -> GitPushConfig | None:
             return None
         section, _, rest = key.partition(".")
         subsection, _, name = rest.rpartition(".")
-        if section == "remote" and not subsection:
-            config.defaults.append(value)
-        elif section == "remote":
-            config.remotes.setdefault(subsection, []).append(value)
-        elif section == "url":
+        if section == "url":
             config.rewrites.append((subsection, value))
+        elif section == "remote" and subsection:
+            config.remotes.setdefault(subsection, []).append(value)
         else:
+            # `remote.pushDefault`, or a branch's `remote`/`pushRemote`.
             config.defaults.append(value)
     return config
 
@@ -2984,6 +2995,29 @@ GIT_REMOTE_ADD_FLAGS = frozenset({"-f", "--fetch", "--no-fetch", "--tags", "--no
 GIT_REMOTE_ADD_VALUES = frozenset({"-t", "--track", "-m", "--master"})
 
 
+class GitRemoteUrlOptions(NamedTuple):
+    """The options of a `git remote` subcommand that writes a URL."""
+
+    flags: frozenset[str]
+    # Taking the next word.
+    values: frozenset[str]
+    # Taking `=<value>`.
+    attached: frozenset[str]
+    # Dropping a URL rather than writing one.
+    drop: frozenset[str]
+
+
+GIT_REMOTE_URL_OPTIONS = {
+    "add": GitRemoteUrlOptions(
+        GIT_REMOTE_ADD_FLAGS, GIT_REMOTE_ADD_VALUES,
+        frozenset({"--mirror", "--track", "--master"}), frozenset(),
+    ),
+    "set-url": GitRemoteUrlOptions(
+        frozenset({"--push", "--add"}), frozenset(), frozenset(), frozenset({"--delete"}),
+    ),
+}
+
+
 class GitConfigWrites(NamedTuple):
     """What a git command writes into the config that a push reads
     (`git_remote_url_writes`)."""
@@ -3010,13 +3044,15 @@ def git_remote_url_writes(verb: str, args: list[str]) -> GitConfigWrites | None:
         settings: list[tuple[str, str]] = []
         if git_config_file_outputs(args, settings) is None:
             return None
-        branch = [value for key, value in settings if key.partition(".")[0].lower() == "branch"]
-        urls = [value for key, value in settings if key.partition(".")[0].lower() != "branch"]
+        # Each setting is a remote's URL or a branch's remote.
+        branch = [value for key, value in settings if key.lower().startswith("branch.")]
+        urls = [value for key, value in settings if not key.lower().startswith("branch.")]
         return GitConfigWrites(urls, branch, [])
     if verb in {"fetch", "pull"}:
+        # `--set-upstream`, abbreviated to `--set` at the shortest.
         upstream = [
             word for word in args
-            if git_long_prefix(word, "--set-upstream") and len(word.partition("=")[0]) >= len("--set")
+            if git_long_prefix(word, "--set-upstream") and word.startswith("--set")
         ]
         if not upstream:
             return GitConfigWrites([], [], [])
@@ -3030,45 +3066,37 @@ def git_remote_url_writes(verb: str, args: list[str]) -> GitConfigWrites | None:
         return GitConfigWrites([], [], [])
     # `git remote -v add`: only `-v`/`--verbose` may come before the
     # subcommand (git 2.54); any other option there is not read.
-    while args and args[0] in {"-v", "--verbose"}:
-        args = args[1:]
-    if args and args[0].startswith("-"):
+    words = iter(args)
+    subcommand = next((word for word in words if word not in {"-v", "--verbose"}), None)
+    if subcommand is None:
+        return GitConfigWrites([], [], [])
+    if subcommand.startswith("-"):
         return None
-    if args and args[0] == "rename":
+    if subcommand == "rename":
         # `git remote rename [--[no-]progress] <old> <new>` moves <old>'s
         # URLs to <new> (git 2.54 moved `../backup` into `remote.origin.url`),
         # so another session's `git push <new>` goes where <old> did.
-        names = [word for word in args[1:] if word not in {"--progress", "--no-progress"}]
+        names = [word for word in words if word not in {"--progress", "--no-progress"}]
         if any(word.startswith("-") for word in names):
             return None
         return GitConfigWrites([], [], names[:1])
-    if not args or args[0] not in {"add", "set-url"}:
+    options = GIT_REMOTE_URL_OPTIONS.get(subcommand)
+    if options is None:
         return GitConfigWrites([], [], [])
     operands: list[str] = []
-    index = 1
-    while index < len(args):
-        word = args[index]
-        index += 1
+    for word in words:
         if word == "--":
-            operands.extend(args[index:])
-            break
-        if not word.startswith("-"):
+            operands.extend(words)
+        elif not word.startswith("-"):
             operands.append(word)
-        elif args[0] == "set-url" and word in {"--push", "--add"}:
-            continue
-        elif args[0] == "set-url" and word == "--delete":
+        elif word in options.drop:
             return GitConfigWrites([], [], [])
-        elif args[0] == "add" and (word in GIT_REMOTE_ADD_FLAGS or word.startswith("--mirror=")):
-            continue
-        elif args[0] == "add" and word in GIT_REMOTE_ADD_VALUES:
-            index += 1
-        elif args[0] == "add" and word.partition("=")[0] in GIT_REMOTE_ADD_VALUES - {"-t", "-m"}:
-            continue
-        else:
+        elif word in options.values:
+            next(words, None)
+        elif word not in options.flags and word.partition("=")[0] not in options.attached:
             return None
-    if len(operands) < 2:
-        return GitConfigWrites([], [], [])
-    return GitConfigWrites([operands[1]], [], [])
+    # `<name> <url>`: the URL is the second operand.
+    return GitConfigWrites(operands[1:2], [], [])
 
 
 def git_destination_is_placed(
@@ -3108,13 +3136,13 @@ def git_push_destinations(
     (`git_is_this_repository`); a network URL only when its host is one of
     ``hosts`` (`git_destination_is_placed`).
     """
-    table = GIT_PUSH_OPTIONS if verb == "push" else GIT_SEND_PACK_OPTIONS
+    table, push = GIT_TRANSPORT_VERBS[verb]
     parsed = git_transport_operands(args, table)
     if parsed is None:
         return None
     operands, values = parsed
     repository: str | None = operands[0] if operands else None
-    if verb == "push":
+    if push:
         for name, value in values:
             if name == "--recurse-submodules" and value not in {"check", "no"}:
                 # `on-demand` and `only` push each submodule to its own remote.
@@ -3129,7 +3157,8 @@ def git_push_destinations(
     if state is None:
         return None
     top, _linked, primary = state
-    if verb == "send-pack":
+    if not push:
+        # send-pack reads no config.
         urls = [str(repository)]
     else:
         config = git_push_config(cwd)
@@ -3169,7 +3198,10 @@ GIT_GLOBAL_FLAGS = frozenset({
 GIT_GLOBAL_VALUES = frozenset({
     "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--attr-source",
 })
-GIT_GLOBAL_ATTACHED = GIT_GLOBAL_VALUES - {"-c"} | {"--exec-path", "--list-cmds"}
+GIT_GLOBAL_ATTACHED = frozenset({
+    *(name for name in GIT_GLOBAL_VALUES if name.startswith("--")),
+    "--exec-path", "--list-cmds",
+})
 
 # The git verbs this guard places, from git 2.54's `git --list-cmds=main`.
 # Each writes only into the repository and its work tree, or names what else
@@ -3289,26 +3321,24 @@ def git_runner_programs(words: list[str], command_index: int) -> list[str] | Non
     if verb != "rebase":
         return []
     programs: list[str] = []
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
-        name, has_value, _ = word.partition("=")
-        if name.startswith("--") and len(name) > len("--") and "--exec".startswith(name):
-            if has_value:
+    words = iter(args)
+    for word in words:
+        if git_long_prefix(word, "--exec"):
+            if "=" in word:
                 programs.append(shell_option_value(word))
                 continue
         elif word.startswith("-") and not word.startswith("--") and "x" in word:
             position = word.index("x")
-            if position + 1 < len(word):
+            # The program is the rest of the word, or the next word.
+            if word[position + 1 :]:
                 programs.append(shell_slice(word, position + 1))
                 continue
         else:
             continue
-        if index >= len(args):
+        program = next(words, None)
+        if program is None:
             return None
-        programs.append(args[index])
-        index += 1
+        programs.append(program)
     return programs
 
 
@@ -3320,31 +3350,32 @@ def git_command(words: list[str], cwd: Path | None) -> tuple[int | None, Path | 
 
     index = 1
     target = cwd
-    while index < len(words) and words[index].startswith("-"):
-        option = words[index]
+    options = iter(words[1:])
+    for option in options:
+        if not option.startswith("-"):
+            break
         if option == "-C":
-            if index + 1 >= len(words):
+            folder = next(options, None)
+            if folder is None:
                 return None, None
             if target is not None:
-                target = resolve_shell_path(words[index + 1], target, empty_is_current=True)
+                target = resolve_shell_path(folder, target, empty_is_current=True)
                 if target is None:
                     return None, None
             index += 2
-            continue
-        if option in GIT_GLOBAL_VALUES:
-            if index + 1 >= len(words):
+        elif option in GIT_GLOBAL_VALUES:
+            if next(options, None) is None:
                 return None, None
             index += 2
-            continue
-        if option in GIT_GLOBAL_FLAGS or option.partition("=")[0] in GIT_GLOBAL_ATTACHED:
+        elif option in GIT_GLOBAL_FLAGS or option.partition("=")[0] in GIT_GLOBAL_ATTACHED:
             index += 1
-            continue
-        return None, None
+        else:
+            return None, None
     return index, target
 
 
 def resolve_shell_path(
-    raw_value: str, base: Path, *, empty_is_current: bool = False
+    raw_value: str, base: Path, empty_is_current: bool = False
 ) -> Path | None:
     if empty_is_current and not raw_value:
         return base.resolve()
@@ -3397,15 +3428,12 @@ def branch_is_read_only(args: list[str]) -> bool:
 
 
 def remote_is_read_only(args: list[str]) -> bool:
-    if not args or all(arg in {"-v", "--verbose"} for arg in args):
+    # Only `-v`/`--verbose` come before the verb; with no verb, a listing.
+    words = iter(args)
+    verb = next((word for word in words if word not in {"-v", "--verbose"}), None)
+    if verb is None:
         return True
-    prefix = 0
-    while prefix < len(args) and args[prefix] in {"-v", "--verbose"}:
-        prefix += 1
-    if prefix >= len(args):
-        return True
-    verb = args[prefix]
-    rest = args[prefix + 1 :]
+    rest = list(words)
     if verb == "get-url":
         return bool(rest) and all(
             item in {"--all", "--push"} or not item.startswith("-") for item in rest
@@ -3448,27 +3476,18 @@ def option_list_is_safe(
     value_options: set[str],
     allow_positionals: bool,
 ) -> bool:
-    index = 0
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if item in safe_flags:
-            index += 1
             continue
-        matching = next(
-            (option for option in value_options if item == option),
-            None,
-        )
-        if matching:
-            if index + 1 >= len(args):
+        if item in value_options:
+            if next(words, None) is None:
                 return False
-            index += 2
             continue
         if any(item.startswith(f"{option}=") for option in value_options):
-            index += 1
             continue
         if item.startswith("-") or not allow_positionals:
             return False
-        index += 1
     return True
 
 
@@ -3529,6 +3548,10 @@ SED_LONG_OPTIONS = {
     "version": "flag",
 }
 SED_BARE_COMMANDS = set("=dDgGhHnNpPxzFlLqQ")
+# The short options that take a value, and whether it is a program.
+SED_SHORT_VALUES = {"e": True, "l": False}
+# A bracket expression from its `[`: `]` first (after any `^`) is a member.
+SED_BRACKET = re.compile(r"\[\^?\]?[^\]]*\]")
 
 
 def sed_is_read_only(args: list[str]) -> bool:
@@ -3540,49 +3563,50 @@ def sed_is_read_only(args: list[str]) -> bool:
     is refused rather than guessed at.
     """
     programs: list[str] = []
-    index = 0
     operands: list[str] = []
-    while index < len(args):
-        item = args[index]
-        index += 1
+    words = iter(args)
+    for item in words:
         if item == "--":
-            operands.extend(args[index:])
-            break
-        if item.startswith("--"):
+            operands.extend(words)
+        elif item.startswith("--"):
             name, has_value, attached = item[2:].partition("=")
             kinds = {kind for option, kind in SED_LONG_OPTIONS.items() if option.startswith(name)}
-            if not name or not kinds or kinds & {"writes", "unknown"} or len(kinds) > 1 and "program" in kinds:
+            # An empty name abbreviates every option, `--in-place` among
+            # them; no other prefix of `--expression` abbreviates another
+            # option, so an ambiguous one never hides a program.
+            if not kinds or kinds & {"writes", "unknown"}:
                 return False
             if "program" in kinds or "value" in kinds:
                 if has_value:
                     value = attached
-                elif index < len(args):
-                    value = args[index]
-                    index += 1
                 else:
-                    return False
+                    following = next(words, None)
+                    if following is None:
+                        return False
+                    value = following
                 if "program" in kinds:
                     programs.append(value)
-            continue
-        if item.startswith("-") and item != "-":
+        elif shell_option_word(item):
             cluster = item[1:]
             for position, flag in enumerate(cluster):
                 if flag in "iIf":
                     return False
-                if flag in "el":
+                is_program = SED_SHORT_VALUES.get(flag)
+                if is_program is not None:
+                    # The value is the rest of the cluster, or the next word.
                     value = cluster[position + 1 :]
                     if not value:
-                        if index >= len(args):
+                        following = next(words, None)
+                        if following is None:
                             return False
-                        value = args[index]
-                        index += 1
-                    if flag == "e":
+                        value = following
+                    if is_program:
                         programs.append(value)
                     break
                 if flag not in "nsuzrEb":
                     return False
-            continue
-        operands.append(item)
+        else:
+            operands.append(item)
     if not programs:
         if not operands:
             return False
@@ -3603,100 +3627,102 @@ def sed_delimited(script: str, index: int, delimiter: str, brackets: bool) -> in
         if char == "\n" and delimiter != "\n":
             return None
         if brackets and char == "[":
-            start = index + 1
-            if script[start : start + 1] == "^":
-                start += 1
-            if script[start : start + 1] == "]":
-                start += 1
-            close = script.find("]", start)
-            if close == -1:
+            bracket = SED_BRACKET.match(script, index)
+            if bracket is None:
                 return None
-            index = close + 1
+            index = bracket.end()
             continue
+        index += len(char)
         if char == delimiter:
-            return index + 1
-        index += 1
+            return index
     return None
 
 
 def sed_line_end(script: str, index: int) -> int:
     """Index of the end of a text argument, following `\\`-newline continuations."""
     while index < len(script):
-        if script[index] == "\\":
+        char = script[index]
+        if char == "\\":
             index += 2
             continue
-        if script[index] == "\n":
+        if char == "\n":
             return index
-        index += 1
+        index += len(char)
     return index
+
+
+# A regex address from its first character: `/`, or `\` and its delimiter.
+SED_ADDRESS = re.compile(r"/|\\([\s\S])")
+# What may follow a regex address, a bare command, and end a label.
+SED_ADDRESS_FLAGS = re.compile(r"[IM]*")
+SED_BARE_TAIL = re.compile(r"[ \t0-9]*")
+SED_LABEL = re.compile(r"[^;\n}]*")
+# `s` and `y`, and whether each is `s` (a pattern BSD reads brackets in, and
+# flags after it).
+SED_REPLACE_COMMANDS = {"s": True, "y": False}
 
 
 def sed_program_is_read_only(script: str, brackets: bool) -> bool:
     index = 0
-    length = len(script)
-    while index < length:
+    while index < len(script):
         char = script[index]
         if char in " \t\n;{}!":
-            index += 1
+            index += len(char)
             continue
         if char == "#":
             index = sed_line_end(script, index)
             continue
         # Addresses: a line number, `$`, `first~step`, `+N`, or a regex.
         if char.isdigit() or char in "$,~+":
-            index += 1
+            index += len(char)
             continue
-        if char in "/\\":
-            if char == "\\":
-                if index + 1 >= length:
-                    return False
-                delimiter = script[index + 1]
-                index += 2
-            else:
-                delimiter = "/"
-                index += 1
-            end = sed_delimited(script, index, delimiter, brackets)
+        address = SED_ADDRESS.match(script, index)
+        if address:
+            end = sed_delimited(script, address.end(), address.group(1) or "/", brackets)
             if end is None:
                 return False
-            index = end
-            while index < length and script[index] in "IM":
-                index += 1
+            index = SED_ADDRESS_FLAGS.match(script, end).end()
             continue
-        index += 1
+        index += len(char)
         if char in "wWe":
             return False
         if char in SED_BARE_COMMANDS:
-            while index < length and script[index] in " \t0123456789":
-                index += 1
+            index = SED_BARE_TAIL.match(script, index).end()
             continue
-        if char in "aicrR:bTtv":
-            index = sed_line_end(script, index) if char in "aicrR" else sed_label_end(script, index)
+        if char in "aicrR":
+            index = sed_line_end(script, index)
             continue
-        if char in "sy":
-            if index >= length or script[index] in "\\\n":
-                return False
-            delimiter = script[index]
-            index += 1
-            for part in range(2):
-                end = sed_delimited(script, index, delimiter, brackets and part == 0 and char == "s")
-                if end is None:
+        if char in ":bTtv":
+            index = sed_label_end(script, index)
+            continue
+        substitute = SED_REPLACE_COMMANDS.get(char)
+        if substitute is None:
+            return False
+        delimiter = script[index : index + 1]
+        if not delimiter or delimiter in "\\\n":
+            return False
+        index += len(delimiter)
+        # The pattern, then the replacement or the second set.
+        end = sed_delimited(script, index, delimiter, brackets and substitute)
+        if end is None:
+            return False
+        end = sed_delimited(script, end, delimiter, False)
+        if end is None:
+            return False
+        index = end
+        if substitute:
+            for flag in script[index:]:
+                if not (flag.isdigit() or flag in "gpiImMwe"):
+                    break
+                if flag in "we":
                     return False
-                index = end
-            if char == "s":
-                while index < length and (script[index].isdigit() or script[index] in "gpiImMwe"):
-                    if script[index] in "we":
-                        return False
-                    index += 1
-            continue
-        return False
+                index += len(flag)
     return True
 
 
 def sed_label_end(script: str, index: int) -> int:
     """End of a label: GNU stops at `;`, so the rest is parsed as commands."""
-    while index < len(script) and script[index] not in ";\n}":
-        index += 1
-    return index
+    return SED_LABEL.match(script, index).end()
 
 
 def node_is_read_only(args: list[str]) -> bool:
@@ -3843,7 +3869,8 @@ ADB_WAIT = re.compile(
 # Subcommands whose only host effect is reading host files or talking to the
 # server. `emu` and `ppp` are absent on purpose: the emulator console can
 # write host files (`screenrecord start <file>`), and `ppp` runs a host pppd.
-ADB_DEVICE_SUBCOMMANDS = ADB_READ_SUBCOMMANDS | {
+ADB_DEVICE_SUBCOMMANDS = {
+    *ADB_READ_SUBCOMMANDS,
     "connect",
     "disable-verity",
     "disconnect",
@@ -3941,19 +3968,18 @@ def adb_subcommand(args: list[str]) -> int | None:
     """
 
     index = 0
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if item in ADB_FLAGS:
             index += 1
-            continue
-        if item in ADB_VALUE_OPTIONS:
-            if index + 1 >= len(args):
+        elif item in ADB_VALUE_OPTIONS:
+            if next(words, None) is None:
                 return None
             index += 2
-            continue
-        if item.startswith("-") and item not in {"--version", "--help"}:
+        elif item.startswith("-") and item not in {"--version", "--help"}:
             return None
-        return index
+        else:
+            return index
     return None
 
 
@@ -3967,25 +3993,20 @@ def logcat_is_read_only(args: list[str]) -> bool:
     command.
     """
 
-    index = 0
-    while index < len(args):
-        item = args[index]
-        index += 1
+    words = iter(args)
+    for item in words:
         if item.startswith("--"):
             if not LOGCAT_LONG.fullmatch(item):
                 return False
-            continue
-        if not item.startswith("-") or item == "-":
-            continue
-        for position, letter in enumerate(item[1:], start=1):
-            if letter in LOGCAT_VALUE_FLAGS:
-                if position == len(item) - 1:
-                    if index >= len(args):
+        elif shell_option_word(item):
+            for position, letter in enumerate(item[1:], start=1):
+                if letter in LOGCAT_VALUE_FLAGS:
+                    # Its value is the rest of the word, or the next word.
+                    if not item[position + 1 :] and next(words, None) is None:
                         return False
-                    index += 1
-                break
-            if letter not in LOGCAT_FLAGS:
-                return False
+                    break
+                if letter not in LOGCAT_FLAGS:
+                    return False
     return True
 
 
@@ -4045,7 +4066,7 @@ def adb_is_read_only(args: list[str]) -> bool:
     index = adb_subcommand(args)
     if index is None:
         return False
-    subcommand, rest = args[index], args[index + 1 :]
+    subcommand, *rest = args[index:]
     if subcommand in {"--version", "--help", "help", "version"}:
         return not rest
     if subcommand == "devices":
@@ -4054,11 +4075,26 @@ def adb_is_read_only(args: list[str]) -> bool:
         return not rest
     if subcommand == "logcat":
         return logcat_is_read_only(rest)
-    if subcommand in {"shell", "exec-out"}:
-        while subcommand == "shell" and rest[:1] and rest[0] in {"-n", "-T", "-t", "-x"}:
-            rest = rest[1:]
-        return device_command_is_read_only(" ".join(rest))
+    options = ADB_SHELL_OPTIONS.get(subcommand)
+    if options is not None:
+        return device_command_is_read_only(" ".join(without_leading(rest, options)))
     return False
+
+
+# `adb shell`'s own options before the device command (`exec-out` takes none).
+ADB_SHELL_OPTIONS: dict[str, frozenset[str]] = {
+    "shell": frozenset({"-n", "-T", "-t", "-x"}),
+    "exec-out": frozenset(),
+}
+
+
+def without_leading(words: list[str], options: frozenset[str]) -> list[str]:
+    """``words`` from the first one that is not among ``options``."""
+
+    for position, word in enumerate(words):
+        if word not in options:
+            return words[position:]
+    return []
 
 
 def adb_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
@@ -4073,45 +4109,45 @@ def adb_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
     index = adb_subcommand(args)
     if index is None:
         return None
-    subcommand, rest = args[index], args[index + 1 :]
+    subcommand, *rest = args[index:]
     if subcommand == "pull":
         # Only pull's own options, each with its arity: an unreviewed option
         # that took a value could hide the real destination among the
         # positionals, so it fails closed instead of being skipped.
         positionals: list[str] = []
-        position = 0
-        while position < len(rest):
-            item = rest[position]
+        words = iter(rest)
+        for item in words:
             if item == "-z":
-                if position + 1 >= len(rest):
+                if next(words, None) is None:
                     return None
-                position += 2
-                continue
-            if item in {"-a", "-Z"}:
-                position += 1
-                continue
-            if item.startswith("-"):
-                return None
-            positionals.append(item)
-            position += 1
-        return resolve_mutation_paths(positionals[-1:] if len(positionals) >= 2 else [], cwd)
+            elif item.startswith("-"):
+                if item not in {"-a", "-Z"}:
+                    return None
+            else:
+                positionals.append(item)
+        # The destination is the last of two operands or more.
+        return resolve_mutation_paths(positionals[1:][-1:], cwd)
     if subcommand == "bugreport":
-        if len(rest) > 1 or rest[:1] and rest[0].startswith("-"):
+        if len(rest) > 1 or any(item.startswith("-") for item in rest):
             return None
         return resolve_mutation_paths(rest, cwd)
     if subcommand == "backup":
-        if any(item.startswith("-f") and item != "-f" for item in rest):
+        # `-f<file>` attached is not read.
+        if any(item.startswith("-f") and item[2:] for item in rest):
             return None
-        if "-f" not in rest:
+        words = iter(rest)
+        # The search takes the words up to the first `-f`.
+        if "-f" not in words:
             return []
-        position = rest.index("-f")
-        if position + 1 >= len(rest):
+        file = next(words, None)
+        if file is None:
             return None
-        return resolve_mutation_paths([rest[position + 1]], cwd)
+        return resolve_mutation_paths([file], cwd)
     if subcommand == "keygen":
         if len(rest) != 1:
             return None
-        return resolve_mutation_paths([rest[0], f"{rest[0]}.pub"], cwd)
+        (key,) = rest
+        return resolve_mutation_paths([key, f"{key}.pub"], cwd)
     if subcommand in ADB_DEVICE_SUBCOMMANDS or ADB_WAIT.fullmatch(subcommand):
         return []
     return None
@@ -4120,6 +4156,7 @@ def adb_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
 def segment_is_read_only(words: list[str]) -> bool:
     if not words:
         return True
+    _program, *args = words
     name = os.path.basename(words[0])
     if words[0] != name:
         # A path-qualified executable may be a repository-controlled shim. It
@@ -4132,40 +4169,44 @@ def segment_is_read_only(words: list[str]) -> bool:
     if name in READ_COMMANDS:
         # No option and no operand of these writes, so no expansion can.
         return True
-    if name not in OWN_EXPANSION_RULES and not expansions_are_inert(name, words[1:]):
+    if name not in OWN_EXPANSION_RULES and not expansions_are_inert(name, args):
         return False
     if name in {"awk", "gawk", "mawk", "nawk"}:
-        return awk_is_read_only(words[1:])
+        return awk_is_read_only(args)
     if name == "sort":
-        return sort_is_read_only(words[1:])
+        return sort_is_read_only(args)
     if name == "uniq":
-        return uniq_is_read_only(words[1:])
+        return uniq_is_read_only(args)
     if name == "xargs":
-        return xargs_is_read_only(words[1:])
+        return xargs_is_read_only(args)
     if name == "tee":
-        return tee_is_read_only(words[1:])
+        return tee_is_read_only(args)
     if name == "gh":
-        return gh_is_read_only(words[1:])
+        return gh_is_read_only(args)
     if name == "file":
-        return file_is_read_only(words[1:])
+        return file_is_read_only(args)
     if name == "base64":
-        return base64_is_read_only(words[1:])
+        return base64_is_read_only(args)
     if name == "openssl":
-        return openssl_is_read_only(words[1:])
+        return openssl_is_read_only(args)
     if name == "curl":
-        return curl_is_read_only(words[1:])
+        return curl_is_read_only(args)
     if name == "printf":
-        return printf_is_read_only(words[1:])
+        return printf_is_read_only(args)
     if name == "cd":
-        return (len(words) == 2 and words[1] != "--") or (
-            len(words) == 3 and words[1] == "--"
-        )
+        # One operand, after a `--` or not.
+        match args:
+            case ["--"]:
+                return False
+            case [_] | ["--", _]:
+                return True
+        return False
     if name == "git":
         return git_is_read_only(words)
     if name == "env":
         # Bare `env` prints the environment, as `printenv` does. With any
         # operand it is a wrapper that runs a program, which stays unproven.
-        return len(words) == 1
+        return not args
     if name == "find":
         write_actions = {
             "-delete",
@@ -4178,30 +4219,30 @@ def segment_is_read_only(words: list[str]) -> bool:
             "-fprint0",
             "-fprintf",
         }
-        return not any(word in write_actions for word in words[1:])
+        return not any(word in write_actions for word in args)
     if name == "rg":
         executable_options = {"--pre", "--hostname-bin"}
         return not any(
             word in executable_options
             or any(word.startswith(f"{option}=") for option in executable_options)
-            for word in words[1:]
+            for word in args
         )
     if name == "sed":
-        return sed_is_read_only(words[1:])
+        return sed_is_read_only(args)
     if name == "date":
-        return date_is_read_only(words[1:])
+        return date_is_read_only(args)
     if name in {"node", "nodejs"}:
-        return node_is_read_only(words[1:])
+        return node_is_read_only(args)
     if name == "claude":
-        return claude_is_read_only(words[1:])
+        return claude_is_read_only(args)
     if name == "adb":
-        return adb_is_read_only(words[1:])
+        return adb_is_read_only(args)
     if name in SHELL_INTERPRETERS:
-        return shell_interpreter_is_read_only(words[1:])
+        return shell_interpreter_is_read_only(args)
     if name == "for":
         return for_header_is_read_only(words)
     if name == "read":
-        return read_is_read_only(words[1:])
+        return read_is_read_only(args)
     return False
 
 
@@ -4256,7 +4297,8 @@ def for_header_is_read_only(words: list[str]) -> bool:
         return False
     if len(words) < 2 or not assignable_name(words[1]):
         return False
-    return len(words) == 2 or words[2] == "in"
+    # `for NAME` alone, or `for NAME in ...`.
+    return words[2:3] in ([], ["in"])
 
 
 def read_is_read_only(args: list[str]) -> bool:
@@ -4269,16 +4311,18 @@ def read_is_read_only(args: list[str]) -> bool:
     zsh's `read name?prompt` form is not an identifier, so it stays unproven.
     """
 
-    index = 0
-    while index < len(args) and args[index].startswith("-"):
-        option = args[index]
+    names: list[str] = []
+    words = iter(args)
+    for option in words:
         if option == "--":
-            index += 1
+            break
+        if not option.startswith("-"):
+            names.append(option)
             break
         if re.fullmatch(r"-[rs]+", option) is None:
             return False
-        index += 1
-    return all(assignable_name(name) for name in args[index:])
+    names.extend(words)
+    return all(assignable_name(name) for name in names)
 
 
 def long_option_kinds(word: str, table: dict[str, str]) -> tuple[str, str | None] | None:
@@ -4296,45 +4340,44 @@ def long_option_kinds(word: str, table: dict[str, str]) -> tuple[str, str | None
     exact = table.get(name)
     if "writes" in kinds or not kinds:
         return None
-    if exact is None and len(kinds) > 1:
-        return None
-    kind = exact or next(iter(kinds))
+    if exact is not None:
+        kind = exact
+    else:
+        try:
+            # An abbreviation of options of one kind; of two kinds, unread.
+            (kind,) = kinds
+        except ValueError:
+            return None
     return kind, value if has_value else None
 
 
 def option_words_are_read_only(
     args: list[str],
-    *,
     flags: str,
     values: str,
     writes: str,
     long_options: dict[str, str],
-) -> tuple[list[str], int] | None:
+) -> list[str] | None:
     """Operands of a getopt command when no option it is given writes.
 
     ``flags`` take no value, ``values`` take one (attached or the next word),
     ``writes`` are refused. Long options map to `flag`, `value`, `optional`
-    or `writes`. Returns the operands, and how many came after `--`.
+    or `writes`.
     """
 
     operands: list[str] = []
-    index = 0
-    while index < len(args):
-        item = args[index]
-        index += 1
+    words = iter(args)
+    for item in words:
         if item == "--":
-            return operands + list(args[index:]), len(args) - index
+            return operands + list(words)
         if item.startswith("--"):
             parsed = long_option_kinds(item, long_options)
             if parsed is None:
                 return None
             kind, value = parsed
-            if kind == "value" and value is None:
-                if index >= len(args):
-                    return None
-                index += 1
-            continue
-        if item.startswith("-") and item != "-":
+            if kind == "value" and value is None and next(words, None) is None:
+                return None
+        elif shell_option_word(item):
             cluster = item[1:]
             for position, flag in enumerate(cluster):
                 if flag in writes:
@@ -4342,19 +4385,19 @@ def option_words_are_read_only(
                 if flag in values:
                     # getopt takes the rest of the word as the value, but a
                     # value that spells a writing option is refused anyway:
-                    # no reading here rests on one getopt's choice.
-                    if any(letter in writes for letter in cluster[position + 1:]):
+                    # no reading here rests on one getopt's choice. The
+                    # letters before this one were flags, so any writing
+                    # letter in the cluster is in the value.
+                    if any(letter in writes for letter in cluster):
                         return None
-                    if position == len(cluster) - 1:
-                        if index >= len(args):
-                            return None
-                        index += 1
+                    if not cluster[position + 1 :] and next(words, None) is None:
+                        return None
                     break
                 if flag not in flags:
                     return None
-            continue
-        operands.append(item)
-    return operands, 0
+        else:
+            operands.append(item)
+    return operands
 
 
 # "writes" refuses the option. `--files0-from` is among them: the operands it
@@ -4402,7 +4445,7 @@ def uniq_is_read_only(args: list[str]) -> bool:
     parsed = option_words_are_read_only(
         args, flags="cdDiuz", values="fsw", writes="", long_options=UNIQ_LONG_OPTIONS,
     )
-    return parsed is not None and len(parsed[0]) <= 1
+    return parsed is not None and len(parsed) <= 1
 
 
 XARGS_LONG_OPTIONS = {
@@ -4428,48 +4471,44 @@ def xargs_is_read_only(args: list[str]) -> bool:
         # `-I {}`: an empty brace pair is no brace expansion in bash or zsh.
         return not has_dynamic_markers(word.replace("{}", ""))
 
-    index = 0
-    while index < len(args):
-        item = args[index]
+    command: str | None = None
+    words = iter(args)
+    for item in words:
         if not literal(item):
             return False
         if item == "--":
-            index += 1
+            command = next(words, None)
             break
         if item.startswith("--"):
             parsed = long_option_kinds(item, XARGS_LONG_OPTIONS)
             if parsed is None:
                 return False
             kind, value = parsed
-            index += 1
             if kind == "value" and value is None:
-                if index >= len(args) or not literal(args[index]):
+                following = next(words, None)
+                if following is None or not literal(following):
                     return False
-                index += 1
-            continue
-        if not item.startswith("-") or item == "-":
+        elif not shell_option_word(item):
+            command = item
             break
-        cluster = item[1:]
-        index += 1
-        for position, flag in enumerate(cluster):
-            if flag in "nLPsdEIJRSa":
-                if position == len(cluster) - 1:
-                    if index >= len(args) or not literal(args[index]):
-                        return False
-                    index += 1
-                break
-            if flag in "il":
-                break
-            if flag not in "0rtpxo":
-                return False
-    if index == len(args):
+        else:
+            cluster = item[1:]
+            for position, flag in enumerate(cluster):
+                if flag in "nLPsdEIJRSa":
+                    # Its value is the rest of the cluster, or the next word.
+                    if not cluster[position + 1 :]:
+                        following = next(words, None)
+                        if following is None or not literal(following):
+                            return False
+                    break
+                if flag in "il":
+                    break
+                if flag not in "0rtpxo":
+                    return False
+    if command is None:
         return True
-    command = args[index]
-    return (
-        os.path.basename(command) == command
-        and not has_dynamic_markers(command)
-        and command in READ_COMMANDS
-    )
+    # A member of READ_COMMANDS is a bare name, never a path.
+    return not has_dynamic_markers(command) and command in READ_COMMANDS
 
 
 def tee_is_read_only(args: list[str]) -> bool:
@@ -4499,9 +4538,10 @@ def file_is_read_only(args: list[str]) -> bool:
     for item in args:
         if item == "--":
             return True
-        if item.startswith("--") and len(item) > 2 and "--compile".startswith(item.partition("=")[0]):
+        # `--` itself returned above; `--=x` names nothing but `--compile`'s prefix.
+        if item.startswith("--") and "--compile".startswith(item.partition("=")[0]):
             return False
-        if item.startswith("-") and not item.startswith("--") and "C" in item[1:]:
+        if item.startswith("-") and not item.startswith("--") and "C" in item:
             return False
     return True
 
@@ -4514,9 +4554,7 @@ def base64_is_read_only(args: list[str]) -> bool:
     """
 
     operands = [word for word in args if word not in {"-d", "-D", "--decode"}]
-    return len(operands) <= 1 and not any(
-        word.startswith("-") and word != "-" for word in operands
-    )
+    return len(operands) <= 1 and not any(shell_option_word(word) for word in operands)
 
 
 # `openssl x509` options that only print what a certificate holds. Left out:
@@ -4535,16 +4573,12 @@ def openssl_is_read_only(args: list[str]) -> bool:
 
     if args[:1] != ["x509"]:
         return False
-    index = 1
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args[1:])
+    for word in words:
         if word in OPENSSL_X509_FLAGS:
             continue
-        if word in OPENSSL_X509_VALUES and index < len(args):
-            index += 1
-            continue
-        return False
+        if word not in OPENSSL_X509_VALUES or next(words, None) is None:
+            return False
     return True
 
 
@@ -4652,36 +4686,28 @@ def curl_is_read_only(args: list[str]) -> bool:
 
     if curl_inherits_writes(args):
         return False
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    for word in words:
         if word.startswith("--"):
             if word in CURL_LONG_FLAGS:
                 continue
-            if word in CURL_LONG_VALUES and index < len(args):
-                if not curl_value_is_read_only(CURL_LONG_VALUES[word], args[index]):
-                    return False
-                index += 1
-                continue
-            return False
-        if word.startswith("-") and len(word) > 1:
+            if word not in CURL_LONG_VALUES:
+                return False
+            value = next(words, None)
+            if value is None or not curl_value_is_read_only(CURL_LONG_VALUES[word], value):
+                return False
+        elif shell_option_word(word):
             for position, letter in enumerate(word[1:], start=1):
                 if letter in CURL_SHORT_FLAGS:
                     continue
                 if letter not in CURL_SHORT_VALUES:
                     return False
-                value = word[position + 1 :]
-                if not value:
-                    if index >= len(args):
-                        return False
-                    value = args[index]
-                    index += 1
-                if not curl_value_is_read_only(f"-{letter}", value):
+                # Its value is the rest of the word, or the next word.
+                value = word[position + 1 :] or next(words, None)
+                if value is None or not curl_value_is_read_only(f"-{letter}", value):
                     return False
                 break
-            continue
-        if CURL_URL.match(word) is None:
+        elif CURL_URL.match(word) is None:
             return False
     return True
 
@@ -4731,26 +4757,23 @@ def curl_config_is_unproven(segments: list[list[str]]) -> bool:
         )
         if curl_at is None:
             continue
-        args = segment[curl_at + 1 :]
-        for index, word in enumerate(args):
-            following = args[index + 1] if index + 1 < len(args) else ""
+        _curl, *args = segment[curl_at:]
+        for word, following in zip(args, [*args[1:], ""]):
             if word.startswith("--"):
-                name = word[2:].split("=", 1)[0].lower()
+                name = word[2:].partition("=")[0].lower()
                 if name and "config".startswith(name):
                     return True
-                if name and len(name) > 1 and "write-out".startswith(name) and (
-                    curl_write_out_writes(following)
-                ):
+                # `--write-out` from `--wr`: `--w` is ambiguous to curl.
+                if name[1:] and "write-out".startswith(name) and curl_write_out_writes(following):
                     return True
                 continue
-            if word.startswith("-") and len(word) > 1:
-                cluster = word[1:]
-                if "K" in cluster:
+            if shell_option_word(word):
+                if "K" in word:
                     return True
-                if "w" in cluster:
-                    value = cluster[cluster.index("w") + 1 :] or following
-                    if curl_write_out_writes(value):
-                        return True
+                # The `-w` value is the rest of the cluster, or the next word.
+                _, w, attached = word.partition("w")
+                if w and curl_write_out_writes(attached or following):
+                    return True
             if "%output" in word.lower():
                 return True
     return False
@@ -4785,9 +4808,8 @@ def awk_is_read_only(args: list[str]) -> bool:
     operands). Operands are input files or `name=value` assignments.
     """
 
-    index = 0
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if expansion_risk(item) == "split":
             # It may become several words, `-f file` among them.
             return False
@@ -4796,19 +4818,17 @@ def awk_is_read_only(args: list[str]) -> bool:
             # program sits would then differ by implementation.
             return False
         if item in {"-F", "-v"}:
-            if index + 1 < len(args) and expansion_risk(args[index + 1]) == "split":
+            value = next(words, None)
+            if value is not None and expansion_risk(value) == "split":
                 return False
-            index += 2
-            continue
-        if item.startswith(("-F", "-v")):
-            index += 1
-            continue
-        if item.startswith("-") and item != "-":
-            return False
-        break
-    if index >= len(args):
+        elif not item.startswith(("-F", "-v")):
+            if shell_option_word(item):
+                return False
+            program = item
+            break
+    else:
+        # No program.
         return False
-    program = args[index]
     return not has_dynamic_markers(program) and awk_program_is_read_only(program)
 
 
@@ -4825,52 +4845,35 @@ def awk_program_is_read_only(program: str) -> bool:
     """
 
     index = 0
-    length = len(program)
     operand = False
     in_print = False
     parens = 0
     braces = 0
-    while index < length:
+    while index < len(program):
         character = program[index]
+        following = program[index + 1 : index + 2]
         if character == '"':
-            index += 1
-            while index < length and program[index] != '"':
-                if program[index] == "\n":
-                    return False
-                index += 2 if program[index] == "\\" else 1
-            if index >= length:
+            string = AWK_STRING.match(program, index)
+            if string is None:
                 return False
-            index += 1
+            index = string.end()
             operand = True
             continue
         if character == "#":
-            newline = program.find("\n", index)
-            index = length if newline < 0 else newline
+            index = AWK_COMMENT.match(program, index).end()
             continue
         if character in " \t\r":
-            index += 1
+            index += len(character)
             continue
         if character == "/" and not operand:
-            index += 1
-            while index < length and program[index] != "/":
-                if program[index] == "\n":
-                    return False
-                if program[index] == "[":
-                    close = program.find("]", index + 2)
-                    if close < 0:
-                        return False
-                    index = close + 1
-                    continue
-                index += 2 if program[index] == "\\" else 1
-            if index >= length:
+            regex = AWK_REGEX.match(program, index)
+            if regex is None:
                 return False
-            index += 1
+            index = regex.end()
             operand = True
             continue
         if character.isalpha() or character == "_":
-            end = index
-            while end < length and (program[end].isalnum() or program[end] == "_"):
-                end += 1
+            end = AWK_WORD.match(program, index).end()
             word = program[index:end]
             if word == "system":
                 return False
@@ -4879,22 +4882,21 @@ def awk_program_is_read_only(program: str) -> bool:
             operand = word not in AWK_KEYWORDS_BEFORE_OPERAND
             index = end
             continue
-        if character.isdigit() or (character == "." and program[index + 1 : index + 2].isdigit()):
-            while index < length and (program[index].isalnum() or program[index] == "."):
-                index += 1
+        if character.isdigit() or (character == "." and following.isdigit()):
+            index = AWK_NUMBER.match(program, index).end()
             operand = True
             continue
         if character in "@`\\":
             return False
         if character == "|":
-            if program[index + 1 : index + 2] != "|":
+            if following != "|":
                 return False
             index += 2
             operand = False
             continue
         if character == ">" and in_print:
             return False
-        if character in "+-" and program[index + 1 : index + 2] == character:
+        if character in "+-" and following == character:
             # `x++` keeps an operand before it; `++x` had none to keep.
             index += 2
             continue
@@ -4915,8 +4917,21 @@ def awk_program_is_read_only(program: str) -> bool:
         elif character in ";\n":
             in_print = False
         operand = character in ")]"
-        index += 1
-    return parens == 0 and braces == 0
+        index += len(character)
+    return not parens and not braces
+
+
+# awk's tokens, each from its first character. A string or regex that does
+# not close on its line (a newline escaped by `\` aside) does not match. In a
+# regex, a bracket expression runs past the character after its `[` to the
+# next `]`.
+AWK_STRING = re.compile(r'"(?:[^"\\\n]|\\[\s\S])*"')
+AWK_REGEX = re.compile(r"/(?:[^/\\\n\[]|\\[\s\S]|\[[\s\S][^\]]*\])*/")
+AWK_COMMENT = re.compile(r"#[^\n]*")
+# A name's letters, digits and `_` (its first is a letter or `_`), and a
+# number's letters, digits and dots.
+AWK_WORD = re.compile(r"\w*")
+AWK_NUMBER = re.compile(r"(?:[^\W_]|\.)*")
 
 
 # `gh` subcommands that only read GitHub. An extension cannot shadow a built-in
@@ -4967,34 +4982,29 @@ def gh_api_is_read_only(args: list[str]) -> bool:
     flags = {"--paginate", "--slurp", "-i", "--include", "--silent", "--verbose"}
     fields: list[str] = []
     endpoint: str | None = None
-    index = 0
-    while index < len(args):
-        item = args[index]
-        index += 1
+    words = iter(args)
+    for item in words:
         if item in values:
             # A value option with nothing after it would take the next word
             # in another reading: refuse rather than guess the endpoint.
-            if index >= len(args):
+            if next(words, None) is None:
                 return False
-            index += 1
             continue
-        if item.startswith("--") and "=" in item and item.split("=", 1)[0] in values:
+        name, equals, attached = item.partition("=")
+        if item.startswith("--") and equals and name in values:
             continue
         if item in flags:
             continue
         if item in {"-X", "--method"} or item.startswith("--method="):
-            method = item.split("=", 1)[1] if "=" in item else (
-                args[index] if index < len(args) else ""
-            )
-            index += 0 if "=" in item else 1
+            method = attached if equals else next(words, "")
             if method.upper() != "GET":
                 return False
             continue
         if item in {"-f", "-F", "--field", "--raw-field"}:
-            if index >= len(args):
+            field = next(words, None)
+            if field is None:
                 return False
-            fields.append(args[index])
-            index += 1
+            fields.append(field)
             continue
         if item.startswith("-"):
             return False

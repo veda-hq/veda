@@ -5894,5 +5894,1055 @@ class GitConfigAndDestinationsTest(CompilesCleanly):
                 self.assertEqual(MODULE.git_transport_operands(args, MODULE.GIT_PUSH_OPTIONS), read)
 
 
+class GitPushPlacesTest(CompilesCleanly):
+    def test_url_local_paths(self) -> None:
+        for url, path in (
+            ("", None),
+            ("x::y", None),
+            ("https://github.com/o/r", ""),
+            ("https://github.com", ""),
+            ("https://github.com?x/y", ""),
+            ("https://evil.com/r", None),
+            ("https://github.com.evil/x", None),
+            ("https://localhost#x/r", None),
+            ("file:///a/b", "/a/b"),
+            ("file://h/a", "/a"),
+            ("file://x", None),
+            ("file:///a%20", None),
+            ("FILE://x", None),
+            ("/a:b", "/a:b"),
+            ("a/b:c", "a/b:c"),
+            (":x", None),
+            ("github.com:o/r", ""),
+            ("git@github.com:o/r", ""),
+            ("evil:o/r", None),
+            ("~/r", None),
+            ("r", "r"),
+            ("../r", "../r"),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(MODULE.git_url_local_path(url), path)
+        ipv6 = ("2001:db8::1",)
+        for url, path in (
+            ("[2001:db8::1]:r", ""),
+            ("user@[2001:db8::1]:r", ""),
+            ("[2001:db8::1", ""),
+            ("a]b@[2001:db8::1]:r", None),
+            ("2001:db8::1:r", None),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(MODULE.git_url_local_path(url, ipv6), path)
+        self.assertIsNone(MODULE.git_url_local_path("https://localhost/r", ("localhost",)))
+
+    def test_url_hosts(self) -> None:
+        for authority, host in (
+            ("[::1]", "::1"),
+            ("[::1]:22", "::1"),
+            ("user@Host.:22", "host"),
+            ("a:b:c", "a:b:c"),
+            ("a:b:c:d", "a:b:c:d"),
+            ("h:22", "h"),
+            ("h", "h"),
+            ("%6c", None),
+            ("", None),
+        ):
+            with self.subTest(authority=authority):
+                self.assertEqual(MODULE.git_url_host(authority), host)
+        self.assertIs(MODULE.git_host_is_listed("github.com", ["GitHub.com."]), True)
+        self.assertIs(MODULE.git_host_is_listed("localhost", ["localhost"]), False)
+        self.assertIs(MODULE.git_host_is_listed("%", ["%"]), False)
+
+    def test_this_machine(self) -> None:
+        for hostname, authority, local in (
+            ("Box.local.", "localhost", True),
+            ("Box.local.", "x.localhost", True),
+            ("Box.local.", "m.example", False),
+            ("Box.local.", "box", True),
+            ("Box.local.", "box.local", True),
+            ("box", "box.local", True),
+            ("box", "box", True),
+            ("Box.local.", "other", False),
+            ("Box.local.", "127.1", True),
+            ("Box.local.", "0x7f.0.0.1", True),
+            ("Box.local.", "2130706433", True),
+            ("Box.local.", "[::1]", True),
+            ("Box.local.", "::ffff:127.0.0.1", True),
+            ("Box.local.", "0.0.0.0", True),
+            ("Box.local.", "8.8.8.8", False),
+            ("Box.local.", "[2001:db8::1]", False),
+            ("Box.local.", "%6c", True),
+            ("Box.local.", "example.com", False),
+        ):
+            with self.subTest(hostname=hostname, authority=authority):
+                with mock.patch.object(MODULE.socket, "gethostname", return_value=hostname):
+                    self.assertIs(MODULE.git_host_is_this_machine(authority), local)
+
+    def test_push_config(self) -> None:
+        def answer(returncode: int, stdout: str) -> object:
+            return mock.patch.object(
+                MODULE.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=""),
+            )
+
+        for error in (OSError("no git"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+            with self.subTest(error=type(error).__name__):
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=error):
+                    self.assertIsNone(MODULE.git_push_config(Path(".")))
+        for returncode, stdout in (
+            (0, ""), (2, ""), (1, "x\0"), (-1, "remote.o.url\nu\0"), (2, "remote.o.url\nu\0"), (0, "noline\0"),
+        ):
+            with self.subTest(returncode=returncode, stdout=stdout):
+                with answer(returncode, stdout):
+                    self.assertIsNone(MODULE.git_push_config(Path(".")))
+        with answer(1, ""):
+            self.assertEqual(MODULE.git_push_config(Path(".")), ({}, [], []))
+        entries = (
+            "remote.origin.url\nu", "remote.pushdefault\nd", "url.base.insteadof\np",
+            "branch.main.remote\no", "zzz.a.b\nz", "url.x\nv",
+        )
+        with answer(0, "".join(entry + "\0" for entry in entries)):
+            self.assertEqual(
+                MODULE.git_push_config(Path(".")),
+                ({"origin": ["u"]}, [("base", "p"), ("", "v")], ["d", "o", "z"]),
+            )
+
+    def test_legacy_remotes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            primary = Path(folder)
+            (primary / ".git").mkdir()
+            self.assertIs(MODULE.git_legacy_remotes(primary), False)
+            (primary / ".git" / "remotes").mkdir()
+            self.assertIs(MODULE.git_legacy_remotes(primary), False)
+            (primary / ".git" / "branches").mkdir()
+            (primary / ".git" / "branches" / "origin").write_text("u\n", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+            (primary / ".git" / "branches" / "origin").unlink()
+            (primary / ".git" / "remotes" / "origin").write_text("URL: u\n", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+        with tempfile.TemporaryDirectory() as folder:
+            primary = Path(folder)
+            (primary / ".git").mkdir()
+            (primary / ".git" / "remotes").write_text("", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+        with tempfile.TemporaryDirectory() as folder:
+            primary = Path(folder)
+            (primary / ".git" / "branches").mkdir(parents=True)
+            (primary / ".git" / "branches" / "origin").write_text("u\n", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+
+    def test_remote_url_writes(self) -> None:
+        none: tuple[list[str], list[str], list[str]] = ([], [], [])
+        for verb, args, writes in (
+            ("config", ["remote.o.url", "u"], (["u"], [], [])),
+            ("config", ["branch.main.remote", "o"], ([], ["o"], [])),
+            ("config", ["--bogus"], None),
+            ("add", ["remote.o.url", "u"], none),
+            ("fetch", ["origin"], none),
+            ("fetch", ["--set-upstream", "o"], ([], ["o"], [])),
+            ("fetch", ["--set", "o"], ([], ["o"], [])),
+            ("fetch", ["--se", "o"], none),
+            ("fetch", ["--set-upstream", "-v", "o"], None),
+            ("fetch", ["--set-upstream"], none),
+            ("zzz", ["add", "o", "u"], none),
+            ("abc", ["add", "o", "u"], none),
+            ("remote", [], none),
+            ("remote", ["-v"], none),
+            ("remote", ["-v", "add", "o", "u"], (["u"], [], [])),
+            ("remote", ["--verbose", "-v", "add", "o", "u"], (["u"], [], [])),
+            ("remote", ["-x", "add"], None),
+            ("remote", ["rename", "o", "n"], ([], [], ["o"])),
+            ("remote", ["rename", "--progress", "o", "n"], ([], [], ["o"])),
+            ("remote", ["rename", "-x", "o"], None),
+            ("remote", ["show", "o"], none),
+            ("remote", ["add", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "o"], none),
+            ("remote", ["add", "o", "u", "x"], (["u"], [], [])),
+            ("remote", ["add", "-f", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "--mirror=fetch", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "-t", "main", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "--track=main", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "-t=main", "o", "u"], None),
+            ("remote", ["add", "--", "-o", "u"], (["u"], [], [])),
+            ("remote", ["add", "-", "o", "u"], None),
+            ("remote", ["add", "--push", "o", "u"], None),
+            ("remote", ["add", "--delete", "o"], None),
+            ("remote", ["set-url", "o", "u"], (["u"], [], [])),
+            ("remote", ["set-url", "--push", "o", "u"], (["u"], [], [])),
+            ("remote", ["set-url", "--delete", "o", "u"], none),
+            ("remote", ["set-url", "-f", "o", "u"], None),
+            ("remote", ["set-url", "--push=x", "o", "u"], None),
+        ):
+            with self.subTest(verb=verb, args=args):
+                self.assertEqual(MODULE.git_remote_url_writes(verb, args), writes)
+
+
+class GitCommandsAndPushesTest(CompilesCleanly):
+    def test_push_destinations(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repository = Path(folder) / "repo"
+            repository.mkdir()
+            git(repository, "init", "-q")
+            empty = MODULE.GitPushConfig({}, [], [])
+            origin = MODULE.GitPushConfig({"origin": ["."]}, [], [])
+            for verb, args, config, destinations in (
+                ("push", ["."], empty, []),
+                ("push", ["../x"], empty, None),
+                ("push", ["https://github.com/o/r"], empty, []),
+                ("push", ["$x"], empty, None),
+                ("push", [], empty, None),
+                ("push", ["--repo", "."], empty, []),
+                ("push", ["--push-option", "."], empty, None),
+                ("push", ["-o", "."], empty, None),
+                ("push", ["--recurse-submodules=check", "."], empty, []),
+                ("push", ["--recurse-submodules=on-demand", "."], empty, None),
+                ("push", ["--bogus"], empty, None),
+                ("push", [], origin, []),
+                ("push", ["origin"], origin, []),
+                ("push", ["other"], origin, None),
+                ("send-pack", ["."], empty, []),
+                ("send-pack", [], empty, []),
+                ("send-pack", ["-u", "."], empty, None),
+                ("send-pack", ["--repo", "."], empty, None),
+                ("send-pack", ["../x"], empty, None),
+            ):
+                with self.subTest(verb=verb, args=args):
+                    with mock.patch.object(MODULE, "git_push_config", return_value=config):
+                        self.assertEqual(MODULE.git_push_destinations(verb, args, repository), destinations)
+            # No checkout, or no config answer.
+            outside = Path(folder) / "outside"
+            outside.mkdir()
+            self.assertIsNone(MODULE.git_push_destinations("push", ["."], outside))
+            with mock.patch.object(MODULE, "git_push_config", return_value=None):
+                self.assertIsNone(MODULE.git_push_destinations("push", ["."], repository))
+            # A legacy `.git/remotes` file may name the repository.
+            (repository / ".git" / "remotes").mkdir()
+            (repository / ".git" / "remotes" / "other").write_text("URL: .\n", encoding="utf-8")
+            for args in ([], ["other"]):
+                with self.subTest(legacy=args):
+                    with mock.patch.object(MODULE, "git_push_config", return_value=empty):
+                        self.assertIsNone(MODULE.git_push_destinations("push", args, repository))
+
+    def test_assignments_before_git(self) -> None:
+        for prefix, inert in (
+            (["ls", "GIT_DIR=x"], False),
+            (["X=1", "GIT_DIR=x"], False),
+            (["GIT_AUTHOR_NAME=a", "GIT_DIR=x"], False),
+            (["EDITOR=true", "GIT_DIR=x"], False),
+            (["EDITOR=true"], True),
+            (["EDITOR=vim"], False),
+            (["HOME=/x"], False),
+            (["GIT_AUTHOR_NAME=a"], True),
+            (["X=1"], True),
+            (["ls"], True),
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertIs(MODULE.git_prefix_is_inert(prefix), inert)
+
+    def test_runner_programs(self) -> None:
+        for words, programs in (
+            (["git", "bisect", "run", "make", "test"], ["make test"]),
+            (["git", "bisect", "run", "make"], ["make"]),
+            (["git", "bisect", "start"], []),
+            (["git", "bisect", "run"], None),
+            (["git", "bisect"], []),
+            (["git", "bisect", "reset", "x"], []),
+            (["git", "am", "run", "x"], []),
+            (["git", "zzz", "-x", "c"], []),
+            (["git", "rebase", "-x", "c"], ["c"]),
+            (["git", "rebase", "-xc"], ["c"]),
+            (["git", "rebase", "-qxc"], ["c"]),
+            (["git", "rebase", "-qx", "c", "-x", "d"], ["c", "d"]),
+            (["git", "rebase", "-xc", "-x", "d"], ["c", "d"]),
+            (["git", "rebase", "--exec", "c"], ["c"]),
+            (["git", "rebase", "--e=c", "--exec", "d"], ["c", "d"]),
+            (["git", "rebase", "--exec"], None),
+            (["git", "rebase", "--e"], None),
+            (["git", "rebase", "-x"], None),
+            (["git", "rebase", "main"], []),
+            (["git", "rebase", "--", "-x", "c"], ["c"]),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.git_runner_programs(words, 1), programs)
+
+    def test_git_command(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            for words, cwd, found in (
+                (["git"], base, (1, base)),
+                (["git", "log"], base, (1, base)),
+                (["git", "log", "-x"], base, (1, base)),
+                (["git", "-p", "log"], base, (2, base)),
+                (["git", "-p", "-p", "-C", "d", "log"], base, (5, (base / "d").resolve())),
+                (["git", "-C", "d", "log"], base, (3, (base / "d").resolve())),
+                (["git", "-C", "d", "log"], None, (3, None)),
+                (["git", "-C", "", "log"], base, (3, base.resolve())),
+                (["git", "-C", "$x", "log"], base, (None, None)),
+                (["git", "-C"], base, (None, None)),
+                (["git", "--git-dir"], base, (None, None)),
+                (["git", "--git-dir", "x", "log"], base, (3, base)),
+                (["git", "--git-dir=x", "log"], base, (2, base)),
+                (["git", "-c=x", "log"], base, (None, None)),
+                (["git", "--exec-path=x", "log"], base, (2, base)),
+                (["git", "--exec-path", "log"], base, (2, base)),
+                (["git", "-x", "log"], base, (None, None)),
+            ):
+                with self.subTest(words=words, cwd=cwd):
+                    self.assertEqual(MODULE.git_command(words, cwd), found)
+
+    def test_shell_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            self.assertEqual(MODULE.resolve_shell_path("+x", base), (base / "+x").resolve())
+            self.assertIsNone(MODULE.resolve_shell_path("-", base))
+            self.assertIsNone(MODULE.resolve_shell_path("", base))
+            self.assertEqual(MODULE.resolve_shell_path("", base, empty_is_current=True), base.resolve())
+            quoted = MODULE.ShellWord("~/a", (True, False, False))
+            self.assertEqual(MODULE.resolve_shell_path(quoted, base), (base / "~/a").resolve())
+            bare = MODULE.ShellWord("~/a", (False, False, False))
+            self.assertEqual(MODULE.resolve_shell_path(bare, base), (Path.home() / "a").resolve())
+            self.assertIsNone(MODULE.resolve_shell_path("a~b", base))
+
+    def test_branch_and_remote_reads(self) -> None:
+        for args, read_only in (
+            ([], True),
+            (["--show-current"], True),
+            (["--abc"], False),
+            (["+x"], False),
+            (["x"], False),
+            (["-a"], True),
+            (["--list", "b"], True),
+            (["--contains=x", "b"], True),
+            # A word the shell built, not one interned like a literal.
+            (["".join(["--", "contains"]), "x", "b"], True),
+        ):
+            with self.subTest(branch=args):
+                self.assertIs(MODULE.branch_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["-v"], True),
+            (["-v", "--verbose"], True),
+            (["-v", "get-url", "o"], True),
+            (["get-url"], False),
+            (["show", "o"], True),
+            (["-v", "show", "-n", "o"], True),
+            (["add", "o", "u"], False),
+        ):
+            with self.subTest(remote=args):
+                self.assertIs(MODULE.remote_is_read_only(args), read_only)
+
+
+class ReadersAndSedTest(CompilesCleanly):
+    def test_remote_show_and_options(self) -> None:
+        for args, read_only in (
+            (["show"], False),
+            (["show", "-v"], False),
+            (["show", "-a"], False),
+            (["show", "-n", "o"], True),
+            (["zzz", "x"], False),
+            (["get-url", "--all", "o"], True),
+            (["get-url", "-x"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.remote_is_read_only(args), read_only)
+        for args, allow, safe in (
+            ([], False, True),
+            (["-l"], False, True),
+            (["-l", "-z"], False, False),
+            (["--sort"], False, False),
+            (["--sort", "x"], False, True),
+            (["--sort", "x", "-z"], False, False),
+            (["--sort", "-l", "-z"], False, False),
+            (["--sort=x"], False, True),
+            (["--sort=x", "-z"], False, False),
+            (["-z"], True, False),
+            (["b"], False, False),
+            (["b"], True, True),
+            (["-l", "b"], True, True),
+        ):
+            with self.subTest(args=args, allow=allow):
+                self.assertIs(MODULE.option_list_is_safe(args, {"-l"}, {"--sort"}, allow), safe)
+
+    def test_date(self) -> None:
+        for args, read_only in (
+            (["+%s"], True),
+            (["-u"], True),
+            (["-I"], True),
+            (["--iso-8601"], True),
+            (["--iso-8601=date"], True),
+            (["-Ihours"], True),
+            (["--rfc-3339=date"], True),
+            (["--date=x"], True),
+            (["+%s", "-x"], False),
+            (["-u", "-x"], False),
+            (["-I", "-x"], False),
+            (["--iso-8601=date", "-x"], False),
+            (["-Ihours", "-x"], False),
+            (["--date=x", "-x"], False),
+            (["202601011200"], False),
+            (["-s", "x"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.date_is_read_only(args), read_only)
+
+    def test_sed_options(self) -> None:
+        for args, read_only in (
+            (["p"], True),
+            ([], False),
+            (["-n", "p", "f"], True),
+            (["-e", "p"], True),
+            (["-ep"], True),
+            (["-nep"], True),
+            (["-ne", "p"], True),
+            (["-e"], False),
+            (["--expression=p"], True),
+            (["--expression", "p"], True),
+            (["--e=p"], True),
+            (["--expression"], False),
+            (["-i", "p"], False),
+            (["--in-place", "p"], False),
+            (["--i", "p"], False),
+            (["--s", "p"], True),
+            (["--line-length=5", "p"], True),
+            (["--line-length", "5", "p"], True),
+            (["-l", "5", "p"], True),
+            (["-l", "w", "p"], True),
+            (["-l"], False),
+            (["--bogus", "p"], False),
+            (["--=x", "p"], False),
+            (["-f", "x"], False),
+            (["--file=x"], False),
+            (["-z", "p"], True),
+            (["-x", "p"], False),
+            (["--", "p"], True),
+            (["-", "p"], False),
+            (["--", "-n"], False),
+            (["w out"], False),
+            (["s/a/b/w x"], False),
+            # GNU ends a pattern at its first `/`, BSD reads `[/]` whole:
+            # one reading or the other fails each.
+            (["s/[/]/"], False),
+            (["s/[/]/x/"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.sed_is_read_only(args), read_only)
+
+    def test_sed_delimited(self) -> None:
+        for script, start, delimiter, brackets, end in (
+            ("a/", 0, "/", False, 2),
+            ("a\\//", 0, "/", False, 4),
+            ("a\\", 0, "/", False, None),
+            ("a\nb/", 0, "/", False, None),
+            ("a\nb\t", 0, "\t", False, None),
+            ("a\nb\n", 0, "\n", False, 2),
+            ("a\tb/", 0, "/", False, 4),
+            ("[/]/", 0, "/", True, 4),
+            ("[/]/", 0, "/", False, 2),
+            ("[^]/]/", 0, "/", True, 6),
+            ("[]/]/", 0, "/", True, 5),
+            ("[/", 0, "/", True, None),
+            ("xx[/]/", 0, "/", True, 6),
+            ("aλ", 0, "λ", False, 2),
+            ("λaλ", 1, "λ", False, 3),
+        ):
+            with self.subTest(script=script, delimiter=delimiter, brackets=brackets):
+                self.assertEqual(MODULE.sed_delimited(script, start, delimiter, brackets), end)
+        for script, start, end in (("a\\\nb\nc", 0, 4), ("abc", 0, 3), ("a\\", 0, 3), ("ab\n", 1, 2)):
+            with self.subTest(script=script):
+                self.assertEqual(MODULE.sed_line_end(script, start), end)
+
+
+class SedProgramAndAdbTest(CompilesCleanly):
+    def test_sed_text_and_labels(self) -> None:
+        for script, start, end in (
+            ("a\\x\n", 0, 3),
+            ("a\nb", 0, 1),
+            ("a\tb\n", 0, 3),
+            ("ab\\", 0, 4),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(MODULE.sed_line_end(script, start), end)
+        for script, end in (("lab;p", 3), ("lab}", 3), ("lab\n", 3), ("lab", 3)):
+            with self.subTest(label=script):
+                self.assertEqual(MODULE.sed_label_end(script, 0), end)
+
+    def test_sed_programs(self) -> None:
+        for script, brackets, read_only in (
+            ("p", False, True),
+            ("", False, True),
+            ("  ;{}!p", False, True),
+            ("#c\np", False, True),
+            ('"', False, False),
+            ("k", False, False),
+            ("1p", False, True),
+            ("$p", False, True),
+            ("1,3p", False, True),
+            ("1~2p", False, True),
+            ("/a/p", False, True),
+            ("/a/Ip", False, True),
+            ("/a/IMp", False, True),
+            ("\\%a%p", False, True),
+            ("\\", False, False),
+            ("/a", False, False),
+            ("/a/w x", False, False),
+            ("w x", False, False),
+            ("W x", False, False),
+            ("e", False, False),
+            ("q5", False, True),
+            ("q 5;p", False, True),
+            ("l 70", False, True),
+            ("z", False, True),
+            ("a text\np", False, True),
+            ("i\\\ntext", False, True),
+            ("c x", False, True),
+            ("r file", False, True),
+            ("R file", False, True),
+            (":lab;p", False, True),
+            ("b lab", False, True),
+            ("t;p", False, True),
+            ("v", False, True),
+            ("s/a/b/", False, True),
+            ("s/a/b/g", False, True),
+            ("s/a/b/3p", False, True),
+            ("s/a/b/w x", False, False),
+            ("s/a/b/e", False, False),
+            ("s/a/b/;b end", False, True),
+            ("s", False, False),
+            ("s\na\nb\n", False, False),
+            ("s\\a\\b\\", False, False),
+            ("s/a/b", False, False),
+            ("s/a", False, False),
+            ("sλaλbλ", False, True),
+            ("y/ab/xy/", False, True),
+            ("y/ab/xy/g", False, True),
+            ("y/[/]/x/", True, False),
+            ("s/[/]/x/", True, True),
+            ("s/[/]/x/", False, False),
+            # The replacement is read without brackets in either reading.
+            ("s/a/[/]/", True, False),
+            # A text argument may end past the script; the scan goes on
+            # after a comment, a text command and a label.
+            ("a\\", False, True),
+            ("#c\nw x", False, False),
+            ("a x\nw y", False, False),
+            ("b lab;w x", False, False),
+        ):
+            with self.subTest(script=script, brackets=brackets):
+                self.assertIs(MODULE.sed_program_is_read_only(script, brackets), read_only)
+
+    def test_adb(self) -> None:
+        for subcommands in ("devices", "connect", "shell"):
+            with self.subTest(subcommand=subcommands):
+                self.assertIn(subcommands, MODULE.ADB_DEVICE_SUBCOMMANDS)
+        for args, index in (
+            ([], None),
+            (["devices"], 0),
+            (["-d", "devices"], 1),
+            (["-s", "X", "devices"], 2),
+            (["-d", "-e", "-s", "X", "shell"], 4),
+            (["-s"], None),
+            (["-d"], None),
+            (["-x", "devices"], None),
+            (["--version"], 0),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.adb_subcommand(args), index)
+        for args, read_only in (
+            ([], True),
+            (["-d"], True),
+            (["-c"], False),
+            (["-dc"], False),
+            (["-b", "main"], True),
+            (["-bmain"], True),
+            (["-b"], False),
+            (["-db", "main", "-c"], False),
+            (["-dbmain", "-c"], False),
+            # A one-letter value attached, at each place in the cluster.
+            (["-bx", "-c"], False),
+            (["-dbx", "-c"], False),
+            (["-v", "brief", "-d"], True),
+            (["--last"], True),
+            (["--bogus"], False),
+            (["*:S"], True),
+            (["-", "-c"], False),
+        ):
+            with self.subTest(logcat=args):
+                self.assertIs(MODULE.logcat_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["-l"], True),
+            (["-a"], False),
+            (["-l", "x"], False),
+            (["battery"], True),
+            (["battery", "set"], False),
+            (["battery", "com.x.y"], True),
+            (["battery", "-a"], True),
+        ):
+            with self.subTest(dumpsys=args):
+                self.assertIs(bool(MODULE.dumpsys_is_read_only(args)), read_only)
+        for line, read_only in (("getprop", True), ("getprop a b", True), ("getprop a b c", False)):
+            with self.subTest(line=line):
+                self.assertIs(MODULE.device_command_is_read_only(line), read_only)
+
+
+class DeviceAndSegmentsTest(CompilesCleanly):
+    def test_device_commands(self) -> None:
+        for line, read_only in (
+            ("ps", True),
+            ("pidof x", True),
+            ("pm path a", True),
+            ("pm path a b", True),
+            ("pm path", False),
+            ("pm zz x", False),
+            ("pm list packages", True),
+            ("pm list", False),
+            ("pm list nope", False),
+            ("pm zz packages", False),
+            ("pm abc packages", False),
+            ("abc", False),
+            ("kill", False),
+            ("dumpsys", True),
+            ("logcat -d", True),
+        ):
+            with self.subTest(line=line):
+                self.assertIs(bool(MODULE.device_command_is_read_only(line)), read_only)
+
+    def test_adb_reads(self) -> None:
+        for args, read_only in (
+            (["devices"], True),
+            (["-d", "devices", "-l"], True),
+            (["devices", "-z"], False),
+            (["connect"], False),
+            (["version"], True),
+            (["version", "x"], False),
+            (["get-state"], True),
+            (["wait-for-device"], True),
+            (["logcat", "-d"], True),
+            (["shell", "getprop"], True),
+            (["shell", "-n", "-T", "getprop"], True),
+            (["exec-out", "-n", "getprop"], False),
+            (["exec-out", "getprop"], True),
+            (["shell"], False),
+            (["shell", "-n"], False),
+            (["-x"], False),
+            (["push", "a", "b"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(bool(MODULE.adb_is_read_only(args)), read_only)
+        self.assertEqual(MODULE.without_leading(["-n", "a", "-n"], frozenset({"-n"})), ["a", "-n"])
+        self.assertEqual(MODULE.without_leading(["-n"], frozenset({"-n"})), [])
+
+    def test_adb_host_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder)
+
+            def at(*names: str) -> list[Path]:
+                return [(cwd / name).resolve() for name in names]
+
+            for args, paths in (
+                (["pull", "/sdcard/x"], []),
+                (["pull", "/sdcard/x", "out"], at("out")),
+                (["pull", "a", "b", "c"], at("c")),
+                (["pull", "-a", "/s", "out"], at("out")),
+                (["pull", "-Z", "/s", "out"], at("out")),
+                (["pull", "-z", "brotli", "/s", "out"], at("out")),
+                (["pull", "-z"], None),
+                (["pull", "-q", "/s", "o"], None),
+                (["bugreport"], []),
+                (["bugreport", "r.zip"], at("r.zip")),
+                (["bugreport", "a", "b"], None),
+                (["bugreport", "-x"], None),
+                (["backup"], []),
+                (["backup", "-all"], []),
+                (["backup", "-f", "b.ab"], at("b.ab")),
+                (["backup", "-all", "-f", "b.ab"], at("b.ab")),
+                (["backup", "-f"], None),
+                (["backup", "-fb.ab"], None),
+                (["keygen", "k"], at("k", "k.pub")),
+                (["keygen"], None),
+                (["keygen", "a", "b"], None),
+                (["install", "a.apk"], []),
+                (["wait-for-device"], []),
+                (["emu", "x"], None),
+                (["-x"], None),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(MODULE.adb_mutation_paths(args, cwd), paths)
+
+    def test_segments(self) -> None:
+        for words, read_only in (
+            (["cd", "x"], True),
+            (["cd"], False),
+            (["cd", "--"], False),
+            (["cd", "--", "x"], True),
+            (["cd", "--", "--"], True),
+            (["cd", "x", "y"], False),
+            (["env"], True),
+            (["env", "ls"], False),
+            (["find"], True),
+            (["find", "-name", "x"], True),
+            (["find", ".", "-delete"], False),
+            (["ab", "devices"], False),
+            (["adb", "devices"], True),
+            (["rg", "x"], True),
+            (["rg", "--pre", "x"], False),
+            (["rg", "--pre=x"], False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(bool(MODULE.segment_is_read_only(words)), read_only)
+        keyword = MODULE.ShellWord("for", (False, False, False))
+        for words, read_only in (
+            ([keyword, "x"], True),
+            ([keyword, "x", "in", "a"], True),
+            ([keyword, "x", "y"], False),
+            ([keyword, "PATH", "in"], False),
+            ([keyword], False),
+        ):
+            with self.subTest(header=words[1:]):
+                self.assertIs(MODULE.for_header_is_read_only(words), read_only)
+        for args, read_only in (
+            ([], True),
+            (["x"], True),
+            (["a", "b"], True),
+            (["-r", "x"], True),
+            (["-rs", "x"], True),
+            (["-p", "x"], False),
+            (["--", "-r"], False),
+            (["--", "x"], True),
+            (["x", "-r"], False),
+            (["PATH"], False),
+        ):
+            with self.subTest(read=args):
+                self.assertIs(MODULE.read_is_read_only(args), read_only)
+
+    def test_option_words(self) -> None:
+        table = {"verbose": "flag", "version": "flag", "value": "value", "values": "flag", "output": "writes"}
+        for word, parsed in (
+            ("--verbose", ("flag", None)),
+            ("--verbose=x", ("flag", "x")),
+            ("--verbose=", ("flag", "")),
+            ("--ver", ("flag", None)),
+            ("--val", None),
+            ("--value", ("value", None)),
+            ("--values", ("flag", None)),
+            ("--o", None),
+            ("--", None),
+            ("--x", None),
+        ):
+            with self.subTest(word=word):
+                self.assertEqual(MODULE.long_option_kinds(word, table), parsed)
+        long_options = {"value": "value", "verbose": "flag", "opt": "optional", "out": "writes"}
+        for args, read in (
+            ([], []),
+            (["x"], ["x"]),
+            (["--", "-a", "x"], ["-a", "x"]),
+            (["x", "--", "y"], ["x", "y"]),
+            (["--value", "x", "y"], ["y"]),
+            (["--value"], None),
+            (["--value=z", "y"], ["y"]),
+            (["--verbose", "x"], ["x"]),
+            (["--opt", "x"], ["x"]),
+            (["--out"], None),
+            (["--bogus"], None),
+            (["-a", "x"], ["x"]),
+            (["-ab"], []),
+            (["-w"], None),
+            (["-z"], None),
+            (["-v", "x", "y"], ["y"]),
+            (["-vx", "y"], ["y"]),
+            (["-vab", "y"], ["y"]),
+            (["-v"], None),
+            (["-av"], None),
+            (["-av", "x"], []),
+            (["-avw"], None),
+            (["-", "x"], ["-", "x"]),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(
+                    MODULE.option_words_are_read_only(
+                        args, flags="ab", values="v", writes="w", long_options=long_options
+                    ),
+                    read,
+                )
+
+
+class TextToolsAndCurlTest(CompilesCleanly):
+    def test_xargs(self) -> None:
+        for args, read_only in (
+            ([], True),
+            (["ls"], True),
+            (["ls", "-Q"], True),
+            (["rm"], False),
+            (["/bin/ls"], False),
+            (["--", "ls"], True),
+            (["--", "rm"], False),
+            (["--"], True),
+            (["-0", "ls"], True),
+            (["-n", "1", "ls"], True),
+            (["-n1", "ls"], True),
+            (["-n"], False),
+            (["-n", "$x", "ls"], False),
+            (["-I", "{}", "ls"], True),
+            (["-0n", "1", "ls"], True),
+            (["-i", "ls"], True),
+            (["-Q", "ls"], False),
+            (["--null", "ls"], True),
+            (["--max-args", "1", "ls"], True),
+            (["--max-args"], False),
+            (["--max-args=1", "ls"], True),
+            (["--bogus", "ls"], False),
+            (["$x"], False),
+            (["-0", "-n", "1", "-r", "ls"], True),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.xargs_is_read_only(args), read_only)
+
+    def test_tee_file_base64_openssl(self) -> None:
+        for args, read_only in (
+            ([], True),
+            (["/dev/null"], True),
+            (["-a", "/dev/null"], True),
+            (["-ai", "/dev/null"], True),
+            (["--append", "/dev/null"], True),
+            (["--output-error", "/dev/null"], True),
+            (["--output-error=warn", "/dev/null"], True),
+            (["--", "/dev/null"], True),
+            (["--", "-a"], False),
+            (["--", "--", "/dev/null"], False),
+            (["/dev/null", "--", "-a"], False),
+            (["-", "/dev/null"], False),
+            (["x"], False),
+            (["-x"], False),
+        ):
+            with self.subTest(tee=args):
+                self.assertIs(MODULE.tee_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["x"], True),
+            (["--", "-C"], True),
+            (["-C", "x"], False),
+            (["-bC"], False),
+            (["-b"], True),
+            (["--compile"], False),
+            (["--com=x"], False),
+            (["--=x"], False),
+            (["--brief"], True),
+        ):
+            with self.subTest(file=args):
+                self.assertIs(MODULE.file_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["-d"], True),
+            (["-d", "x"], True),
+            (["x", "y"], False),
+            (["-"], True),
+            (["-o", "x"], False),
+        ):
+            with self.subTest(base64=args):
+                self.assertIs(MODULE.base64_is_read_only(args), read_only)
+        for args, read_only in (
+            (["x509"], True),
+            (["x509", "-noout", "-text"], True),
+            (["x509", "-in", "c.pem", "-noout"], True),
+            (["x509", "-in"], False),
+            (["x509", "-out", "x"], False),
+            (["x509", "-noout", "-out", "x"], False),
+            (["req"], False),
+            (["zzz"], False),
+            ([], False),
+        ):
+            with self.subTest(openssl=args):
+                self.assertIs(MODULE.openssl_is_read_only(args), read_only)
+
+    def test_curl(self) -> None:
+        for option, value, read_only in (
+            ("-w", "code", True),
+            ("-w", "@f", False),
+            ("-w", "%output{x}", False),
+            ("-w", "$x", False),
+            ("-X", "GET", True),
+            ("-X", "POST", False),
+            ("-o", "/dev/null", True),
+            ("-o", "x", False),
+            ("-H", "x", True),
+        ):
+            with self.subTest(option=option, value=value):
+                self.assertIs(MODULE.curl_value_is_read_only(option, value), read_only)
+        with mock.patch.object(MODULE, "curl_inherits_writes", return_value=False):
+            for args, read_only in (
+                (["https://x"], True),
+                (["x"], False),
+                (["-s", "https://x"], True),
+                (["-sS", "https://x"], True),
+                (["-sSo", "/dev/null", "https://x"], True),
+                (["-o/dev/null", "https://x"], True),
+                (["-o", "x", "https://x"], False),
+                (["-o"], False),
+                (["-sZ", "https://x"], False),
+                (["-H", "a: b", "-s", "https://x"], True),
+                (["--silent", "https://x"], True),
+                (["--output", "/dev/null", "https://x"], True),
+                (["--output", "x", "https://x"], False),
+                (["--output"], False),
+                (["--bogus", "https://x"], False),
+                (["-", "https://x"], False),
+                (["--header", "a: b", "--fail", "https://x"], True),
+            ):
+                with self.subTest(curl=args):
+                    self.assertIs(MODULE.curl_is_read_only(args), read_only)
+        for segments, unproven in (
+            ([["ls"]], False),
+            ([["zz", "-K", "x"]], False),
+            ([["aa", "-K", "x"]], False),
+            ([["curl", "-K", "x"]], True),
+            ([["/usr/bin/curl", "-sK", "x"]], True),
+            ([["env", "-K", "curl", "u"]], False),
+            ([["a", "-K", "b", "curl", "u"]], False),
+            ([["curl", "--config", "x"]], True),
+            ([["curl", "--c", "x"]], True),
+            ([["curl", "--con=x"]], True),
+            ([["curl", "-w", "@f", "u"]], True),
+            ([["curl", "-w@f", "u"]], True),
+            ([["curl", "-sw", "@f"]], True),
+            ([["curl", "-w", "%{x}", "u"]], False),
+            ([["curl", "--write-out", "@f"]], True),
+            ([["curl", "--wr", "@f"]], True),
+            ([["curl", "--w", "@f"]], False),
+            ([["curl", "--write-out", "x", "-K", "y"]], True),
+            ([["curl", "u", "%output{x}"]], True),
+            ([["ls"], ["curl", "-K", "x"]], True),
+            ([["ls", "-K"], ["curl", "u"]], False),
+        ):
+            with self.subTest(segments=segments):
+                self.assertIs(MODULE.curl_config_is_unproven(segments), unproven)
+
+    def test_awk(self) -> None:
+        for args, read_only in (
+            (["NR==1"], True),
+            (["NR==1", "f"], True),
+            ([], False),
+            (["-F", ":", "NR==1"], True),
+            (["-F:", "NR==1"], True),
+            (["-v", "a=1", "NR==1"], True),
+            (["-va=1", "NR==1"], True),
+            (["-F"], False),
+            (["-x", "NR==1"], False),
+            (["--", "NR==1"], False),
+            (["-f", "p"], False),
+            (["$x"], False),
+            (["-", "x"], True),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(bool(MODULE.awk_is_read_only(args)), read_only)
+
+
+class AwkProgramAndGhTest(CompilesCleanly):
+    def test_awk_programs(self) -> None:
+        for program, read_only in (
+            ("", True),
+            ("NR==1", True),
+            ('"a"', True),
+            ('"a\\"b"', True),
+            ('"a\\\nb"', True),
+            ('"a\nb"', False),
+            ('"a', False),
+            ('"a\\', False),
+            ("# c > x\nNR", True),
+            ("x # c", True),
+            (" \t\rNR", True),
+            ("/a/", True),
+            ("/a\\/b/", True),
+            ("/[/]/", True),
+            ("/[]/]/", True),
+            ("/[/", False),
+            ("/a\nb/", False),
+            ("/a", False),
+            ("a / b / c", True),
+            ("(a) / b", True),
+            ("x[1] / 2", True),
+            ("print /a/", True),
+            ("system(\"ls\")", False),
+            ("systemx", True),
+            ("_x", True),
+            ("x2y", True),
+            ("1.5e3", True),
+            (".5", True),
+            ("a.b", True),
+            ("@load", False),
+            ("`", False),
+            ("\\", False),
+            ("a || b", True),
+            ("a | b", False),
+            ("a|", False),
+            ("print 1 > \"f\"", False),
+            ("print 1 >> \"f\"", False),
+            ("printf \"%s\" > \"f\"", False),
+            ("{print 1} {x > 1}", True),
+            ("print 1; x > 1", True),
+            ("print 1\nx > 1", True),
+            ("x > 1", True),
+            ("x++ / 2", True),
+            ("++x / 2 /", True),
+            ("x-- / 2", True),
+            ("a - -b", True),
+            ("(a)", True),
+            ("((a)", False),
+            ("(a))", False),
+            (")(", False),
+            ("{a}", True),
+            ("{{a}", False),
+            ("{a}}", False),
+            ("}{", False),
+            ("print (1 > 2)", False),
+        ):
+            with self.subTest(program=program):
+                self.assertIs(MODULE.awk_program_is_read_only(program), read_only)
+
+    def test_gh(self) -> None:
+        for args, read_only in (
+            (["--version"], True),
+            (["auth", "status"], True),
+            (["status"], True),
+            (["issue", "view"], True),
+            (["issue", "view", "1"], True),
+            (["issue", "create"], False),
+            (["issue"], False),
+            (["issue", "view", "--web"], False),
+            (["pr", "list", "-w"], False),
+            (["abc", "x"], False),
+            (["api", "x"], True),
+            (["zzz", "x"], False),
+        ):
+            with self.subTest(gh=args):
+                self.assertIs(MODULE.gh_is_read_only(args), read_only)
+        for args, read_only in (
+            (["repos/o/r"], True),
+            ([], False),
+            (["a", "b"], False),
+            (["-H", "x", "repos/o/r"], True),
+            (["-H"], False),
+            (["--header=x", "repos/o/r"], True),
+            (["--bogus=x", "repos/o/r"], False),
+            (["--paginate", "repos/o/r"], True),
+            (["-X", "GET", "repos/o/r"], True),
+            (["-X", "get", "repos/o/r"], True),
+            (["-X", "POST", "repos/o/r"], False),
+            (["-X", "DELETE", "repos/o/r"], False),
+            (["-X"], False),
+            (["--method=GET", "repos/o/r"], True),
+            (["--method=PATCH", "repos/o/r"], False),
+            (["--method", "GET", "repos/o/r"], True),
+            (["-f", "a=1", "repos/o/r"], False),
+            (["-f"], False),
+            (["-x", "repos/o/r"], False),
+            (["graphql", "-f", "query=query"], True),
+            (["graphql", "-F", "query=query", "-F", "n=1"], True),
+            (["graphql", "-f", "query=mutation { x }"], False),
+            (["graphql", "-f", "query={ x }", "-f", "query={ y }"], False),
+            (["graphql", "-f", "n=1"], False),
+        ):
+            with self.subTest(api=args):
+                self.assertIs(MODULE.gh_api_is_read_only(args), read_only)
+
+
 if __name__ == "__main__":
     unittest.main()

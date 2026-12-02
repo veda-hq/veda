@@ -4374,8 +4374,8 @@ def option_words_are_read_only(
             parsed = long_option_kinds(item, long_options)
             if parsed is None:
                 return None
-            kind, value = parsed
-            if kind == "value" and value is None and next(words, None) is None:
+            # A value option with its value in the next word.
+            if parsed == ("value", None) and next(words, None) is None:
                 return None
         elif shell_option_word(item):
             cluster = item[1:]

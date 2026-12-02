@@ -5222,6 +5222,8 @@ class TokenizeTailTest(CompilesCleanly):
             ("echo a;(pwd)", ["echo", "a", ";", "(", "pwd", ")"]),
             ("cat <(echo a) b", ["cat", "/dev/fd/63", "b"]),
             ("cat < < a", None),
+            ("cat < >/dev/null", None),
+            ("cat < ;", None),
             ("cat <a<b", ["cat"]),
             ("cat 2<a", ["cat"]),
             ("cat 2< a", ["cat"]),

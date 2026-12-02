@@ -4483,8 +4483,8 @@ def xargs_is_read_only(args: list[str]) -> bool:
             parsed = long_option_kinds(item, XARGS_LONG_OPTIONS)
             if parsed is None:
                 return False
-            kind, value = parsed
-            if kind == "value" and value is None:
+            # A value option with its value in the next word.
+            if parsed == ("value", None):
                 following = next(words, None)
                 if following is None or not literal(following):
                     return False
@@ -4526,8 +4526,7 @@ def tee_is_read_only(args: list[str]) -> bool:
             or re.fullmatch(r"-[aip]+", item)
         ):
             continue
-        if options and item.startswith("-"):
-            return False
+        # Any other option word is a file here, and no option is /dev/null.
         files.append(item)
     return all(item == os.devnull and expansion_risk(item) is None for item in files)
 
@@ -4610,12 +4609,13 @@ CURL_URL = re.compile(r"(?:https?|file)://", re.IGNORECASE)
 def curl_value_is_read_only(option: str, value: str) -> bool:
     """Whether ``value`` for curl's ``option`` (its short letter) writes nothing."""
 
-    if option == "-X":
-        return value in {"GET", "HEAD"}
-    if option == "-o":
-        return value == "/dev/null"
-    if option == "-w":
-        return not curl_write_out_writes(value) and not has_dynamic_markers(value)
+    match option:
+        case "-X":
+            return value in {"GET", "HEAD"}
+        case "-o":
+            return value == "/dev/null"
+        case "-w":
+            return not curl_write_out_writes(value) and not has_dynamic_markers(value)
     return True
 
 
@@ -4747,9 +4747,6 @@ def curl_config_is_unproven(segments: list[list[str]]) -> bool:
     `curl_environment_is_moved`'s.
     """
 
-    words = [word for segment in segments for word in segment]
-    if not any(os.path.basename(word) == "curl" for word in words):
-        return False
     for segment in segments:
         curl_at = next(
             (i for i, word in enumerate(segment) if os.path.basename(word) == "curl"),

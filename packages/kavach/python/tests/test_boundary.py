@@ -6834,6 +6834,38 @@ class TextToolsAndCurlTest(CompilesCleanly):
             with self.subTest(args=args):
                 self.assertIs(bool(MODULE.awk_is_read_only(args)), read_only)
 
+    def test_option_ends(self) -> None:
+        for args, read_only in (
+            (["+"], False),
+            (["+", "cat"], False),
+            (["--", "cat", "-n"], True),
+            (["--null", "rm"], False),
+            (["--replace", "rm"], False),
+            (["--max-args=1", "cat"], True),
+            (["--max-args", "1", "cat"], True),
+            (["-n1", "rm"], False),
+            (["-n1", "cat"], True),
+            (["-iz", "cat"], True),
+        ):
+            with self.subTest(xargs=args):
+                self.assertIs(MODULE.xargs_is_read_only(args), read_only)
+        for args, read_only in (
+            (["-a", "x"], False),
+            (["-a", "/dev/null"], True),
+            (["-z"], False),
+            (["-"], False),
+            (["--", "-a"], False),
+            (["--", "/dev/null"], True),
+        ):
+            with self.subTest(tee=args):
+                self.assertIs(MODULE.tee_is_read_only(args), read_only)
+        self.assertIs(MODULE.file_is_read_only(["+", "-C"]), False)
+        self.assertIs(MODULE.curl_value_is_read_only("-H", "@headers"), True)
+        self.assertIs(MODULE.curl_value_is_read_only("-w", "@format"), False)
+        with mock.patch.object(MODULE, "curl_inherits_writes", return_value=False):
+            self.assertIs(MODULE.curl_is_read_only(["--silent", "--bogus"]), False)
+        self.assertIs(MODULE.printf_is_read_only([]), True)
+
 
 if __name__ == "__main__":
     unittest.main()

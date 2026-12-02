@@ -4796,8 +4796,8 @@ class TopLevelStringTest(unittest.TestCase):
                 self.assertEqual(MODULE.top_level_string(text, "cwd"), found)
 
 
-class RecordSizesTest(unittest.TestCase):
-    """The limits on what `worktree_owners` reads, at their exact sizes."""
+class RecordsFixture(unittest.TestCase):
+    """A worktree and the app's records folder, under a temp HOME."""
 
     HOST = "local_00000000-0000-4000-8000-000000000000"
     EARLY = "local_11111111-1111-4111-8111-111111111111"
@@ -4818,6 +4818,10 @@ class RecordSizesTest(unittest.TestCase):
     def scan(self) -> object:
         with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
             return MODULE.worktree_owners(self.root, self.HOST)
+
+
+class RecordSizesTest(RecordsFixture):
+    """The limits on what `worktree_owners` reads, at their exact sizes."""
 
     def test_a_record_of_eight_mebibytes_is_read(self) -> None:
         limit = 8 * 1024 * 1024
@@ -4840,6 +4844,212 @@ class RecordSizesTest(unittest.TestCase):
             text += f', "note": "{self.root.name}", "isArch'
             (self.records / f"{session}.json").write_text(text, encoding="utf-8")
         self.assertEqual(self.scan(), MODULE.OwnerScan((), 1))
+class StringEndTest(unittest.TestCase):
+    def test_string_end(self) -> None:
+        for text, start, end in (
+            ('"ab"', 0, 3),
+            ('x"ab"', 1, 4),
+            ('""', 0, 1),
+            ('"a\\"b"', 0, 5),
+            ('"\\\\"', 0, 3),
+            ('"a\nb"', 0, 4),
+            ('"a\\\nb"', 0, 5),
+            ('"a', 0, None),
+            ('"a\\', 0, None),
+            ('"a\\"', 0, None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(MODULE.string_end(text, start), end)
+
+
+class SessionRecordTest(unittest.TestCase):
+    """`session_record` called directly: its callers swallow what it raises."""
+
+    HOST = "local_55555555-5555-4555-8555-555555555555"
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.app = Path(self.temporary.name).resolve() / "app"
+        self.records = self.app / "claude-code-sessions" / "a" / "o"
+        self.records.mkdir(parents=True)
+        self.path = self.records / f"{self.HOST}.json"
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def record(self, text: str) -> dict[str, object] | None:
+        self.path.write_text(text, encoding="utf-8")
+        return MODULE.session_record(self.app, self.HOST)
+
+    def test_exactly_one_record_counts(self) -> None:
+        self.assertIsNone(MODULE.session_record(self.app, self.HOST))
+        good = {"sessionId": self.HOST}
+        self.assertEqual(self.record(json.dumps(good)), good)
+        other = self.app / "claude-code-sessions" / "b" / "o"
+        other.mkdir(parents=True)
+        (other / f"{self.HOST}.json").write_text(json.dumps(good), encoding="utf-8")
+        self.assertIsNone(MODULE.session_record(self.app, self.HOST))
+
+    def test_a_symlink_or_a_folder_is_no_record(self) -> None:
+        real = self.app / "real.json"
+        real.write_text(json.dumps({"sessionId": self.HOST}), encoding="utf-8")
+        self.path.symlink_to(real)
+        self.assertIsNone(MODULE.session_record(self.app, self.HOST))
+        self.path.unlink()
+        self.path.mkdir()
+        self.assertIsNone(MODULE.session_record(self.app, self.HOST))
+
+    def test_a_record_of_eight_mebibytes_is_read(self) -> None:
+        limit = 8 * 1024 * 1024
+        for size, read in ((limit, True), (limit + 1, False)):
+            with self.subTest(size=size):
+                text = json.dumps({"sessionId": self.HOST})
+                text = text[:-1] + " " * (size - len(text)) + "}"
+                self.assertEqual(len(text.encode()), size)
+                found = self.record(text)
+                self.assertEqual(found, {"sessionId": self.HOST} if read else None)
+
+    def test_what_cannot_be_read_or_parsed_is_no_record(self) -> None:
+        self.assertIsNone(self.record("{"))
+        self.assertIsNone(self.record("[" * 100_000))
+        self.path.write_text(json.dumps({"sessionId": self.HOST}), encoding="utf-8")
+        with mock.patch.object(MODULE.Path, "read_text", side_effect=PermissionError("no")):
+            self.assertIsNone(MODULE.session_record(self.app, self.HOST))
+
+    def test_the_record_names_its_own_session(self) -> None:
+        for name in (
+            "local_00000000-0000-4000-8000-000000000000",
+            "local_99999999-9999-4999-8999-999999999999",
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(self.record(json.dumps({"sessionId": name})))
+        self.assertIsNone(self.record("[]"))
+
+
+class OwnerRecordsTest(RecordsFixture):
+    """Which records `worktree_owners` reads past the head, and that one
+    record it passes over never ends the scan."""
+
+    def write(self, name: str, text: str) -> None:
+        (self.records / name).write_text(text, encoding="utf-8")
+
+    def owner(self) -> None:
+        self.write(f"{self.EARLY}.json", json.dumps({"sessionId": self.EARLY, "cwd": str(self.root)}))
+
+    def test_the_needle_is_the_whole_folder_name(self) -> None:
+        # No top-level cwd in the head, and the text holds the name cut at
+        # either end but never whole: the record is passed over unparsed.
+        name = self.root.name
+        self.write("local_0.json", f"x {name[1:]} {name[:-1]}")
+        self.assertEqual(self.scan(), MODULE.OwnerScan((), 0))
+
+    def test_a_record_that_is_not_a_file_is_passed_over(self) -> None:
+        (self.records / "local_0.json").mkdir()
+        self.owner()
+        self.assertEqual(self.scan(), MODULE.OwnerScan((self.EARLY,)))
+
+    def test_a_record_without_the_name_is_passed_over(self) -> None:
+        self.write("local_0.json", "x")
+        self.owner()
+        self.assertEqual(self.scan(), MODULE.OwnerScan((self.EARLY,)))
+
+    def test_a_record_that_does_not_parse_is_counted_and_passed_over(self) -> None:
+        self.write("local_0.json", f"{self.root.name} {{")
+        self.owner()
+        self.assertEqual(self.scan(), MODULE.OwnerScan((self.EARLY,), 1))
+
+    def test_a_head_naming_another_folder_is_passed_over(self) -> None:
+        # Each head's cwd is another folder: a link of another name to the
+        # worktree, or a folder of the worktree's name elsewhere. A record
+        # read whole past that would name the worktree (a later cwd wins).
+        temp = self.root.parent
+        for link in ("aa", "zz"):
+            (temp / link).symlink_to(self.root)
+        heads = (temp / "aa", temp / "zz", temp / "a" / self.root.name, temp / "z" / self.root.name)
+        for number, head in enumerate(heads):
+            session = f"local_{number}{self.EARLY[7:]}"
+            text = f'{{"cwd": {json.dumps(str(head))}, "sessionId": "{session}", "cwd": {json.dumps(str(self.root))}}}'
+            self.write(f"{session}.json", text)
+        self.assertEqual(self.scan(), MODULE.OwnerScan((), 0))
+
+
+class GitAndShellHelpersTest(unittest.TestCase):
+    PROBE = "rev-parse --path-format=absolute --show-toplevel --git-dir --git-common-dir"
+
+    def test_deny_exits_two(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as raised:
+                MODULE.deny("no")
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(stderr.getvalue(), "BLOCKED: no\n")
+
+    def test_run_git_result_reads_text(self) -> None:
+        result = MODULE.run_git_result(Path("."), "--version")
+        self.assertEqual(result.returncode, 0)
+        self.assertIsInstance(result.stdout, str)
+
+    def test_checkout_failure_reads_each_answer(self) -> None:
+        answered = (
+            "every git probe answered on re-run, so the earlier failure did not "
+            "reproduce; `git worktree list --porcelain` naming no worktree is the "
+            "remaining way this can happen"
+        )
+        for code, stdout, stderr, said in (
+            (0, "x", "", answered),
+            (0, " \n", "", f"`git {self.PROBE}` answered nothing"),
+            (1, "x", "", f"`git {self.PROBE}` exited 1 with no message"),
+            (-9, "x", "", f"`git {self.PROBE}` exited -9 with no message"),
+            (128, "", "first\nsecond\n", f"`git {self.PROBE}` failed: first"),
+        ):
+            with self.subTest(code=code, stdout=stdout):
+                done = subprocess.CompletedProcess(["git"], code, stdout, stderr)
+                with mock.patch.object(MODULE, "run_git_result", return_value=done):
+                    self.assertEqual(MODULE.checkout_failure(Path(".")), said)
+
+    def test_keyword_only_arguments(self) -> None:
+        with self.assertRaises(TypeError):
+            MODULE.ShellWord("x", (False,), True)
+        with self.assertRaises(TypeError):
+            MODULE.redirection_end(">&1", 1, True)
+
+    def test_shell_suffixed_keeps_quoting(self) -> None:
+        word = MODULE.shell_suffixed(MODULE.ShellWord("ab", (False, True)), "-x")
+        self.assertIsInstance(word, MODULE.ShellWord)
+        self.assertEqual((word, word.protected), ("ab-x", (False, True, True, True)))
+        plain = MODULE.shell_suffixed("ab", "-x")
+        self.assertEqual((type(plain), plain), (str, "ab-x"))
+
+    def test_redirection_end(self) -> None:
+        long = "x" * 300
+        for command, start, duplicate, end in (
+            (">&1", 1, True, 3),
+            (">&12 x", 1, True, 4),
+            (">&-", 1, True, 3),
+            (">&1x", 1, True, None),
+            (">&x", 1, True, None),
+            (long + ">&2", 301, True, 303),
+            (">/dev/null", 1, False, 10),
+            (">  \t/dev/null;", 1, False, 13),
+            (">>/dev/null", 1, False, 11),
+            (">| /dev/null", 1, False, 12),
+            (">/dev/nullx", 1, False, None),
+            (">/dev/nul", 1, False, None),
+            (long + "> /dev/null", 301, False, 311),
+        ):
+            with self.subTest(command=command[-16:], start=start):
+                self.assertEqual(MODULE.redirection_end(command, start, duplicate=duplicate), end)
+
+    def test_substitution_end_refuses_what_it_cannot_place(self) -> None:
+        for body, end in (
+            ("a)", 1),
+            ("# x)", None),
+            ("case x in a) ;; esac)", None),
+            ("abc", None),
+            ("a\\", None),
+            ("a" * 300 + "\\", None),
+        ):
+            with self.subTest(body=body[:16]):
+                self.assertEqual(MODULE.substitution_end(body, 0), end)
 
 
 if __name__ == "__main__":

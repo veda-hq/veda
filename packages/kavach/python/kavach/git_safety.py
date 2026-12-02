@@ -1316,7 +1316,12 @@ class Analyzer:
 
         BSD has no target directory option: past an operand it reads ``-t``
         as a file, so with an operand before the target option the last word,
-        BSD's destination, is judged beside it: ``cp a -t out .git/hooks``."""
+        BSD's destination, is judged beside it: ``cp a -t out .git/hooks``.
+
+        Past ``--`` both read every word as an operand: ``cp -- -t out
+        .git/hooks`` copies into ``.git/hooks``. BSD's ``-S`` takes no value,
+        so a ``--`` GNU reads as the suffix ends BSD's options all the same:
+        ``cp -S -- -t out .git/hooks``."""
 
         if name not in TARGET_DIRECTORY_WRITERS:
             return operands
@@ -1340,17 +1345,24 @@ class Analyzer:
             else:
                 if not word.text.startswith("-"):
                     plain.append(word)
+                elif re.fullmatch("--", word.text):
+                    # Past `--`, every word is an operand.
+                    plain += [later for _, later in rest]
                 continue
             given = Word(text=value, dynamic=word.dynamic) if attached else next(rest, (index, None))[1]
             if target and given:
                 # BSD's getopt stops at the first word that is no option, a
-                # lone `-` included, and reads every word after it as a file.
-                operand = any(not re.match("-.", earlier.text, re.S) for earlier in operands[:index])
+                # lone `-` included, or at a `--` GNU took as a value, and
+                # reads every word after it as a file.
+                operand = any(not re.match("-(?!-\\Z).", earlier.text, re.S) for earlier in operands[:index])
                 return [given, *operands[-1:]] if operand else [given]
         if any(word.dynamic for word in operands):
             return operands
         last = [word for word in operands if not word.text.startswith("-")][-1:]
-        return plain[-1:] + last if plain else operands
+        # A `--` GNU took as a value still ends BSD's options (`install -S --`),
+        # and BSD's destination is the last word, whatever it starts with.
+        ended = operands[-1:] if "--" in [word.text for word in operands] else []
+        return plain[-1:] + last + ended if plain else operands
 
     def skip_wrapper(self, rest: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]) -> None:
         """Take a wrapper and its own options off the front of ``rest``,

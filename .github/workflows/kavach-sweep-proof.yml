@@ -1,0 +1,63 @@
+name: kavach sweep proof
+
+# Proof only, never merges (as #333 for #351): runs kavach's Python mutation
+# gate (scripts/kavach_mutation/gate.py) over one slice's whole line range of
+# a module, as if every line in it had changed, on the branch's tests. The
+# slice and range are in sweep-proof.json; its "expect" list holds the
+# equivalents the slice's pull request asks Alok to list. The job fails on a
+# fault, an uncovered line, a mutant not killed and not expected, or an
+# expected one that is killed.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kavach-sweep-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  COSMIC_RAY: cosmic-ray==8.9.0
+  COVERAGE: coverage==7.17.4
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  proof:
+    name: kavach sweep proof
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Add coverage.py and cosmic-ray
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet "$COVERAGE" "$COSMIC_RAY"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/venv/bin/python" --version >> "$GITHUB_STEP_SUMMARY"
+      - name: The slice
+        run: cat sweep-proof.json >> "$GITHUB_STEP_SUMMARY"
+      - name: cosmic-ray over the slice's range
+        timeout-minutes: 330
+        run: |
+          set -euo pipefail
+          module=$(python -c 'import json; print(json.load(open("sweep-proof.json"))["module"])')
+          first=$(python -c 'import json; print(json.load(open("sweep-proof.json"))["first"])')
+          last=$(python -c 'import json; print(json.load(open("sweep-proof.json"))["last"])')
+          python -c 'import json; json.dump(json.load(open("sweep-proof.json"))["expect"], open("expect.json", "w"))'
+          python -B scripts/kavach_mutation/sweep.py "$module" "$first" "$last" \
+            --work "$RUNNER_TEMP/gate" --workers "$(nproc)" --expect expect.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: kavach-sweep-proof
+          path: |
+            ${{ runner.temp }}/gate/report.md
+            ${{ runner.temp }}/gate/left.json
+            ${{ runner.temp }}/gate/record.log
+          retention-days: 30
+          if-no-files-found: ignore

@@ -6403,6 +6403,14 @@ class SedProgramAndAdbTest(CompilesCleanly):
             ("y/[/]/x/", True, False),
             ("s/[/]/x/", True, True),
             ("s/[/]/x/", False, False),
+            # The replacement is read without brackets in either reading.
+            ("s/a/[/]/", True, False),
+            # A text argument may end past the script; the scan goes on
+            # after a comment, a text command and a label.
+            ("a\\", False, True),
+            ("#c\nw x", False, False),
+            ("a x\nw y", False, False),
+            ("b lab;w x", False, False),
         ):
             with self.subTest(script=script, brackets=brackets):
                 self.assertIs(MODULE.sed_program_is_read_only(script, brackets), read_only)
@@ -6434,6 +6442,9 @@ class SedProgramAndAdbTest(CompilesCleanly):
             (["-b"], False),
             (["-db", "main", "-c"], False),
             (["-dbmain", "-c"], False),
+            # A one-letter value attached, at each place in the cluster.
+            (["-bx", "-c"], False),
+            (["-dbx", "-c"], False),
             (["-v", "brief", "-d"], True),
             (["--last"], True),
             (["--bogus"], False),

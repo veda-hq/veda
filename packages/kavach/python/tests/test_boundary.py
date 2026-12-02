@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
@@ -5050,6 +5051,131 @@ class GitAndShellHelpersTest(unittest.TestCase):
         ):
             with self.subTest(body=body[:16]):
                 self.assertEqual(MODULE.substitution_end(body, 0), end)
+
+
+class CompilesCleanly(unittest.TestCase):
+    """Each test first compiles boundary.py with warnings as errors. `is`
+    against a literal (`character is "("`) compiles only with a SyntaxWarning:
+    it tests identity where equality was meant."""
+
+    def setUp(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            compile(MODULE_PATH.read_text(encoding="utf-8"), str(MODULE_PATH), "exec")
+
+
+class SubstitutionEndTest(CompilesCleanly):
+    def test_where_a_substitution_closes(self) -> None:
+        for body, end in (
+            # Single quotes hide every character but the closing quote.
+            ("'a)b')", 5),
+            ("' )')", 4),
+            ("'ab')", 4),
+            ("'')", 2),
+            ("'a'#)", 4),
+            # A backslash takes the next character, and a word goes on.
+            ("\\))", 2),
+            ("\\a#)", 3),
+            # Double quotes.
+            ('"a)")', 4),
+            ('" )")', 4),
+            # A nested substitution, four characters in; a word goes on past it.
+            ("abc$(b)#)", 8),
+            ("abc$(')')x)", 10),
+            ("$b)", 2),
+            ("$ )", 2),
+            ("$(`)", None),
+            # Parentheses.
+            ("(a))", 3),
+            ("(a)b)", 4),
+            ("a(b)#)", None),
+            (" (b)#)", None),
+            # A comment starts a word, after a blank too.
+            (" a)", 2),
+            # `<` alone is read; `<<` is a here document.
+            ("a<b)", 3),
+            (" <b)", 3),
+            ("<b)", 2),
+            ("< b)", 3),
+            ("a<<b)", None),
+            # `case` as a whole word only, four characters in.
+            ("    case x)", None),
+            ("    cases)", 9),
+            # `$'` and `$"` outside double quotes; inside them `$'` is plain.
+            ("$'a')", None),
+            ('"$\'")', 4),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(MODULE.substitution_end(body, 0), end)
+
+
+class OptionFreeTest(unittest.TestCase):
+    def test_only_object_and_ref_names(self) -> None:
+        for body, free in (
+            ("git rev-parse HEAD", True),
+            ("git merge-base HEAD main", True),
+            ("git rev-parse --verify HEAD", True),
+            ("git rev-parse --short=7 HEAD", True),
+            ("git rev-parse --short=123 HEAD", False),
+            ("git rev-parse", False),
+            ("echo rev-parse HEAD", False),
+            ("ls rev-parse HEAD", False),
+            ("git log HEAD", False),
+            ("git rev-parse $x", False),
+            ("git rev-parse --all", False),
+            ("git rev-parse --verify --all", False),
+            ("git rev-parse HEAD; git rev-parse HEAD", False),
+            ("git rev-parse 'HEAD", False),
+            ("", False),
+        ):
+            with self.subTest(body=body):
+                self.assertIs(MODULE.substitution_is_option_free(body), free)
+
+
+class TokenizeSubstitutionTest(CompilesCleanly):
+    def test_a_substitution_stands_in_for_its_word(self) -> None:
+        for command, text, protected in (
+            ("cat <(echo a)", "/dev/fd/63", (True,) * 10),
+            ("echo $(git rev-parse HEAD)", "0" * 40, (True,) * 40),
+            ("echo $(echo ab)", "$(echo ab)", (False,) * 10),
+            ('echo "$(echo ab)"', "$(echo ab)", (False,) + (True,) * 9),
+        ):
+            with self.subTest(command=command):
+                tokens = MODULE.tokenize_command(command)
+                assert tokens is not None
+                self.assertEqual(len(tokens), 2)
+                self.assertEqual(tokens[1], text)
+                self.assertEqual(tokens[1].protected, protected)
+
+    def test_the_scan_resumes_past_the_substitution(self) -> None:
+        self.assertEqual(MODULE.tokenize_command("echo $(echo ab) x"), ["echo", "$(echo ab)", "x"])
+
+    def test_backslashes(self) -> None:
+        for command, text, protected in (
+            ("echo \\$x", "$x", (True, False)),
+            ('echo "a\\b"', "a\\b", (True, True, True)),
+            ("echo a\\\tb", "a\tb", (False, True, False)),
+            ("echo a\\\nb", "ab", (False, False)),
+        ):
+            with self.subTest(command=command):
+                tokens = MODULE.tokenize_command(command)
+                assert tokens is not None
+                self.assertEqual(tokens[1:], [text])
+                self.assertEqual(tokens[1].protected, protected)
+
+    def test_line_continuations_join_a_dollar_to_what_follows(self) -> None:
+        for command in ("echo $\\\n(pwd)", "echo $\\\n\\\n(pwd)", "echo $\\\n'a'", 'echo $\\\n\\\n"a"'):
+            with self.subTest(command=command):
+                self.assertIsNone(MODULE.tokenize_command(command))
+        self.assertEqual(MODULE.tokenize_command("echo $\\\n\\\nx"), ["echo", "$x"])
+
+    def test_substitutions_nest_eight_deep(self) -> None:
+        command = "echo a"
+        for _ in range(8):
+            command = f"echo $({command})"
+        self.assertIsNotNone(MODULE.tokenize_command(command))
+        self.assertIsNone(MODULE.tokenize_command(f"echo $({command})"))
+        self.assertIsNone(MODULE.tokenize_command(command, 1))
 
 
 if __name__ == "__main__":

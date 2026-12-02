@@ -1027,7 +1027,7 @@ def substitution_end(command: str, start: int) -> int | None:
         if quote == "'":
             if character == "'":
                 quote = ""
-            index += 1
+            index += len(character)
             continue
         if character == "\\":
             index += 2
@@ -1041,13 +1041,16 @@ def substitution_end(command: str, start: int) -> int | None:
             end = substitution_end(command, index + 2)
             if end is None:
                 return None
-            index = end + 1
+            # On past its `)`.
+            index = end
+            index += 1
             word_start = False
             continue
-        if quote == '"':
+        # A single quote was read above, so this is a double quote.
+        if quote:
             if character == '"':
                 quote = ""
-            index += 1
+            index += len(character)
             continue
         if character in {"'", '"'}:
             quote = character
@@ -1065,11 +1068,11 @@ def substitution_end(command: str, start: int) -> int | None:
         if character == "(":
             depth += 1
         elif character == ")":
-            if depth == 0:
+            if not depth:
                 return index
             depth -= 1
         word_start = character in " \t\n;&|()"
-        index += 1
+        index += len(character)
     return None
 
 
@@ -1090,10 +1093,13 @@ def substitution_is_option_free(body: str) -> bool:
     segments = split_commands(body)
     if segments is None or len(segments) != 1:
         return False
-    words = segments[0]
-    if len(words) < 3 or words[0] != "git" or words[1] not in OPTION_FREE_GIT:
+    (words,) = segments
+    if len(words) < 3:
         return False
-    for word in words[2:]:
+    program, subcommand, *arguments = words
+    if program != "git" or subcommand not in OPTION_FREE_GIT:
+        return False
+    for word in arguments:
         if has_dynamic_markers(word):
             return False
         if word in OPTION_FREE_FLAGS or re.fullmatch(r"--short=[0-9]{1,2}", word):
@@ -1101,6 +1107,10 @@ def substitution_is_option_free(body: str) -> bool:
         if REVISION_WORD.fullmatch(word) is None:
             return False
     return True
+
+
+# Any run of line continuations, none included: it always matches.
+LINE_CONTINUATIONS = re.compile(r"(?:\\\n)*")
 
 
 # What a read-only substitution leaves in the word: an object name when its
@@ -1150,7 +1160,7 @@ def tokenize_command(command: str, depth: int = 0) -> list[str] | None:
         started = False
         quote_start = None
 
-    def substituted(body_start: int, *, quoted: bool, process: bool) -> int | None:
+    def substituted(body_start: int, quoted: bool, process: bool) -> int | None:
         """Admit one read-only substitution into the current word."""
         nonlocal started
         end = substitution_end(command, body_start)
@@ -1160,20 +1170,22 @@ def tokenize_command(command: str, depth: int = 0) -> list[str] | None:
         if not shell_is_read_only(body, depth=depth + 1):
             return None
         if process:
-            stand_in, guarded = "/dev/fd/63", True
+            stand_in = "/dev/fd/63"
+            guards = [True] * len(stand_in)
         elif substitution_is_option_free(body):
-            stand_in, guarded = OPTION_FREE_STAND_IN, True
+            stand_in = OPTION_FREE_STAND_IN
+            guards = [True] * len(stand_in)
         else:
-            stand_in, guarded = "$(" + body + ")", quoted
+            stand_in = "$(" + body + ")"
+            guards = [False] + [quoted] * (len(stand_in) - 1)
         text.extend(stand_in)
-        protected.extend(
-            [guarded] * len(stand_in) if process or stand_in == OPTION_FREE_STAND_IN
-            else [False] + [guarded] * (len(stand_in) - 1)
-        )
+        protected.extend(guards)
         started = True
-        return end + 1
+        # On past its `)`.
+        end += 1
+        return end
 
-    while index < len(command):
+    while index in range(len(command)):
         character = command[index]
         following = command[index + 1 : index + 2]
         if quote == "'":
@@ -1182,7 +1194,7 @@ def tokenize_command(command: str, depth: int = 0) -> list[str] | None:
             else:
                 text.append(character)
                 protected.append(True)
-            index += 1
+            index += len(character)
             continue
         if character == "\\":
             if not following:
@@ -1201,13 +1213,11 @@ def tokenize_command(command: str, depth: int = 0) -> list[str] | None:
             # In double quotes a backslash before other characters is literal.
             text.append(character)
             protected.append(True)
-            index += 1
+            index += len(character)
             continue
         # Line continuations can join a dollar to substitution/quote syntax.
         # Inspect the effective next character without rewriting literal text.
-        lookahead = index + 1
-        while command[lookahead : lookahead + 2] == "\\\n":
-            lookahead += 2
+        lookahead = LINE_CONTINUATIONS.match(command, index + 1).end()
         effective_next = command[lookahead : lookahead + 1]
         if character == "`" or (
             character == "$" and effective_next == "(" and lookahead != index + 1

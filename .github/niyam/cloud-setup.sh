@@ -1,5 +1,5 @@
 #!/bin/bash
-# niyam 0.7.22 for Claude cloud sessions: Node 24.21.0 and the CLI, as niyam on PATH.
+# niyam 0.8.2 for Claude cloud sessions: Node 24.21.0 and the CLI, as niyam on PATH.
 # niyam onboard writes this file at the version .github/workflows/niyam.yml pins, and writes it again on every run.
 # The SessionStart hook runs it when a session has no niyam, session-start when it has another release,
 # and the Setup script when it holds what niyam cloud-setup prints. Change it by running onboard, not by hand.
@@ -15,9 +15,9 @@ if [ "$("$bin" --version 2>/dev/null)" != "v$node" ]; then
   tar -xJ -f "$dir/node.tar.xz" -C "$dir"
   rm "$dir/node.tar.xz"
 fi
-curl -fsSL --connect-timeout 10 --max-time 120 -o "$dir/niyam.tgz" https://github.com/veda-hq/niyam/releases/download/v0.7.22/veda-hq-niyam-0.7.22.tgz
-echo "6a7b34ddbf6b8b990f2fd49e09c5a64230b09cc178997aec486bfcf3e01eec93  $dir/niyam.tgz" | sha256sum -c --quiet -
-cli="$dir/cli-0.7.22"
+curl -fsSL --connect-timeout 10 --max-time 120 -o "$dir/niyam.tgz" https://github.com/veda-hq/niyam/releases/download/v0.8.2/veda-hq-niyam-0.8.2.tgz
+echo "4a53262179e8bd84c7c6d0a59e25c2938d2417493399645e37fa28a913698336  $dir/niyam.tgz" | sha256sum -c --quiet -
+cli="$dir/cli-0.8.2"
 rm -rf "$cli"
 mkdir -p "$cli"
 tar -xz -f "$dir/niyam.tgz" -C "$cli"

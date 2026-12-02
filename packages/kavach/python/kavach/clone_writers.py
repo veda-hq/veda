@@ -56,7 +56,7 @@ WAY_OUT = "an owned plain clone does not open it"
 
 # Programs judged here, and the ones another program must not run.
 PACKAGE_MANAGERS = {"pnpm", "npm", "yarn", "bun", "npx", "bunx", "corepack"}
-JUDGED = {"git"} | PACKAGE_MANAGERS
+JUDGED = {"git", *PACKAGE_MANAGERS}
 
 # Options before git's subcommand that change nothing it writes.
 GIT_GLOBAL_FLAGS = {"--no-pager", "-P", "--no-optional-locks", "--no-replace-objects", "--version", "--help"}
@@ -147,8 +147,11 @@ PNPM_GLOBAL_VALUES = {"-C", "--dir", "-F", "--filter"}
 # The one install that passes: it reinstalls what the fenced lockfile pins,
 # runs no lifecycle script and no pnpmfile.
 FROZEN_REQUIRED = {"--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile"}
-FROZEN_ALLOWED = FROZEN_REQUIRED | {"--offline", "--prefer-offline", "--silent", "-s"}
+FROZEN_ALLOWED = {*FROZEN_REQUIRED, "--offline", "--prefer-offline", "--silent", "-s"}
 FROZEN = "pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile"
+
+
+PREVIOUS_BRANCH = {"-": "@{-1}"}
 
 
 class Refused(Exception):
@@ -235,10 +238,10 @@ def judge_segment(segment: Segment, context: Context) -> None:
 def judge_git(words: list[str], segment: Segment, context: Context) -> None:
     if segment.prefix:
         raise Refused(f"`git` with `{segment.prefix[0]}` before it is not read here, and {WAY_OUT}")
-    index, cwd = git_start(words, segment.cwd, context)
-    if index >= len(words):
+    rest, cwd = git_start(words, segment.cwd, context)
+    if not rest:
         return
-    sub, args = words[index], words[index + 1 :]
+    sub, *args = rest
     if not context.literal(sub):
         raise Refused(f"a git subcommand spelled with an expansion cannot be read here, and {WAY_OUT}")
     if sub in TREE_FREE:
@@ -263,34 +266,35 @@ def judge_git(words: list[str], segment: Segment, context: Context) -> None:
     handler(args, cwd, segment, context)
 
 
-def git_start(words: list[str], cwd: Path, context: Context) -> tuple[int, Path]:
-    """git's subcommand index and the folder it runs in; only `-C <dir>` and
-    options that change nothing it writes may come before the subcommand."""
+def git_start(words: list[str], cwd: Path, context: Context) -> tuple[list[str], Path]:
+    """git's words from its subcommand on (none for a bare `git`) and the
+    folder it runs in; only `-C <dir>` and options that change nothing it
+    writes may come before the subcommand."""
 
-    index = 1
-    while index < len(words) and words[index].startswith("-"):
-        option = words[index]
+    rest = iter(words[1:])
+    for option in rest:
+        if not option.startswith("-"):
+            return [option, *rest], cwd
         if not context.literal(option):
             raise Refused(f"`git {option}` before the subcommand is not read here, and {WAY_OUT}")
-        if option == "-C" and index + 1 < len(words):
-            resolved = context.boundary.resolve_shell_path(words[index + 1], cwd, empty_is_current=True)
-            if resolved is None:
-                raise Refused(f"`git -C {words[index + 1]}` names no folder this guard can read, and {WAY_OUT}")
-            cwd = resolved
-            index += 2
-            continue
         if option in GIT_GLOBAL_FLAGS:
-            index += 1
             continue
-        raise Refused(f"`git {option}` before the subcommand is not read here, and {WAY_OUT}")
-    return index, cwd
+        # `-C` takes the next word; any other option, or `-C` last, is not read.
+        folder = next(rest, None) if option == "-C" else None
+        if folder is None:
+            raise Refused(f"`git {option}` before the subcommand is not read here, and {WAY_OUT}")
+        resolved = context.boundary.resolve_shell_path(folder, cwd, empty_is_current=True)
+        if resolved is None:
+            raise Refused(f"`git -C {folder}` names no folder this guard can read, and {WAY_OUT}")
+        cwd = resolved
+    return [], cwd
 
 
 def is_long_option(word: str, option: str) -> bool:
     """Whether ``word`` is ``option`` or an abbreviation git would take for
     it (any prefix of three letters or more after the dashes)."""
 
-    name = word.split("=", 1)[0]
+    name = word.partition("=")[0]
     return name.startswith("--") and len(name) >= 5 and option.startswith(name)
 
 
@@ -298,7 +302,7 @@ def runs_program(sub: str, word: str) -> bool:
     if sub == "grep" and word.startswith("-") and not word.startswith("--") and "O" in word:
         # `-O<pager>`, alone or after other short flags (`-iO`).
         return True
-    name = word.split("=", 1)[0]
+    name = word.partition("=")[0]
     # From three characters on: git 2.54 runs `git push --e <cmd>`.
     if not name.startswith("--") or len(name) < 3:
         return False
@@ -336,31 +340,28 @@ def parse_options(args: Sequence[str], spec: Table, command: str) -> tuple[Optio
     flags, values = spec
     options: Options = {}
     before: list[str] = []
-    index = 0
-    while index < len(args):
-        word = args[index]
+    words = iter(args)
+    for word in words:
         if word == "--":
-            return options, before, list(args[index + 1 :])
+            return options, before, list(words)
         if word.startswith("--"):
             name, equals, value = word.partition("=")
             if name in values:
-                if equals:
-                    options.setdefault(name, []).append(value)
-                elif index + 1 < len(args):
-                    options.setdefault(name, []).append(args[index + 1])
-                    index += 1
-                else:
+                # `--name=value`, or the next word, whatever it is.
+                given = value if equals else next(words, None)
+                if given is None:
                     raise Refused(f"`{command} {name}` has no value, and {WAY_OUT}")
+                options.setdefault(name, []).append(given)
             elif name in flags and not equals:
                 options.setdefault(name, []).append(None)
             else:
                 raise Refused(f"`{command} {word}` is not an option this guard reads, and {WAY_OUT}")
         elif word.startswith("-") and len(word) > 1:
             if word in values:
-                if index + 1 >= len(args):
+                given = next(words, None)
+                if given is None:
                     raise Refused(f"`{command} {word}` has no value, and {WAY_OUT}")
-                options.setdefault(word, []).append(args[index + 1])
-                index += 1
+                options.setdefault(word, []).append(given)
             elif all(f"-{letter}" in flags for letter in word[1:]):
                 for letter in word[1:]:
                     options.setdefault(f"-{letter}", []).append(None)
@@ -368,7 +369,6 @@ def parse_options(args: Sequence[str], spec: Table, command: str) -> tuple[Optio
                 raise Refused(f"`{command} {word}` is not an option this guard reads, and {WAY_OUT}")
         else:
             before.append(word)
-        index += 1
     return options, before, []
 
 
@@ -402,9 +402,10 @@ def require_alone(segment: Segment, command: str) -> None:
 
 
 def resolve_commit(rev: str, cwd: Path, command: str, context: Context) -> str:
-    if rev.startswith("-") and rev != "-":
+    # `-` is the branch checked out before; any other word with `-` first is an option.
+    spelled = PREVIOUS_BRANCH.get(rev, rev)
+    if spelled.startswith("-"):
         raise Refused(f"`{command}` names `{rev}`, which is not a commit, and {WAY_OUT}")
-    spelled = "@{-1}" if rev == "-" else rev
     result = context.git(cwd, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{spelled}^{{commit}}")
     sha = result.stdout.strip()
     if result.returncode != 0 or not sha:
@@ -487,7 +488,8 @@ def git_checkout(args: list[str], cwd: Path, segment: Segment, context: Context)
     if patching:
         check_paths(["."], cwd, command, context)
     if before:
-        check_switch(before[0], segment, cwd, command, context)
+        (rev,) = before
+        check_switch(rev, segment, cwd, command, context)
     elif forced:
         # `-f` with no commit rewrites the work tree to HEAD.
         check_switch("HEAD", segment, cwd, command, context)
@@ -735,7 +737,7 @@ def judge_named_segment(segment: Segment, context: Context) -> None:
     if os.path.basename(words[0]) != "git":
         return
     try:
-        index, cwd = git_start(words, segment.cwd, context)
+        rest, cwd = git_start(words, segment.cwd, context)
     except Refused:
         # An option before the subcommand that this guard does not read
         # (`git -c x=y log`): open, unless a path writer follows it.
@@ -746,9 +748,9 @@ def judge_named_segment(segment: Segment, context: Context) -> None:
             f"`git … {named}` with options before `{named}` that this guard does not read "
             f"may write a protected path, and {WAY_OUT}: run `git {named}` with none"
         ) from None
-    if index >= len(words):
+    if not rest:
         return
-    sub, args = words[index], words[index + 1 :]
+    sub, *args = rest
     if not context.literal(sub):
         raise Refused(f"a git subcommand spelled with an expansion cannot be read here, and {WAY_OUT}")
     handler = NAMED_PATH_WRITERS.get(sub)

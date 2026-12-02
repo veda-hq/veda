@@ -6557,6 +6557,8 @@ class DeviceAndSegmentsTest(CompilesCleanly):
                 (["backup", "-all", "-f", "b.ab"], at("b.ab")),
                 (["backup", "-f"], None),
                 (["backup", "-fb.ab"], None),
+                (["backup", "-fb"], None),
+                (["abc"], None),
                 (["keygen", "k"], at("k", "k.pub")),
                 (["keygen"], None),
                 (["keygen", "a", "b"], None),
@@ -6609,6 +6611,7 @@ class DeviceAndSegmentsTest(CompilesCleanly):
             (["--", "-r"], False),
             (["--", "x"], True),
             (["x", "-r"], False),
+            (["+x"], False),
             (["PATH"], False),
         ):
             with self.subTest(read=args):

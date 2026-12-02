@@ -1735,6 +1735,42 @@ class WrittenOperands(Direct):
             },
         )
 
+    def test_past_an_operand_bsd_reads_the_target_option_as_a_file(self) -> None:
+        def on(name: str, path: str = ".git/hooks") -> str:
+            return f"'{name}' on '{path}' can disable the repository hooks." + HOOKS
+
+        self.returns(
+            "refused",
+            {
+                # An operand before the target option: BSD's destination is the last word.
+                "cp a -t out .git/hooks": on("cp"),
+                "cp a -tout .git/hooks": on("cp"),
+                "cp a -rt out .git/hooks": on("cp"),
+                "cp a --target-directory=out .git/hooks": on("cp"),
+                "cp a --target-directory out .git/hooks": on("cp"),
+                "cp a --t=out .git/hooks": on("cp"),
+                "ln a -t out .git/hooks": on("ln"),
+                "ln -s a -t out .git/hooks": on("ln"),
+                "install a -t out .git/hooks": on("install"),
+                "cp $X -t out .git/hooks": on("cp"),
+                "cp - -t out .git/hooks": on("cp"),
+                # BSD's -S takes no value, so bak is its first operand.
+                "cp -S bak -t out .git/hooks": on("cp"),
+                "install -S x -t out .git/hooks": on("install"),
+                # A value GNU reads, which this does not tell from an operand.
+                "install -m 755 -t out .git/hooks/x": on("install", ".git/hooks/x"),
+                "cp --suffix bak -t out .git/config": on("cp", ".git/config"),
+                # Only the last word: the others are BSD's sources.
+                "cp a -t out .git/config y": None,
+                "cp .git/config -t out y": None,
+                # No operand before it: BSD refuses the option and writes nothing.
+                "cp -t out .git/config": None,
+                "cp -rt out .git/config": None,
+                "cp -r -t out .git/config": None,
+                "cp --target-directory=out .git/config": None,
+            },
+        )
+
 
 class Wrappers(Direct):
     """``skip_wrapper`` reads a wrapper's own options to find the command

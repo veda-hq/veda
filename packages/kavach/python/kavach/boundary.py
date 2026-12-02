@@ -1111,6 +1111,12 @@ def substitution_is_option_free(body: str) -> bool:
 
 # Any run of line continuations, none included: it always matches.
 LINE_CONTINUATIONS = re.compile(r"(?:\\\n)*")
+# A comment, from its `#` to the end of its line.
+COMMENT = re.compile(r"#[^\n]*")
+# `<&N` or `<&-`: an input descriptor duplicated or closed, which opens no file.
+INPUT_DUPLICATE = re.compile("<&" + DESCRIPTOR_TARGET.pattern)
+# A newline ends a command as `;` does.
+NEWLINE_OPERATOR = {"\n": ";"}
 
 
 # What a read-only substitution leaves in the word: an object name when its
@@ -1217,30 +1223,32 @@ def tokenize_command(command: str, depth: int = 0) -> list[str] | None:
             continue
         # Line continuations can join a dollar to substitution/quote syntax.
         # Inspect the effective next character without rewriting literal text.
-        lookahead = LINE_CONTINUATIONS.match(command, index + 1).end()
+        continuation = LINE_CONTINUATIONS.match(command, index + 1)
+        lookahead = continuation.end()
         effective_next = command[lookahead : lookahead + 1]
         if character == "`" or (
-            character == "$" and effective_next == "(" and lookahead != index + 1
+            character == "$" and effective_next == "(" and continuation.group()
         ):
             return None
         if character == "$" and following == "(":
             if command[index + 2 : index + 3] == "(":
                 # `$((...))` is arithmetic, which may assign; still unproven.
                 return None
-            resumed = substituted(index + 2, quoted=quote == '"', process=False)
+            # A single quote was read above: `quote` is none or a double quote.
+            resumed = substituted(index + 2, quoted=bool(quote), process=False)
             if resumed is None:
                 return None
             index = resumed
             continue
         if not quote and character == "$" and effective_next in {"'", '"'}:
             return None
-        if quote == '"':
+        if quote:  # a double quote
             if character == '"':
                 quote = ""
             else:
                 text.append(character)
                 protected.append(character != "$")
-            index += 1
+            index += len(character)
             continue
         if character in {"'", '"'}:
             if quote_start is None:
@@ -1250,13 +1258,14 @@ def tokenize_command(command: str, depth: int = 0) -> list[str] | None:
         elif character in " \t":
             finish()
         elif character == "#" and not started:
-            newline = command.find("\n", index)
-            index = len(command) if newline < 0 else newline
+            index = COMMENT.match(command, index).end()
             continue
         elif character == ">" or (character == "&" and following == ">"):
+            # `>` may follow a descriptor and duplicate one; `&>` does neither.
+            plain = command.startswith(">", index)
             if drop_next and not started:
                 return None
-            if character == ">" and fd_prefix(text, protected, quote_start):
+            if plain and fd_prefix(text, protected, quote_start):
                 # `2>`: an unquoted all-digit word right before `>` is the
                 # descriptor, not an argument.
                 text.clear()
@@ -1266,8 +1275,8 @@ def tokenize_command(command: str, depth: int = 0) -> list[str] | None:
             else:
                 finish()
             end = redirection_end(
-                command, index + (1 if character == ">" else 2),
-                duplicate=character == ">",
+                command, index + (1 if plain else 2),
+                duplicate=plain,
             )
             if end is None:
                 return None
@@ -1275,7 +1284,7 @@ def tokenize_command(command: str, depth: int = 0) -> list[str] | None:
             continue
         elif character == "<" and following == "(":
             # `< <(cmd)`: the substitution is the input redirection's target.
-            resumed = substituted(index + 2, quoted=False, process=True)
+            resumed = substituted(index + 2, quoted=bool(quote), process=True)
             if resumed is None:
                 return None
             index = resumed
@@ -1298,13 +1307,10 @@ def tokenize_command(command: str, depth: int = 0) -> list[str] | None:
             elif rest.startswith(("<", ">")):
                 return None
             elif rest.startswith("&"):
-                match = re.match(r"[0-9]+|-", rest[1:])
-                end = index + 2 + (len(match.group()) if match else 0)
-                if match is None or (
-                    end < len(command) and command[end] not in REDIRECTION_DELIMITERS
-                ):
+                match = INPUT_DUPLICATE.match(command, index)
+                if match is None:
                     return None
-                index = end
+                index = match.end()
                 continue
             else:
                 index += 1
@@ -1314,7 +1320,7 @@ def tokenize_command(command: str, depth: int = 0) -> list[str] | None:
             if drop_next and not started:
                 return None
             finish()
-            operator = ";" if character == "\n" else character
+            operator = NEWLINE_OPERATOR.get(character, character)
             if character + following in {"&&", "||", "|&"}:
                 operator += following
                 index += 1
@@ -1325,7 +1331,7 @@ def tokenize_command(command: str, depth: int = 0) -> list[str] | None:
             text.append(character)
             protected.append(False)
             started = True
-        index += 1
+        index += len(character)
     if quote:
         return None
     finish()
@@ -1359,7 +1365,10 @@ def effective_segment(words: list[str]) -> tuple[list[str], bool, bool] | None:
     wrapped = False
     lookup_modified = False
     assignments_allowed = True
-    while index < len(words):
+    # Every pass takes one word or more, so the passes never run short.
+    for _ in words:
+        if index not in range(len(words)):
+            return words[index:], wrapped, lookup_modified
         name = os.path.basename(words[index])
         if words[index] != name and (
             name in SHELL_CONTROL_WORDS
@@ -1370,7 +1379,7 @@ def effective_segment(words: list[str]) -> tuple[list[str], bool, bool] | None:
             # shell token. A path-qualified lookalike is arbitrary executable
             # code and must not be stripped before executable validation.
             return None
-        if name in SHELL_CONTROL_WORDS | {"!", "noglob"}:
+        if name in {*SHELL_CONTROL_WORDS, "!", "noglob"}:
             if wrapped or (
                 isinstance(words[index], ShellWord)
                 and words[index].quote_start is not None
@@ -1381,7 +1390,7 @@ def effective_segment(words: list[str]) -> tuple[list[str], bool, bool] | None:
             if name in SHELL_CONTROL_WORDS:
                 index += 1
                 continue
-        if name in SHELL_COMMAND_WRAPPERS or name == "!":
+        if name in {*SHELL_COMMAND_WRAPPERS, "!"}:
             assignments_allowed = False
         assignment = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=.*", words[index])
         if assignment:
@@ -1407,31 +1416,32 @@ def effective_segment(words: list[str]) -> tuple[list[str], bool, bool] | None:
         if name == "command":
             wrapped = True
             index += 1
-            if index < len(words) and words[index] in {"-v", "-V"}:
+            if index in range(len(words)) and words[index] in {"-v", "-V"}:
                 return ["true"], False, lookup_modified
-            while index < len(words) and words[index] in {"-p", "--"}:
-                lookup_modified = lookup_modified or words[index] == "-p"
+            for option in words[index:]:
+                if option == "-p":
+                    lookup_modified = True
+                elif option != "--":
+                    break
                 index += 1
             continue
         if name == "env":
             wrapped = True
             index += 1
-            while index < len(words):
-                option = words[index]
-                if option in {"-C", "--chdir"} or option.startswith("--chdir="):
-                    return None
-                if option in {"-S", "--split-string"} or option.startswith(
-                    "--split-string="
-                ):
-                    return None
+            options = iter(words[index:])
+            for option in options:
                 if option in {"-u", "--unset"}:
-                    if index + 1 >= len(words):
+                    unset = next(options, None)
+                    if unset is None:
                         return None
-                    lookup_modified = lookup_modified or words[index + 1] == "PATH"
+                    lookup_modified = lookup_modified or unset == "PATH"
                     index += 2
                     continue
-                if option in {"-i", "--ignore-environment", "--"}:
-                    lookup_modified = lookup_modified or option != "--"
+                if option in {"-i", "--ignore-environment"}:
+                    lookup_modified = True
+                    index += 1
+                    continue
+                if option == "--":
                     index += 1
                     continue
                 if option.startswith("--unset="):
@@ -1449,6 +1459,8 @@ def effective_segment(words: list[str]) -> tuple[list[str], bool, bool] | None:
                     )
                     index += 1
                     continue
+                # Any other option is refused: `-C`/`--chdir` moves the command
+                # and `-S`/`--split-string` hides one.
                 if option.startswith("-"):
                     return None
                 break
@@ -1456,10 +1468,10 @@ def effective_segment(words: list[str]) -> tuple[list[str], bool, bool] | None:
         if name == "exec":
             wrapped = True
             index += 1
-            while index < len(words):
-                option = words[index]
+            options = iter(words[index:])
+            for option in options:
                 if option == "-a":
-                    if index + 1 >= len(words):
+                    if next(options, None) is None:
                         return None
                     index += 2
                     continue
@@ -1517,7 +1529,7 @@ def effective_segment(words: list[str]) -> tuple[list[str], bool, bool] | None:
             if index < len(words) and words[index] == "--":
                 index += 1
             continue
-        break
+        return words[index:], wrapped, lookup_modified
     return words[index:], wrapped, lookup_modified
 
 

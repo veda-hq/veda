@@ -356,7 +356,7 @@ def parse_options(args: Sequence[str], spec: Table, command: str) -> tuple[Optio
                 options.setdefault(name, []).append(None)
             else:
                 raise Refused(f"`{command} {word}` is not an option this guard reads, and {WAY_OUT}")
-        elif word.startswith("-") and len(word) > 1:
+        elif word.startswith("-") and word[1:]:
             if word in values:
                 given = next(words, None)
                 if given is None:

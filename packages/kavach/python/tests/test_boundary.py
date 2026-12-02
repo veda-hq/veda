@@ -6978,7 +6978,6 @@ class AwkProgramAndGhTest(CompilesCleanly):
             with self.subTest(api=args):
                 self.assertIs(MODULE.gh_api_is_read_only(args), read_only)
 
-
     def test_awk_tokens_after_operands(self) -> None:
         for program, read_only in (
             ('"a" / 2', True),
@@ -6999,6 +6998,195 @@ class AwkProgramAndGhTest(CompilesCleanly):
             with self.subTest(program=program):
                 self.assertIs(MODULE.awk_program_is_read_only(program), read_only)
         self.assertIs(MODULE.gh_api_is_read_only(["-f", "query=query x", "graphql"]), True)
+
+
+class ShellBindingsAndPositionalsTest(CompilesCleanly):
+    @staticmethod
+    def words(text: str) -> list[str]:
+        segments = MODULE.split_commands(text)
+        assert segments is not None
+        return segments[0]
+
+    def test_gh_api_graphql(self) -> None:
+        def quoted(text: str) -> str:
+            # Quoted braces are no brace expansion.
+            return self.words(f"x '{text}'")[1]
+
+        for args, read_only in (
+            (["-H", "x"], False),
+            (["a", "-f", "query=query viewer"], False),
+            (["zzz", "-f", "query=query viewer"], False),
+            (["graphql", "-f", "query=query viewer"], True),
+            (["graphql", "-f", quoted("query={ viewer }")], True),
+            (["graphql", "-f", quoted("query=  { viewer }")], True),
+            (["graphql", "-f", quoted("query={ viewer }"), "-f", "n=1"], True),
+            (["graphql", "-f", "query=viewer"], False),
+            (["graphql", "-f", quoted("query={ viewer }=mutation")], False),
+            (["graphql", "-f", quoted("query={ subscription }")], False),
+            (["graphql", "-f", "query=query viewer", "-f", "1=2"], False),
+            (["graphql", "-f", "query=query viewer", "-f", "n=$x"], False),
+            (["graphql", "-f", "query=query viewer($x)"], False),
+            (["graphql", "-f", "n=1"], False),
+            (["graphql", "-f", "query=query a", "-f", "query=query b"], False),
+        ):
+            with self.subTest(api=args):
+                self.assertIs(MODULE.gh_api_is_read_only(args), read_only)
+
+    def test_shell_is_read_only(self) -> None:
+        def nest(levels: int) -> str:
+            command = "echo x"
+            for _ in range(levels):
+                command = f"echo $({command})"
+            return command
+
+        for command, read_only in (
+            (nest(8), True),
+            (nest(9), False),
+            ("echo curl", True),
+            ("echo curl HOME=x", False),
+            ("echo claude", True),
+            ("echo claude BUN_OPTIONS=x", False),
+        ):
+            with self.subTest(command=command):
+                self.assertIs(MODULE.shell_is_read_only(command), read_only)
+
+    def test_without_control_words(self) -> None:
+        self.assertEqual(MODULE.without_control_words([""]), [""])
+        self.assertEqual(MODULE.without_control_words([]), [])
+        self.assertIsNone(MODULE.without_control_words(["!", "x"]))
+        self.assertEqual(MODULE.without_control_words(self.words("! x")), ["x"])
+        self.assertEqual(MODULE.without_control_words(self.words("do then x y")), ["x", "y"])
+        self.assertIsNone(MODULE.without_control_words(self.words('"do" x')))
+
+    def test_update_bindings(self) -> None:
+        for text, before, after in (
+            ("read x in a", {"REPLY": ("a",)}, {}),
+            ("echo x in a", {}, {}),
+            ("zzz", {"REPLY": ("a",)}, {"REPLY": ("a",)}),
+            ("echo read", {"REPLY": ("a",)}, {"REPLY": ("a",)}),
+            ("read", {"REPLY": ("a",)}, {}),
+            ("x=1 echo", {"x": ("a",)}, {}),
+            ("unset x", {"x": ("a",), "y": ("b",)}, {"y": ("b",)}),
+            ("for x in a b", {}, {"x": ("a", "b")}),
+            ("for x in", {"x": ("a",)}, {}),
+            ("for x", {"x": ("a",)}, {}),
+            ("for x in a $y", {"x": ("a",)}, {}),
+            ("for x in 'a b'", {"x": ("a",)}, {}),
+        ):
+            with self.subTest(text=text):
+                bindings = dict(before)
+                MODULE.update_bindings(self.words(text), bindings)
+                self.assertEqual(bindings, after)
+        bindings = {"x": ("a",)}
+        MODULE.update_bindings([], bindings)
+        self.assertEqual(bindings, {"x": ("a",)})
+
+    def test_bound_variants(self) -> None:
+        word = MODULE.ShellWord
+        self.assertEqual(MODULE.bound_variants(["$x"], {}), [["$x"]])
+        self.assertEqual(MODULE.bound_variants(["$y"], {"x": ("a",)}), [["$y"]])
+        self.assertEqual(
+            MODULE.bound_variants(["$y $x"], {"x": ("a", "b")}), [["$y $x"], ["$y $x"]]
+        )
+        (variant,) = MODULE.bound_variants([word("$y$x", (False,) * 4)], {"x": ("a",)})
+        self.assertEqual(variant, ["$ya"])
+        self.assertEqual(variant[0].protected, (False, False, True))
+        (variant,) = MODULE.bound_variants([word("${x}.", (False,) * 5)], {"x": ("ab",)})
+        self.assertEqual(variant, ["ab."])
+        self.assertEqual(variant[0].protected, (True, True, False))
+        self.assertEqual(
+            MODULE.bound_variants([word("$x", (True, False))], {"x": ("a",)}), [["$x"]]
+        )
+        eight = tuple("abcdefgh")
+        self.assertEqual(len(MODULE.bound_variants(["$a$b"], {"a": eight, "b": eight})), 64)
+        self.assertIsNone(
+            MODULE.bound_variants(["$a$b"], {"a": tuple("abcde"), "b": tuple("abcdefghijklm")})
+        )
+
+    def test_expansion_risk_and_globs(self) -> None:
+        word = MODULE.ShellWord
+        for value, risk in (
+            ("x", None),
+            ("$x", "split"),
+            (word("$x", (False, True)), "quoted"),
+            (word("$x#", (False, True, False)), "split"),
+            (word("$x!", (False, True, True)), "quoted"),
+        ):
+            with self.subTest(word=value):
+                self.assertEqual(MODULE.expansion_risk(value), risk)
+        for value, keeps in (
+            ("a*", False),
+            (word("", ()), False),
+            (word("+*", (False, False)), True),
+            (word("-*", (False, False)), False),
+            (word("*x*", (True, False, False)), True),
+            (word("*x", (False, False)), False),
+            (word("a$x", (False, False, False)), False),
+        ):
+            with self.subTest(glob=value):
+                self.assertIs(MODULE.glob_keeps_its_prefix(value), keeps)
+
+    def test_expansions_are_inert(self) -> None:
+        word = MODULE.ShellWord
+        for name, args, inert in (
+            ("adb", ["x"], True),
+            ("adb", ["$x"], False),
+            ("git", ["x"], True),
+            ("git", ["+", "$x"], False),
+            ("git", ["--", "$x"], True),
+            ("cp", ["--", "$x"], False),
+            ("git", [word("--", (True, True)), "$x"], True),
+            ("git", [word("$x", (False, True))], False),
+            ("git", [word("a$x", (True, False, True))], True),
+            ("git", [word("a*", (False, False))], True),
+            ("git", [word("$x", (False, False))], False),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIs(MODULE.expansions_are_inert(name, args), inert)
+
+    def test_command_positionals(self) -> None:
+        def parse(args: list[str]) -> tuple[list[str], str | None] | None:
+            return MODULE.command_positionals(
+                args,
+                value_options={"-S", "--suffix"},
+                target_options={"-t", "--target-directory"},
+            )
+
+        for args, parsed in (
+            ([], ([], None)),
+            (["a", "b"], (["a", "b"], None)),
+            (["+x", "a"], (["+x", "a"], None)),
+            (["--", "--", "-x"], (["--", "-x"], None)),
+            (["-t", "d", "a"], (["a"], "d")),
+            (["a", "-t", "d"], (["a"], "d")),
+            (["-t", "--"], ([], "--")),
+            (["-t"], None),
+            (["--target-directory", "d"], ([], "d")),
+            (["--target-directory=d", "a"], (["a"], "d")),
+            (["-t=d"], ([], "d")),
+            (["-tdir", "a"], (["a"], "dir")),
+            (["--target-directoryX", "a"], (["a"], None)),
+            (["-x", "a"], (["a"], None)),
+            (["-", "a"], (["a"], None)),
+            (["-S", "s", "a"], (["a"], None)),
+            (["--suffix", "s", "a"], (["a"], None)),
+            (["-S"], None),
+            (["-Ss", "a"], (["a"], None)),
+            (["--suffix=s", "a"], (["a"], None)),
+            (["-S=1", "a"], (["a"], None)),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(parse(args), parsed)
+        self.assertEqual(MODULE.command_positionals(["-t", "a"]), (["a"], None))
+        self.assertEqual(
+            MODULE.command_positionals(["-t", "a"], value_options={"-t"}), ([], None)
+        )
+        self.assertEqual(
+            MODULE.command_positionals(["-t", "a"], target_options={"-t"}), ([], "a")
+        )
+        protected = MODULE.ShellWord("-td", (False, False, True))
+        (_, target) = MODULE.command_positionals([protected], target_options={"-t"})
+        self.assertEqual(target.protected, (True,))
 
 
 if __name__ == "__main__":

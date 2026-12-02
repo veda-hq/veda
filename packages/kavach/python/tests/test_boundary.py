@@ -5932,6 +5932,7 @@ class GitPushPlacesTest(CompilesCleanly):
             ("[::1]:22", "::1"),
             ("user@Host.:22", "host"),
             ("a:b:c", "a:b:c"),
+            ("a:b:c:d", "a:b:c:d"),
             ("h:22", "h"),
             ("h", "h"),
             ("%6c", None),
@@ -6014,6 +6015,11 @@ class GitPushPlacesTest(CompilesCleanly):
             primary = Path(folder)
             (primary / ".git").mkdir()
             (primary / ".git" / "remotes").write_text("", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+        with tempfile.TemporaryDirectory() as folder:
+            primary = Path(folder)
+            (primary / ".git" / "branches").mkdir(parents=True)
+            (primary / ".git" / "branches" / "origin").write_text("u\n", encoding="utf-8")
             self.assertIs(MODULE.git_legacy_remotes(primary), True)
 
     def test_remote_url_writes(self) -> None:

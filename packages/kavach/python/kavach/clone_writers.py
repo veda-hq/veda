@@ -118,7 +118,7 @@ APPLY = table(
 )
 # `apply`'s options that change which paths a patch writes, passed on to the
 # guard's own `--numstat` read; `-p<n>` and `-C<n>` are read apart.
-APPLY_NUMBERED = re.compile(r"-([pC])[0-9]+")
+APPLY_NUMBERED = re.compile(r"-[pC][0-9]+")
 APPLY_PATH_OPTIONS = {"-R", "--reverse", "--directory", "--include", "--exclude", "--unidiff-zero", "--recount", "--inaccurate-eof", "--allow-empty"}
 CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "--get-color", "--get-colorbool"}
 CONFIG = table(
@@ -580,10 +580,9 @@ def git_apply(args: list[str], cwd: Path, segment: Segment, context: Context) ->
     passed: list[str] = []
     rest: list[str] = []
     for word in args:
-        numbered = APPLY_NUMBERED.fullmatch(word)
-        if numbered is None:
+        if APPLY_NUMBERED.fullmatch(word) is None:
             rest.append(word)
-        elif numbered.group(1) == "p":
+        elif word.startswith("-p"):
             passed.append(word)
     options, before, after = parse_options(rest, APPLY, command)
     reads = {"--check", "--stat", "--numstat", "--summary"}

@@ -5659,5 +5659,232 @@ class GitFileWritersTest(CompilesCleanly):
                 self.assertEqual(MODULE.git_top_relative_outputs(verb, args), outputs)
 
 
+class GitConfigAndDestinationsTest(CompilesCleanly):
+    def test_index_pack(self) -> None:
+        for args, outputs in (
+            (["p.pack"], ["p.pack"]),
+            (["-o", "i.idx", "p.pack"], ["i.idx", "p.pack"]),
+            (["--progress-title", "t", "p"], ["p"]),
+            (["-o"], None),
+            (["-o", "-x"], None),
+            (["--progress-title", "-x"], None),
+            (["--stdin", "-v"], []),
+            (["--keep", "p"], ["p"]),
+            (["--threads=2", "p"], ["p"]),
+            (["--threads", "p"], None),
+            (["--bogus=1"], None),
+            (["a", "b"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_index_pack_outputs(args), outputs)
+
+    def test_inert_keys(self) -> None:
+        for key, inert in (
+            ("user.name", True),
+            ("USER.Name", True),
+            ("user", False),
+            ("user.", False),
+            ("advice", False),
+            ("advice.", False),
+            ("advice.detachedHead", True),
+            ("abc.x", False),
+            ("branch.main.remote", True),
+            ("branch.$x.remote", False),
+            ("branch..remote", False),
+            ("core.editor", False),
+            ("$x.name", False),
+        ):
+            with self.subTest(key=key):
+                self.assertIs(MODULE.git_config_key_is_inert(key), inert)
+
+    def test_config_writes(self) -> None:
+        for args, outputs in (
+            ([], None),
+            (["user.name"], []),
+            (["core.x"], []),
+            (["core.x", "v"], None),
+            (["user.name", "v"], []),
+            (["get", "user.name"], []),
+            (["get", "core.x", "y"], []),
+            (["--get", "core.x", "y"], []),
+            (["-l"], []),
+            (["--list"], []),
+            (["set", "user.name", "x"], []),
+            (["set", "core.x", "y"], None),
+            (["unset", "core.x"], []),
+            (["--unset", "core.x"], []),
+            (["remove-section", "core"], []),
+            (["--rename-section", "a", "b"], None),
+            (["--rename-section", "--unset", "a"], None),
+            (["-e"], None),
+            (["-e", "core.x"], None),
+            (["edit"], None),
+            (["--add", "user.name", "x"], []),
+            (["--bool", "user.name", "x"], []),
+            (["--bool=x", "core.x"], None),
+            (["-", "v"], None),
+            (["--", "user.name", "x"], []),
+            (["user.name", "--", "x"], []),
+            (["--type", "bool", "core.x"], []),
+            (["--type=bool", "core.x"], []),
+            (["--default"], None),
+            (["-f", "f", "core.x", "v"], ["f"]),
+            (["--file", "f", "core.x", "v"], ["f"]),
+            (["--fil=f", "core.x", "v"], ["f"]),
+            (["--fi", "f", "core.x", "v"], None),
+            (["-ffile", "core.x", "v"], ["file"]),
+            (["-fabc", "core.x", "v"], ["abc"]),
+            (["-zzff", "core.x", "v"], ["f"]),
+            (["-f"], None),
+            (["--file"], None),
+            (["-f", "f", "--get", "x"], []),
+            (["-f", "f", "-e"], ["f"]),
+            (["-f", "x", "-a"], None),
+            (["-f", "f", "-t", "bool", "core.x", "v"], ["f"]),
+            (["-tbool", "core.x"], []),
+            (["-t", "bool", "core.x"], []),
+            (["-~", "core.x"], None),
+            (["-z", "--get", "x"], []),
+            (["--global", "--get", "x"], []),
+            (["--gl", "--get", "x"], []),
+            (["--g", "--get", "x"], None),
+            (["--sy", "--get", "x"], []),
+            (["--s", "--get", "x"], None),
+            (["--global", "user.name", "x"], None),
+            (["--system", "user.name", "x"], None),
+            (["-f", "", "core.x", "v"], None),
+            (["-f", "-x", "core.x", "v"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_config_file_outputs(args), outputs)
+
+    def test_config_push_urls(self) -> None:
+        for args, outputs, urls in (
+            (["remote.origin.url", "u"], [], [("remote.origin.url", "u")]),
+            (["remote.origin.url", "u", "v"], [], [("remote.origin.url", "u")]),
+            (["remote.origin.url"], [], []),
+            (["--add", "remote.origin.url"], None, []),
+            (["user.name", "x"], [], []),
+        ):
+            with self.subTest(args=args):
+                seen: list[tuple[str, str]] = []
+                self.assertEqual(MODULE.git_config_file_outputs(args, seen), outputs)
+                self.assertEqual(seen, urls)
+
+    def test_prefixes_and_dash_o(self) -> None:
+        for args, prefixes in (
+            (["--prefix", "p/"], ["p/"]),
+            (["--pre=p/"], ["p/"]),
+            (["--p", "x"], ["x"]),
+            (["--prefix"], None),
+            (["--", "--prefix=x"], ["x"]),
+            (["-a"], []),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_checkout_index_prefixes(args), prefixes)
+        patch = ("--output-directory", "--output")
+        for args, long_options, abbreviated, outputs in (
+            (["-o", "d"], (), "", ["d"]),
+            (["-od"], (), "", ["d"]),
+            (["-o"], (), "", None),
+            (["-o", "-x"], (), "", None),
+            (["x", "-o", "d"], (), "", ["d"]),
+            (["-ko", "d"], (), "", None),
+            (["--output-directory", "d"], patch, "", ["d"]),
+            (["--output=d"], patch, "", ["d"]),
+            (["--output-d=x"], patch, "", None),
+            (["--output-"], patch, "", None),
+            (["--outpu", "x"], patch, "", []),
+            (["-1", "--subject-prefix", "--", "-o", "d"], patch, "", ["d"]),
+            (["--o", "d"], ("--output-directory",), "--output-directory", ["d"]),
+            (["--", "--outp=d"], ("--output-directory",), "--output-directory", ["d"]),
+            (["--", "--outp=d"], ("--output-directory",), "", []),
+        ):
+            with self.subTest(args=args, abbreviated=abbreviated):
+                self.assertEqual(MODULE.git_dash_o_outputs(args, long_options, abbreviated=abbreviated), outputs)
+
+    def test_bundle(self) -> None:
+        for args, outputs in (
+            ([], []),
+            (["verify", "x"], []),
+            (["abc", "f"], []),
+            (["create", "f", "HEAD"], ["f"]),
+            (["create", "-q", "f"], ["f"]),
+            (["create", "--version", "3", "f"], ["f"]),
+            (["create", "--version=3", "f"], ["f"]),
+            (["create", "--bogus", "f"], None),
+            (["create"], None),
+            (["create", "--version"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_bundle_outputs(args), outputs)
+
+    def test_clone_and_init_destinations(self) -> None:
+        for args, outputs in (
+            (["repo"], []),
+            (["repo", "dir"], ["dir"]),
+            (["repo", "dir", "x"], None),
+            (["-q", "repo", "dir"], ["dir"]),
+            (["--", "repo", "dir"], ["dir"]),
+            (["repo", "--", "-dir"], ["-dir"]),
+            (["-", "dir"], ["dir"]),
+            (["--depth", "1", "repo", "d"], ["d"]),
+            (["--depth=1", "repo", "d"], ["d"]),
+            (["--depth"], None),
+            (["--depth", "-1"], None),
+            (["--depth="], None),
+            (["--separate-git-dir", "g", "repo", "d"], ["g", "d"]),
+            (["--shallow-since", "x", "repo", "d"], ["d"]),
+            (["--branch", "b", "r", "d"], ["d"]),
+            (["--bare=x", "r"], None),
+            (["--shared=x", "r", "d"], ["d"]),
+            (["--bogus", "r"], None),
+            (["-b", "main", "r", "d"], ["d"]),
+            (["-bmain", "r", "d"], ["d"]),
+            (["-b"], None),
+            (["-b", "-x"], None),
+            (["-qb", "main", "r", "d"], ["d"]),
+            (["-bx", "r", "d"], ["d"]),
+            (["-z", "r"], None),
+            (["-qz"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_repository_destinations(args, MODULE.GIT_CLONE_OPTIONS, max_operands=2), outputs)
+        for args, outputs in (([], []), (["d"], ["d"]), (["d", "e"], None), (["-b", "main", "d"], ["d"])):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_repository_destinations(args, MODULE.GIT_INIT_OPTIONS, max_operands=1), outputs)
+
+    def test_push_options(self) -> None:
+        self.assertEqual(MODULE.git_negatable("--a", "--b"), {"--a", "--b", "--no-a", "--no-b"})
+        long_flags = MODULE.GIT_PUSH_OPTIONS[2]
+        for name in ("--verify", "--ipv4", "--ipv6", "--thin", "--no-thin"):
+            with self.subTest(name=name):
+                self.assertIn(name, long_flags)
+        for args, read in (
+            (["origin", "main"], (["origin", "main"], [])),
+            (["--", "-x"], (["-x"], [])),
+            (["-"], (["-"], [])),
+            (["--repo", "r"], ([], [("--repo", "r")])),
+            (["--repo=r"], ([], [("--repo", "r")])),
+            (["--repo"], None),
+            (["--no-repo"], ([], [("--repo", "")])),
+            (["--force"], ([], [])),
+            (["--force=x"], None),
+            (["--force-with-lease=x"], ([], [])),
+            (["--bogus"], None),
+            (["-o", "x"], ([], [("-o", "x")])),
+            (["-ox"], ([], [("-o", "x")])),
+            (["-fox"], ([], [("-o", "x")])),
+            (["-fo", "x"], ([], [("-o", "x")])),
+            (["-o"], None),
+            (["-z"], None),
+            (["-f", "origin"], (["origin"], [])),
+            (["origin", "-f", "main"], (["origin", "main"], [])),
+            (["-ox", "--bogus"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_transport_operands(args, MODULE.GIT_PUSH_OPTIONS), read)
+
+
 if __name__ == "__main__":
     unittest.main()

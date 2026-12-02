@@ -2263,6 +2263,8 @@ GIT_INDEX_PACK_ATTACHED = frozenset({
     "--keep", "--strict", "--fsck-objects", "--promisor", "--threads", "--pack_header",
     "--index-version", "--max-input-size", "--object-format",
 })
+# The options that take the next word, and whether git writes to it.
+GIT_INDEX_PACK_VALUES = {"-o": True, "--progress-title": False}
 
 
 def git_index_pack_outputs(args: list[str]) -> list[str] | None:
@@ -2270,16 +2272,15 @@ def git_index_pack_outputs(args: list[str]) -> list[str] | None:
     ``.rev`` and ``.keep`` beside it, and with ``--stdin`` the pack itself."""
     outputs: list[str] = []
     pack: list[str] = []
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
-        if word in {"-o", "--progress-title"}:
-            if index >= len(args) or args[index].startswith("-"):
+    words = iter(args)
+    for word in words:
+        writes = GIT_INDEX_PACK_VALUES.get(word)
+        if writes is not None:
+            value = next(words, None)
+            if value is None or value.startswith("-"):
                 return None
-            if word == "-o":
-                outputs.append(args[index])
-            index += 1
+            if writes:
+                outputs.append(value)
         elif word in GIT_INDEX_PACK_FLAGS:
             continue
         elif word.startswith("-"):
@@ -2318,6 +2319,8 @@ GIT_CONFIG_WRITERS = frozenset({
 GIT_CONFIG_SUBCOMMANDS = frozenset({
     "get", "list", "set", "unset", "rename-section", "remove-section", "edit",
 })
+# The short options that take a value, and whether it is the file written.
+GIT_CONFIG_SHORT_VALUES = {"f": True, "t": False}
 
 
 # Keys `git config` may set in the repository's own config: each names no
@@ -2345,9 +2348,11 @@ GIT_CONFIG_INERT_SUBSECTION_KEYS = {
 def git_config_key_is_inert(key: str) -> bool:
     """Whether ``key`` is one git config may set without making git run a
     program or write elsewhere (GIT_CONFIG_INERT_KEYS, ``advice.*``)."""
-    section, dot, rest = key.partition(".")
-    if not dot or not rest or has_dynamic_markers(key):
+    # A key with no dot or nothing after it has an empty name, which no
+    # inert key and no `advice.*` name is.
+    if has_dynamic_markers(key):
         return False
+    section, _, rest = key.partition(".")
     section = section.lower()
     subsection, dot, name = rest.rpartition(".")
     name = name.lower()
@@ -2393,59 +2398,60 @@ def git_config_file_outputs(
         {"set": "set", "unset": "unset", "remove-section": "unset"}.get(args[0], "other")
         if subcommand else "set"
     )
+    # The words that are not options; after `--`, every word.
     keys: list[str] = []
-    positionals = 0
-    index = 1 if subcommand else 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    if subcommand:
+        next(words)
+    for word in words:
         if word == "--":
-            positionals += len(args) - index
-            keys.extend(args[index:])
-            break
-        if not word.startswith("-") or word == "-":
-            positionals += 1
+            keys.extend(words)
+        elif not shell_option_word(word):
             keys.append(word)
         elif word in GIT_CONFIG_READERS:
             reads = True
         elif word in GIT_CONFIG_WRITERS:
             writes = True
             if word in {"--unset", "--unset-all", "--remove-section"}:
-                action = "unset" if action != "other" else action
+                # Renaming a section or opening an editor stays as it is.
+                if action in {"set", "unset"}:
+                    action = "unset"
             elif word not in {"--add", "--replace-all"}:
                 action = "other"
         elif word.startswith("--"):
             name, has_value, _ = word.partition("=")
-            if len(name) > len("--fi") and "--file".startswith(name):
+            if name.startswith("--fil") and "--file".startswith(name):
                 if has_value:
                     value = shell_option_value(word)
-                elif index < len(args):
-                    value = args[index]
-                    index += 1
                 else:
-                    return None
+                    following = next(words, None)
+                    if following is None:
+                        return None
+                    value = following
                 files.append(value)
-            elif len(name) > len("--g") and "--global".startswith(name):
+            elif name.startswith("--gl") and "--global".startswith(name):
                 elsewhere = True
-            elif len(name) > len("--s") and "--system".startswith(name):
+            elif name.startswith("--sy") and "--system".startswith(name):
                 elsewhere = True
             elif name in GIT_CONFIG_VALUES:
                 if not has_value:
-                    index += 1
+                    next(words, None)
             elif name not in GIT_CONFIG_FLAGS or has_value:
                 unplaced = True
         else:
             letters = word[1:]
             for position, letter in enumerate(letters):
-                if letter in "ft":
-                    if position + 1 < len(letters):
+                takes_file = GIT_CONFIG_SHORT_VALUES.get(letter)
+                if takes_file is not None:
+                    # Its value is the rest of the word, or the next word.
+                    if letters[position + 1 :]:
                         value = shell_slice(word, position + 2)
-                    elif index < len(args):
-                        value = args[index]
-                        index += 1
                     else:
-                        return None
-                    if letter == "f":
+                        following = next(words, None)
+                        if following is None:
+                            return None
+                        value = following
+                    if takes_file:
                         files.append(value)
                     break
                 if letter == "l":
@@ -2460,7 +2466,7 @@ def git_config_file_outputs(
         # writes `git config --comm -- -f <file> core.x y`, where this read
         # stopped at the `--`. git_safety refuses these options too.
         return None
-    if not subcommand and positionals == 1 and not writes:
+    if not subcommand and len(keys) == 1 and not writes:
         reads = True
     if reads and not writes:
         return []
@@ -2469,15 +2475,16 @@ def git_config_file_outputs(
         # for a linked worktree) or `config.worktree`. Unsetting a key or
         # removing a section runs nothing new; setting a value is placed
         # only for a key in GIT_CONFIG_INERT_KEYS.
-        if action == "unset":
-            return []
-        if action == "set" and keys and git_config_key_is_inert(keys[0]):
-            if urls is not None and git_config_names_destination(keys[0]):
-                # The value a push may later go to (`git_remote_url_writes`).
-                if len(keys) < 2:
-                    return None
-                urls.append((keys[0], keys[1]))
-            return []
+        match action:
+            case "unset":
+                return []
+            case "set" if keys and git_config_key_is_inert(keys[0]):
+                if urls is not None and git_config_names_destination(keys[0]):
+                    # The value a push may later go to (`git_remote_url_writes`).
+                    if len(keys) < 2:
+                        return None
+                    urls.append((keys[0], keys[1]))
+                return []
         return None
     if elsewhere or any(not value or value.startswith("-") for value in files):
         return None
@@ -2490,25 +2497,22 @@ def git_checkout_index_prefixes(args: list[str]) -> list[str] | None:
     as `git_dash_o_outputs` is: that only refuses more. A word after
     ``--stage`` is read too, for the same reason."""
     prefixes: list[str] = []
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
-        name, has_value, _ = word.partition("=")
-        if len(name) > len("--") and "--prefix".startswith(name):
-            if has_value:
+    words = iter(args)
+    for word in words:
+        if git_long_prefix(word, "--prefix"):
+            if "=" in word:
                 value = shell_option_value(word)
-            elif index < len(args):
-                value = args[index]
-                index += 1
             else:
-                return None
+                following = next(words, None)
+                if following is None:
+                    return None
+                value = following
             prefixes.append(value)
     return prefixes
 
 
 def git_dash_o_outputs(
-    args: list[str], long_options: tuple[str, ...], *, abbreviated: str = ""
+    args: list[str], long_options: tuple[str, ...], abbreviated: str = ""
 ) -> list[str] | None:
     """``-o <v>``, ``-o<v>`` and each of ``long_options`` with ``=<v>`` or ``<v>``.
 
@@ -2527,39 +2531,37 @@ def git_dash_o_outputs(
     ``--output``, and a missing or option-like value fail closed.
     """
     outputs: list[str] = []
-    index = 0
-    while index < len(args):
-        word = args[index]
+    words = iter(args)
+    for word in words:
         name, has_value, _ = word.partition("=")
         if (
             word == "-o"
             or name in long_options
-            or (abbreviated and len(name) > len("--") and abbreviated.startswith(name))
+            or (abbreviated and git_long_prefix(name, abbreviated))
         ):
-            if has_value and word != "-o":
+            # `-o` itself holds no `=`: its value is the next word.
+            if has_value:
                 value = shell_option_value(word)
             else:
-                index += 1
-                if index >= len(args):
+                following = next(words, None)
+                if following is None:
                     return None
-                value = args[index]
+                value = following
         elif word.startswith("-o"):
             value = shell_slice(word, 2)
         elif word.startswith("-") and not word.startswith("--") and "o" in word:
             return None
         elif (
             "--output-directory" in long_options
-            and len(name) > len("--output")
+            and name.startswith("--output-")
             and "--output-directory".startswith(name)
         ):
             return None
         else:
-            index += 1
             continue
         if not value or value.startswith("-"):
             return None
         outputs.append(value)
-        index += 1
     return outputs
 
 
@@ -2567,21 +2569,20 @@ def git_bundle_outputs(args: list[str]) -> list[str] | None:
     """``git bundle create [options] <file> <rev-list args>``: the first word
     after create's own options is the file. Other bundle verbs read a bundle
     or write into the repository."""
-    if not args or args[0] != "create":
+    if args[:1] != ["create"]:
         return []
     flags = {
         "-q", "--quiet", "--progress", "--no-progress", "--all-progress",
         "--all-progress-implied",
     }
-    index = 1
-    while index < len(args):
-        word = args[index]
-        if word in flags or word.startswith("--version="):
-            index += 1
-        elif word == "--version":
-            index += 2
+    _create, *rest = args
+    words = iter(rest)
+    for word in words:
+        if word == "--version":
+            next(words, None)
         elif word.startswith("-"):
-            return None
+            if word not in flags and not word.startswith("--version="):
+                return None
         else:
             return [word]
     return None
@@ -2625,7 +2626,7 @@ GIT_OPTIONAL_VALUES = {"--shared", "--recurse-submodules", "--recursive"}
 
 
 def git_repository_destinations(
-    args: list[str], table: GitOptionTable, *, max_operands: int
+    args: list[str], table: GitOptionTable, max_operands: int
 ) -> list[str] | None:
     """The directory `git clone <repo> [<dir>]` or `git init [<dir>]` makes,
     and its ``--separate-git-dir``.
@@ -2637,57 +2638,54 @@ def git_repository_destinations(
     short_flags, short_values, long_flags, long_values = table
     outputs: list[str] = []
     operands: list[str] = []
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    for word in words:
         if word == "--":
-            operands.extend(args[index:])
-            break
-        if not word.startswith("-") or word == "-":
+            operands.extend(words)
+        elif not shell_option_word(word):
             operands.append(word)
-            continue
-        if word.startswith("--"):
+        elif word.startswith("--"):
             name, has_value, _ = word.partition("=")
             if name in long_flags:
                 if has_value and name not in GIT_OPTIONAL_VALUES:
                     return None
-                continue
-            if name not in long_values:
+            elif name not in long_values:
                 return None
-            if has_value:
-                value = shell_option_value(word)
-            elif index < len(args):
-                value = args[index]
-                index += 1
             else:
-                return None
-            if not value or value.startswith("-"):
-                return None
-            if name == "--separate-git-dir":
-                outputs.append(value)
-            continue
-        for position, letter in enumerate(word[1:], start=1):
-            if letter in short_flags:
-                continue
-            if letter not in short_values:
-                return None
-            if position + 1 == len(word):
-                if index >= len(args) or args[index].startswith("-"):
+                if has_value:
+                    value = shell_option_value(word)
+                else:
+                    following = next(words, None)
+                    if following is None:
+                        return None
+                    value = following
+                if not value or value.startswith("-"):
                     return None
-                index += 1
-            break
+                if name == "--separate-git-dir":
+                    outputs.append(value)
+        else:
+            for position, letter in enumerate(word[1:], start=1):
+                if letter in short_flags:
+                    continue
+                if letter not in short_values:
+                    return None
+                # Its value is the rest of the word, or the next word.
+                if not word[position + 1 :]:
+                    following = next(words, None)
+                    if following is None or following.startswith("-"):
+                        return None
+                break
     if len(operands) > max_operands:
         return None
-    if len(operands) == max_operands:
-        outputs.append(operands[-1])
+    # The directory is the last operand, when there are as many as can be.
+    outputs.extend(operands[max_operands - 1 :])
     return outputs
 
 
 def git_negatable(*names: str) -> frozenset[str]:
     """Each long option and its ``--no-`` form, as git 2.54's ``-h`` lists
     them (``--[no-]thin``)."""
-    return frozenset(names) | frozenset(f"--no-{name[2:]}" for name in names)
+    return frozenset({*names, *(f"--no-{name[2:]}" for name in names)})
 
 
 # `git push` and `git send-pack` options, from git 2.54's `-h`: (short flags,
@@ -2701,13 +2699,16 @@ GitTransportTable = tuple[str, str, frozenset[str], frozenset[str], frozenset[st
 GIT_PUSH_OPTIONS: GitTransportTable = (
     "vqdnfu46",
     "o",
-    git_negatable(
-        "--verbose", "--quiet", "--all", "--branches", "--mirror", "--delete",
-        "--tags", "--dry-run", "--porcelain", "--force", "--force-if-includes",
-        "--thin", "--set-upstream", "--progress", "--prune", "--follow-tags",
-        "--atomic", "--force-with-lease", "--signed", "--repo", "--push-option",
-        "--recurse-submodules",
-    ) | {"--verify", "--ipv4", "--ipv6"},
+    frozenset({
+        *git_negatable(
+            "--verbose", "--quiet", "--all", "--branches", "--mirror", "--delete",
+            "--tags", "--dry-run", "--porcelain", "--force", "--force-if-includes",
+            "--thin", "--set-upstream", "--progress", "--prune", "--follow-tags",
+            "--atomic", "--force-with-lease", "--signed", "--repo", "--push-option",
+            "--recurse-submodules",
+        ),
+        "--verify", "--ipv4", "--ipv6",
+    }),
     frozenset({"--repo", "--push-option", "--recurse-submodules"}),
     frozenset({"--force-with-lease", "--signed"}),
 )
@@ -2735,46 +2736,43 @@ def git_transport_operands(
     short_flags, short_values, long_flags, long_values, long_optional = table
     operands: list[str] = []
     values: list[tuple[str, str]] = []
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    for word in words:
         if word == "--":
-            operands.extend(args[index:])
-            break
-        if not word.startswith("-") or word == "-":
+            operands.extend(words)
+        elif not shell_option_word(word):
             operands.append(word)
-            continue
-        if word.startswith("--"):
+        elif word.startswith("--"):
             name, has_value, _ = word.partition("=")
             if name in long_values:
                 if has_value:
                     value = shell_option_value(word)
-                elif index < len(args):
-                    value = args[index]
-                    index += 1
                 else:
-                    return None
+                    following = next(words, None)
+                    if following is None:
+                        return None
+                    value = following
                 values.append((name, value))
             elif name in long_optional or (name in long_flags and not has_value):
                 if name == "--no-repo":
                     values.append(("--repo", ""))
             else:
                 return None
-            continue
-        for position, letter in enumerate(word[1:], start=1):
-            if letter in short_flags:
-                continue
-            if letter not in short_values:
-                return None
-            if position + 1 < len(word):
-                values.append((f"-{letter}", shell_slice(word, position + 1)))
-            elif index < len(args):
-                values.append((f"-{letter}", args[index]))
-                index += 1
-            else:
-                return None
-            break
+        else:
+            for position, letter in enumerate(word[1:], start=1):
+                if letter in short_flags:
+                    continue
+                if letter not in short_values:
+                    return None
+                # Its value is the rest of the word, or the next word.
+                if word[position + 1 :]:
+                    values.append((f"-{letter}", shell_slice(word, position + 1)))
+                else:
+                    following = next(words, None)
+                    if following is None:
+                        return None
+                    values.append((f"-{letter}", following))
+                break
     return operands, values
 
 

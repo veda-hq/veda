@@ -5886,5 +5886,181 @@ class GitConfigAndDestinationsTest(CompilesCleanly):
                 self.assertEqual(MODULE.git_transport_operands(args, MODULE.GIT_PUSH_OPTIONS), read)
 
 
+class GitPushPlacesTest(CompilesCleanly):
+    def test_url_local_paths(self) -> None:
+        for url, path in (
+            ("", None),
+            ("x::y", None),
+            ("https://github.com/o/r", ""),
+            ("https://github.com", ""),
+            ("https://github.com?x/y", ""),
+            ("https://evil.com/r", None),
+            ("https://github.com.evil/x", None),
+            ("https://localhost#x/r", None),
+            ("file:///a/b", "/a/b"),
+            ("file://h/a", "/a"),
+            ("file://x", None),
+            ("file:///a%20", None),
+            ("FILE://x", None),
+            ("/a:b", "/a:b"),
+            ("a/b:c", "a/b:c"),
+            (":x", None),
+            ("github.com:o/r", ""),
+            ("git@github.com:o/r", ""),
+            ("evil:o/r", None),
+            ("~/r", None),
+            ("r", "r"),
+            ("../r", "../r"),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(MODULE.git_url_local_path(url), path)
+        ipv6 = ("2001:db8::1",)
+        for url, path in (
+            ("[2001:db8::1]:r", ""),
+            ("user@[2001:db8::1]:r", ""),
+            ("[2001:db8::1", ""),
+            ("a]b@[2001:db8::1]:r", None),
+            ("2001:db8::1:r", None),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(MODULE.git_url_local_path(url, ipv6), path)
+        self.assertIsNone(MODULE.git_url_local_path("https://localhost/r", ("localhost",)))
+
+    def test_url_hosts(self) -> None:
+        for authority, host in (
+            ("[::1]", "::1"),
+            ("[::1]:22", "::1"),
+            ("user@Host.:22", "host"),
+            ("a:b:c", "a:b:c"),
+            ("h:22", "h"),
+            ("h", "h"),
+            ("%6c", None),
+            ("", None),
+        ):
+            with self.subTest(authority=authority):
+                self.assertEqual(MODULE.git_url_host(authority), host)
+        self.assertIs(MODULE.git_host_is_listed("github.com", ["GitHub.com."]), True)
+        self.assertIs(MODULE.git_host_is_listed("localhost", ["localhost"]), False)
+        self.assertIs(MODULE.git_host_is_listed("%", ["%"]), False)
+
+    def test_this_machine(self) -> None:
+        for hostname, authority, local in (
+            ("Box.local.", "localhost", True),
+            ("Box.local.", "x.localhost", True),
+            ("Box.local.", "m.example", False),
+            ("Box.local.", "box", True),
+            ("Box.local.", "box.local", True),
+            ("box", "box.local", True),
+            ("box", "box", True),
+            ("Box.local.", "other", False),
+            ("Box.local.", "127.1", True),
+            ("Box.local.", "0x7f.0.0.1", True),
+            ("Box.local.", "2130706433", True),
+            ("Box.local.", "[::1]", True),
+            ("Box.local.", "::ffff:127.0.0.1", True),
+            ("Box.local.", "0.0.0.0", True),
+            ("Box.local.", "8.8.8.8", False),
+            ("Box.local.", "[2001:db8::1]", False),
+            ("Box.local.", "%6c", True),
+            ("Box.local.", "example.com", False),
+        ):
+            with self.subTest(hostname=hostname, authority=authority):
+                with mock.patch.object(MODULE.socket, "gethostname", return_value=hostname):
+                    self.assertIs(MODULE.git_host_is_this_machine(authority), local)
+
+    def test_push_config(self) -> None:
+        def answer(returncode: int, stdout: str) -> object:
+            return mock.patch.object(
+                MODULE.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=""),
+            )
+
+        for error in (OSError("no git"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+            with self.subTest(error=type(error).__name__):
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=error):
+                    self.assertIsNone(MODULE.git_push_config(Path(".")))
+        for returncode, stdout in (
+            (0, ""), (2, ""), (1, "x\0"), (-1, "remote.o.url\nu\0"), (2, "remote.o.url\nu\0"), (0, "noline\0"),
+        ):
+            with self.subTest(returncode=returncode, stdout=stdout):
+                with answer(returncode, stdout):
+                    self.assertIsNone(MODULE.git_push_config(Path(".")))
+        with answer(1, ""):
+            self.assertEqual(MODULE.git_push_config(Path(".")), ({}, [], []))
+        entries = (
+            "remote.origin.url\nu", "remote.pushdefault\nd", "url.base.insteadof\np",
+            "branch.main.remote\no", "zzz.a.b\nz", "url.x\nv",
+        )
+        with answer(0, "".join(entry + "\0" for entry in entries)):
+            self.assertEqual(
+                MODULE.git_push_config(Path(".")),
+                ({"origin": ["u"]}, [("base", "p"), ("", "v")], ["d", "o", "z"]),
+            )
+
+    def test_legacy_remotes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            primary = Path(folder)
+            (primary / ".git").mkdir()
+            self.assertIs(MODULE.git_legacy_remotes(primary), False)
+            (primary / ".git" / "remotes").mkdir()
+            self.assertIs(MODULE.git_legacy_remotes(primary), False)
+            (primary / ".git" / "branches").mkdir()
+            (primary / ".git" / "branches" / "origin").write_text("u\n", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+            (primary / ".git" / "branches" / "origin").unlink()
+            (primary / ".git" / "remotes" / "origin").write_text("URL: u\n", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+        with tempfile.TemporaryDirectory() as folder:
+            primary = Path(folder)
+            (primary / ".git").mkdir()
+            (primary / ".git" / "remotes").write_text("", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+
+    def test_remote_url_writes(self) -> None:
+        none: tuple[list[str], list[str], list[str]] = ([], [], [])
+        for verb, args, writes in (
+            ("config", ["remote.o.url", "u"], (["u"], [], [])),
+            ("config", ["branch.main.remote", "o"], ([], ["o"], [])),
+            ("config", ["--bogus"], None),
+            ("add", ["remote.o.url", "u"], none),
+            ("fetch", ["origin"], none),
+            ("fetch", ["--set-upstream", "o"], ([], ["o"], [])),
+            ("fetch", ["--set", "o"], ([], ["o"], [])),
+            ("fetch", ["--se", "o"], none),
+            ("fetch", ["--set-upstream", "-v", "o"], None),
+            ("fetch", ["--set-upstream"], none),
+            ("zzz", ["add", "o", "u"], none),
+            ("abc", ["add", "o", "u"], none),
+            ("remote", [], none),
+            ("remote", ["-v"], none),
+            ("remote", ["-v", "add", "o", "u"], (["u"], [], [])),
+            ("remote", ["--verbose", "-v", "add", "o", "u"], (["u"], [], [])),
+            ("remote", ["-x", "add"], None),
+            ("remote", ["rename", "o", "n"], ([], [], ["o"])),
+            ("remote", ["rename", "--progress", "o", "n"], ([], [], ["o"])),
+            ("remote", ["rename", "-x", "o"], None),
+            ("remote", ["show", "o"], none),
+            ("remote", ["add", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "o"], none),
+            ("remote", ["add", "o", "u", "x"], (["u"], [], [])),
+            ("remote", ["add", "-f", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "--mirror=fetch", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "-t", "main", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "--track=main", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "-t=main", "o", "u"], None),
+            ("remote", ["add", "--", "-o", "u"], (["u"], [], [])),
+            ("remote", ["add", "-", "o", "u"], None),
+            ("remote", ["add", "--push", "o", "u"], None),
+            ("remote", ["add", "--delete", "o"], None),
+            ("remote", ["set-url", "o", "u"], (["u"], [], [])),
+            ("remote", ["set-url", "--push", "o", "u"], (["u"], [], [])),
+            ("remote", ["set-url", "--delete", "o", "u"], none),
+            ("remote", ["set-url", "-f", "o", "u"], None),
+            ("remote", ["set-url", "--push=x", "o", "u"], None),
+        ):
+            with self.subTest(verb=verb, args=args):
+                self.assertEqual(MODULE.git_remote_url_writes(verb, args), writes)
+
+
 if __name__ == "__main__":
     unittest.main()

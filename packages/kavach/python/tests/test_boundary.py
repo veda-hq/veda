@@ -6870,5 +6870,136 @@ class TextToolsAndCurlTest(CompilesCleanly):
         self.assertIs(MODULE.printf_is_read_only([]), True)
 
 
+class AwkProgramAndGhTest(CompilesCleanly):
+    def test_awk_programs(self) -> None:
+        for program, read_only in (
+            ("", True),
+            ("NR==1", True),
+            ('"a"', True),
+            ('"a\\"b"', True),
+            ('"a\\\nb"', True),
+            ('"a\nb"', False),
+            ('"a', False),
+            ('"a\\', False),
+            ("# c > x\nNR", True),
+            ("x # c", True),
+            (" \t\rNR", True),
+            ("/a/", True),
+            ("/a\\/b/", True),
+            ("/[/]/", True),
+            ("/[]/]/", True),
+            ("/[/", False),
+            ("/a\nb/", False),
+            ("/a", False),
+            ("a / b / c", True),
+            ("(a) / b", True),
+            ("x[1] / 2", True),
+            ("print /a/", True),
+            ("system(\"ls\")", False),
+            ("systemx", True),
+            ("_x", True),
+            ("x2y", True),
+            ("1.5e3", True),
+            (".5", True),
+            ("a.b", True),
+            ("@load", False),
+            ("`", False),
+            ("\\", False),
+            ("a || b", True),
+            ("a | b", False),
+            ("a|", False),
+            ("print 1 > \"f\"", False),
+            ("print 1 >> \"f\"", False),
+            ("printf \"%s\" > \"f\"", False),
+            ("{print 1} {x > 1}", True),
+            ("print 1; x > 1", True),
+            ("print 1\nx > 1", True),
+            ("x > 1", True),
+            ("x++ / 2", True),
+            ("++x / 2 /", True),
+            ("x-- / 2", True),
+            ("a - -b", True),
+            ("(a)", True),
+            ("((a)", False),
+            ("(a))", False),
+            (")(", False),
+            ("{a}", True),
+            ("{{a}", False),
+            ("{a}}", False),
+            ("}{", False),
+            ("print (1 > 2)", False),
+        ):
+            with self.subTest(program=program):
+                self.assertIs(MODULE.awk_program_is_read_only(program), read_only)
+
+    def test_gh(self) -> None:
+        for args, read_only in (
+            (["--version"], True),
+            (["auth", "status"], True),
+            (["status"], True),
+            (["issue", "view"], True),
+            (["issue", "view", "1"], True),
+            (["issue", "create"], False),
+            (["issue"], False),
+            (["issue", "view", "--web"], False),
+            (["pr", "list", "-w"], False),
+            (["abc", "x"], False),
+            (["api", "x"], True),
+            (["zzz", "x"], False),
+        ):
+            with self.subTest(gh=args):
+                self.assertIs(MODULE.gh_is_read_only(args), read_only)
+        for args, read_only in (
+            (["repos/o/r"], True),
+            ([], False),
+            (["a", "b"], False),
+            (["-H", "x", "repos/o/r"], True),
+            (["-H"], False),
+            (["--header=x", "repos/o/r"], True),
+            (["--bogus=x", "repos/o/r"], False),
+            (["--paginate", "repos/o/r"], True),
+            (["-X", "GET", "repos/o/r"], True),
+            (["-X", "get", "repos/o/r"], True),
+            (["-X", "POST", "repos/o/r"], False),
+            (["-X", "DELETE", "repos/o/r"], False),
+            (["-X"], False),
+            (["--method=GET", "repos/o/r"], True),
+            (["--method=PATCH", "repos/o/r"], False),
+            (["--method", "GET", "repos/o/r"], True),
+            (["-f", "a=1", "repos/o/r"], False),
+            (["-f"], False),
+            (["-x", "repos/o/r"], False),
+            (["graphql", "-f", "query=query"], True),
+            (["graphql", "-F", "query=query", "-F", "n=1"], True),
+            (["graphql", "-f", "query=mutation { x }"], False),
+            (["graphql", "-f", "query={ x }", "-f", "query={ y }"], False),
+            (["graphql", "-f", "n=1"], False),
+        ):
+            with self.subTest(api=args):
+                self.assertIs(MODULE.gh_api_is_read_only(args), read_only)
+
+
+    def test_awk_tokens_after_operands(self) -> None:
+        for program, read_only in (
+            ('"a" / 2', True),
+            ("# c\nsystem", False),
+            ("/a/ / 2", True),
+            ("x |1", False),
+            ("(1", False),
+            ("a|~b", False),
+            ("a||(b)", True),
+            ("a || /)/", True),
+            ("print 1;; x > 1", True),
+            ("a +/)/", True),
+            ("a - /)/", True),
+            ("((a))", True),
+            ("{{a}}", True),
+            ("{print 1} x > 1", True),
+        ):
+            with self.subTest(program=program):
+                self.assertIs(MODULE.awk_program_is_read_only(program), read_only)
+        self.assertIs(MODULE.gh_api_is_read_only(["-f", "query=query x", "graphql"]), True)
+
+
 if __name__ == "__main__":
     unittest.main()

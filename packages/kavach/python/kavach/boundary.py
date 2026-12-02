@@ -4066,7 +4066,7 @@ def adb_is_read_only(args: list[str]) -> bool:
     index = adb_subcommand(args)
     if index is None:
         return False
-    subcommand, rest = args[index], args[index + 1 :]
+    subcommand, *rest = args[index:]
     if subcommand in {"--version", "--help", "help", "version"}:
         return not rest
     if subcommand == "devices":
@@ -4075,11 +4075,26 @@ def adb_is_read_only(args: list[str]) -> bool:
         return not rest
     if subcommand == "logcat":
         return logcat_is_read_only(rest)
-    if subcommand in {"shell", "exec-out"}:
-        while subcommand == "shell" and rest[:1] and rest[0] in {"-n", "-T", "-t", "-x"}:
-            rest = rest[1:]
-        return device_command_is_read_only(" ".join(rest))
+    options = ADB_SHELL_OPTIONS.get(subcommand)
+    if options is not None:
+        return device_command_is_read_only(" ".join(without_leading(rest, options)))
     return False
+
+
+# `adb shell`'s own options before the device command (`exec-out` takes none).
+ADB_SHELL_OPTIONS: dict[str, frozenset[str]] = {
+    "shell": frozenset({"-n", "-T", "-t", "-x"}),
+    "exec-out": frozenset(),
+}
+
+
+def without_leading(words: list[str], options: frozenset[str]) -> list[str]:
+    """``words`` from the first one that is not among ``options``."""
+
+    for position, word in enumerate(words):
+        if word not in options:
+            return words[position:]
+    return []
 
 
 def adb_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
@@ -4094,45 +4109,45 @@ def adb_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
     index = adb_subcommand(args)
     if index is None:
         return None
-    subcommand, rest = args[index], args[index + 1 :]
+    subcommand, *rest = args[index:]
     if subcommand == "pull":
         # Only pull's own options, each with its arity: an unreviewed option
         # that took a value could hide the real destination among the
         # positionals, so it fails closed instead of being skipped.
         positionals: list[str] = []
-        position = 0
-        while position < len(rest):
-            item = rest[position]
+        words = iter(rest)
+        for item in words:
             if item == "-z":
-                if position + 1 >= len(rest):
+                if next(words, None) is None:
                     return None
-                position += 2
-                continue
-            if item in {"-a", "-Z"}:
-                position += 1
-                continue
-            if item.startswith("-"):
-                return None
-            positionals.append(item)
-            position += 1
-        return resolve_mutation_paths(positionals[-1:] if len(positionals) >= 2 else [], cwd)
+            elif item.startswith("-"):
+                if item not in {"-a", "-Z"}:
+                    return None
+            else:
+                positionals.append(item)
+        # The destination is the last of two operands or more.
+        return resolve_mutation_paths(positionals[1:][-1:], cwd)
     if subcommand == "bugreport":
-        if len(rest) > 1 or rest[:1] and rest[0].startswith("-"):
+        if len(rest) > 1 or any(item.startswith("-") for item in rest):
             return None
         return resolve_mutation_paths(rest, cwd)
     if subcommand == "backup":
-        if any(item.startswith("-f") and item != "-f" for item in rest):
+        # `-f<file>` attached is not read.
+        if any(item.startswith("-f") and item[2:] for item in rest):
             return None
-        if "-f" not in rest:
+        words = iter(rest)
+        # The search takes the words up to the first `-f`.
+        if "-f" not in words:
             return []
-        position = rest.index("-f")
-        if position + 1 >= len(rest):
+        file = next(words, None)
+        if file is None:
             return None
-        return resolve_mutation_paths([rest[position + 1]], cwd)
+        return resolve_mutation_paths([file], cwd)
     if subcommand == "keygen":
         if len(rest) != 1:
             return None
-        return resolve_mutation_paths([rest[0], f"{rest[0]}.pub"], cwd)
+        (key,) = rest
+        return resolve_mutation_paths([key, f"{key}.pub"], cwd)
     if subcommand in ADB_DEVICE_SUBCOMMANDS or ADB_WAIT.fullmatch(subcommand):
         return []
     return None
@@ -4141,6 +4156,7 @@ def adb_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
 def segment_is_read_only(words: list[str]) -> bool:
     if not words:
         return True
+    _program, *args = words
     name = os.path.basename(words[0])
     if words[0] != name:
         # A path-qualified executable may be a repository-controlled shim. It
@@ -4153,40 +4169,44 @@ def segment_is_read_only(words: list[str]) -> bool:
     if name in READ_COMMANDS:
         # No option and no operand of these writes, so no expansion can.
         return True
-    if name not in OWN_EXPANSION_RULES and not expansions_are_inert(name, words[1:]):
+    if name not in OWN_EXPANSION_RULES and not expansions_are_inert(name, args):
         return False
     if name in {"awk", "gawk", "mawk", "nawk"}:
-        return awk_is_read_only(words[1:])
+        return awk_is_read_only(args)
     if name == "sort":
-        return sort_is_read_only(words[1:])
+        return sort_is_read_only(args)
     if name == "uniq":
-        return uniq_is_read_only(words[1:])
+        return uniq_is_read_only(args)
     if name == "xargs":
-        return xargs_is_read_only(words[1:])
+        return xargs_is_read_only(args)
     if name == "tee":
-        return tee_is_read_only(words[1:])
+        return tee_is_read_only(args)
     if name == "gh":
-        return gh_is_read_only(words[1:])
+        return gh_is_read_only(args)
     if name == "file":
-        return file_is_read_only(words[1:])
+        return file_is_read_only(args)
     if name == "base64":
-        return base64_is_read_only(words[1:])
+        return base64_is_read_only(args)
     if name == "openssl":
-        return openssl_is_read_only(words[1:])
+        return openssl_is_read_only(args)
     if name == "curl":
-        return curl_is_read_only(words[1:])
+        return curl_is_read_only(args)
     if name == "printf":
-        return printf_is_read_only(words[1:])
+        return printf_is_read_only(args)
     if name == "cd":
-        return (len(words) == 2 and words[1] != "--") or (
-            len(words) == 3 and words[1] == "--"
-        )
+        # One operand, after a `--` or not.
+        match args:
+            case ["--"]:
+                return False
+            case [_] | ["--", _]:
+                return True
+        return False
     if name == "git":
         return git_is_read_only(words)
     if name == "env":
         # Bare `env` prints the environment, as `printenv` does. With any
         # operand it is a wrapper that runs a program, which stays unproven.
-        return len(words) == 1
+        return not args
     if name == "find":
         write_actions = {
             "-delete",
@@ -4199,30 +4219,30 @@ def segment_is_read_only(words: list[str]) -> bool:
             "-fprint0",
             "-fprintf",
         }
-        return not any(word in write_actions for word in words[1:])
+        return not any(word in write_actions for word in args)
     if name == "rg":
         executable_options = {"--pre", "--hostname-bin"}
         return not any(
             word in executable_options
             or any(word.startswith(f"{option}=") for option in executable_options)
-            for word in words[1:]
+            for word in args
         )
     if name == "sed":
-        return sed_is_read_only(words[1:])
+        return sed_is_read_only(args)
     if name == "date":
-        return date_is_read_only(words[1:])
+        return date_is_read_only(args)
     if name in {"node", "nodejs"}:
-        return node_is_read_only(words[1:])
+        return node_is_read_only(args)
     if name == "claude":
-        return claude_is_read_only(words[1:])
+        return claude_is_read_only(args)
     if name == "adb":
-        return adb_is_read_only(words[1:])
+        return adb_is_read_only(args)
     if name in SHELL_INTERPRETERS:
-        return shell_interpreter_is_read_only(words[1:])
+        return shell_interpreter_is_read_only(args)
     if name == "for":
         return for_header_is_read_only(words)
     if name == "read":
-        return read_is_read_only(words[1:])
+        return read_is_read_only(args)
     return False
 
 
@@ -4277,7 +4297,8 @@ def for_header_is_read_only(words: list[str]) -> bool:
         return False
     if len(words) < 2 or not assignable_name(words[1]):
         return False
-    return len(words) == 2 or words[2] == "in"
+    # `for NAME` alone, or `for NAME in ...`.
+    return words[2:3] in ([], ["in"])
 
 
 def read_is_read_only(args: list[str]) -> bool:
@@ -4290,16 +4311,18 @@ def read_is_read_only(args: list[str]) -> bool:
     zsh's `read name?prompt` form is not an identifier, so it stays unproven.
     """
 
-    index = 0
-    while index < len(args) and args[index].startswith("-"):
-        option = args[index]
+    names: list[str] = []
+    words = iter(args)
+    for option in words:
         if option == "--":
-            index += 1
+            break
+        if not option.startswith("-"):
+            names.append(option)
             break
         if re.fullmatch(r"-[rs]+", option) is None:
             return False
-        index += 1
-    return all(assignable_name(name) for name in args[index:])
+    names.extend(words)
+    return all(assignable_name(name) for name in names)
 
 
 def long_option_kinds(word: str, table: dict[str, str]) -> tuple[str, str | None] | None:
@@ -4317,45 +4340,44 @@ def long_option_kinds(word: str, table: dict[str, str]) -> tuple[str, str | None
     exact = table.get(name)
     if "writes" in kinds or not kinds:
         return None
-    if exact is None and len(kinds) > 1:
-        return None
-    kind = exact or next(iter(kinds))
+    if exact is not None:
+        kind = exact
+    else:
+        try:
+            # An abbreviation of options of one kind; of two kinds, unread.
+            (kind,) = kinds
+        except ValueError:
+            return None
     return kind, value if has_value else None
 
 
 def option_words_are_read_only(
     args: list[str],
-    *,
     flags: str,
     values: str,
     writes: str,
     long_options: dict[str, str],
-) -> tuple[list[str], int] | None:
+) -> list[str] | None:
     """Operands of a getopt command when no option it is given writes.
 
     ``flags`` take no value, ``values`` take one (attached or the next word),
     ``writes`` are refused. Long options map to `flag`, `value`, `optional`
-    or `writes`. Returns the operands, and how many came after `--`.
+    or `writes`.
     """
 
     operands: list[str] = []
-    index = 0
-    while index < len(args):
-        item = args[index]
-        index += 1
+    words = iter(args)
+    for item in words:
         if item == "--":
-            return operands + list(args[index:]), len(args) - index
+            return operands + list(words)
         if item.startswith("--"):
             parsed = long_option_kinds(item, long_options)
             if parsed is None:
                 return None
-            kind, value = parsed
-            if kind == "value" and value is None:
-                if index >= len(args):
-                    return None
-                index += 1
-            continue
-        if item.startswith("-") and item != "-":
+            # A value option with its value in the next word.
+            if parsed == ("value", None) and next(words, None) is None:
+                return None
+        elif shell_option_word(item):
             cluster = item[1:]
             for position, flag in enumerate(cluster):
                 if flag in writes:
@@ -4363,19 +4385,19 @@ def option_words_are_read_only(
                 if flag in values:
                     # getopt takes the rest of the word as the value, but a
                     # value that spells a writing option is refused anyway:
-                    # no reading here rests on one getopt's choice.
-                    if any(letter in writes for letter in cluster[position + 1:]):
+                    # no reading here rests on one getopt's choice. The
+                    # letters before this one were flags, so any writing
+                    # letter in the cluster is in the value.
+                    if any(letter in writes for letter in cluster):
                         return None
-                    if position == len(cluster) - 1:
-                        if index >= len(args):
-                            return None
-                        index += 1
+                    if not cluster[position + 1 :] and next(words, None) is None:
+                        return None
                     break
                 if flag not in flags:
                     return None
-            continue
-        operands.append(item)
-    return operands, 0
+        else:
+            operands.append(item)
+    return operands
 
 
 # "writes" refuses the option. `--files0-from` is among them: the operands it
@@ -4423,7 +4445,7 @@ def uniq_is_read_only(args: list[str]) -> bool:
     parsed = option_words_are_read_only(
         args, flags="cdDiuz", values="fsw", writes="", long_options=UNIQ_LONG_OPTIONS,
     )
-    return parsed is not None and len(parsed[0]) <= 1
+    return parsed is not None and len(parsed) <= 1
 
 
 XARGS_LONG_OPTIONS = {

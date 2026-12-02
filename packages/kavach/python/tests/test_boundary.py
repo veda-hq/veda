@@ -6484,5 +6484,189 @@ class SedProgramAndAdbTest(CompilesCleanly):
                 self.assertIs(MODULE.device_command_is_read_only(line), read_only)
 
 
+class DeviceAndSegmentsTest(CompilesCleanly):
+    def test_device_commands(self) -> None:
+        for line, read_only in (
+            ("ps", True),
+            ("pidof x", True),
+            ("pm path a", True),
+            ("pm path a b", True),
+            ("pm path", False),
+            ("pm zz x", False),
+            ("pm list packages", True),
+            ("pm list", False),
+            ("pm list nope", False),
+            ("pm zz packages", False),
+            ("pm abc packages", False),
+            ("abc", False),
+            ("kill", False),
+            ("dumpsys", True),
+            ("logcat -d", True),
+        ):
+            with self.subTest(line=line):
+                self.assertIs(bool(MODULE.device_command_is_read_only(line)), read_only)
+
+    def test_adb_reads(self) -> None:
+        for args, read_only in (
+            (["devices"], True),
+            (["-d", "devices", "-l"], True),
+            (["devices", "-z"], False),
+            (["connect"], False),
+            (["version"], True),
+            (["version", "x"], False),
+            (["get-state"], True),
+            (["wait-for-device"], True),
+            (["logcat", "-d"], True),
+            (["shell", "getprop"], True),
+            (["shell", "-n", "-T", "getprop"], True),
+            (["exec-out", "-n", "getprop"], False),
+            (["exec-out", "getprop"], True),
+            (["shell"], False),
+            (["shell", "-n"], False),
+            (["-x"], False),
+            (["push", "a", "b"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(bool(MODULE.adb_is_read_only(args)), read_only)
+        self.assertEqual(MODULE.without_leading(["-n", "a", "-n"], frozenset({"-n"})), ["a", "-n"])
+        self.assertEqual(MODULE.without_leading(["-n"], frozenset({"-n"})), [])
+
+    def test_adb_host_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder)
+
+            def at(*names: str) -> list[Path]:
+                return [(cwd / name).resolve() for name in names]
+
+            for args, paths in (
+                (["pull", "/sdcard/x"], []),
+                (["pull", "/sdcard/x", "out"], at("out")),
+                (["pull", "a", "b", "c"], at("c")),
+                (["pull", "-a", "/s", "out"], at("out")),
+                (["pull", "-Z", "/s", "out"], at("out")),
+                (["pull", "-z", "brotli", "/s", "out"], at("out")),
+                (["pull", "-z"], None),
+                (["pull", "-q", "/s", "o"], None),
+                (["bugreport"], []),
+                (["bugreport", "r.zip"], at("r.zip")),
+                (["bugreport", "a", "b"], None),
+                (["bugreport", "-x"], None),
+                (["backup"], []),
+                (["backup", "-all"], []),
+                (["backup", "-f", "b.ab"], at("b.ab")),
+                (["backup", "-all", "-f", "b.ab"], at("b.ab")),
+                (["backup", "-f"], None),
+                (["backup", "-fb.ab"], None),
+                (["backup", "-fb"], None),
+                (["abc"], None),
+                (["keygen", "k"], at("k", "k.pub")),
+                (["keygen"], None),
+                (["keygen", "a", "b"], None),
+                (["install", "a.apk"], []),
+                (["wait-for-device"], []),
+                (["emu", "x"], None),
+                (["-x"], None),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(MODULE.adb_mutation_paths(args, cwd), paths)
+
+    def test_segments(self) -> None:
+        for words, read_only in (
+            (["cd", "x"], True),
+            (["cd"], False),
+            (["cd", "--"], False),
+            (["cd", "--", "x"], True),
+            (["cd", "--", "--"], True),
+            (["cd", "x", "y"], False),
+            (["env"], True),
+            (["env", "ls"], False),
+            (["find"], True),
+            (["find", "-name", "x"], True),
+            (["find", ".", "-delete"], False),
+            (["ab", "devices"], False),
+            (["adb", "devices"], True),
+            (["rg", "x"], True),
+            (["rg", "--pre", "x"], False),
+            (["rg", "--pre=x"], False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(bool(MODULE.segment_is_read_only(words)), read_only)
+        keyword = MODULE.ShellWord("for", (False, False, False))
+        for words, read_only in (
+            ([keyword, "x"], True),
+            ([keyword, "x", "in", "a"], True),
+            ([keyword, "x", "y"], False),
+            ([keyword, "PATH", "in"], False),
+            ([keyword], False),
+        ):
+            with self.subTest(header=words[1:]):
+                self.assertIs(MODULE.for_header_is_read_only(words), read_only)
+        for args, read_only in (
+            ([], True),
+            (["x"], True),
+            (["a", "b"], True),
+            (["-r", "x"], True),
+            (["-rs", "x"], True),
+            (["-p", "x"], False),
+            (["--", "-r"], False),
+            (["--", "x"], True),
+            (["x", "-r"], False),
+            (["+x"], False),
+            (["PATH"], False),
+        ):
+            with self.subTest(read=args):
+                self.assertIs(MODULE.read_is_read_only(args), read_only)
+
+    def test_option_words(self) -> None:
+        table = {"verbose": "flag", "version": "flag", "value": "value", "values": "flag", "output": "writes"}
+        for word, parsed in (
+            ("--verbose", ("flag", None)),
+            ("--verbose=x", ("flag", "x")),
+            ("--verbose=", ("flag", "")),
+            ("--ver", ("flag", None)),
+            ("--val", None),
+            ("--value", ("value", None)),
+            ("--values", ("flag", None)),
+            ("--o", None),
+            ("--", None),
+            ("--x", None),
+        ):
+            with self.subTest(word=word):
+                self.assertEqual(MODULE.long_option_kinds(word, table), parsed)
+        long_options = {"value": "value", "verbose": "flag", "opt": "optional", "out": "writes"}
+        for args, read in (
+            ([], []),
+            (["x"], ["x"]),
+            (["--", "-a", "x"], ["-a", "x"]),
+            (["x", "--", "y"], ["x", "y"]),
+            (["--value", "x", "y"], ["y"]),
+            (["--value"], None),
+            (["--value=z", "y"], ["y"]),
+            (["--verbose", "x"], ["x"]),
+            (["--opt", "x"], ["x"]),
+            (["--out"], None),
+            (["--bogus"], None),
+            (["-a", "x"], ["x"]),
+            (["-ab"], []),
+            (["-w"], None),
+            (["-z"], None),
+            (["-v", "x", "y"], ["y"]),
+            (["-vx", "y"], ["y"]),
+            (["-vab", "y"], ["y"]),
+            (["-v"], None),
+            (["-av"], None),
+            (["-av", "x"], []),
+            (["-avw"], None),
+            (["-", "x"], ["-", "x"]),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(
+                    MODULE.option_words_are_read_only(
+                        args, flags="ab", values="v", writes="w", long_options=long_options
+                    ),
+                    read,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

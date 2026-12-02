@@ -1325,7 +1325,9 @@ class Analyzer:
         Past ``--`` both read every word as an operand: ``cp -- -t out
         .git/hooks`` copies into ``.git/hooks``. BSD's ``-S`` takes no value,
         so a ``--`` GNU reads as the suffix ends BSD's options all the same:
-        ``cp -S -- -t out .git/hooks``.
+        ``cp -S -- -t out .git/hooks``. Once BSD's options have ended, its
+        destination is the last word, whatever it starts with:
+        ``install a -x/../.git/hooks``.
 
         BSD's install has options GNU's lacks or reads as flags, such as
         ``-D``, that take a value. When one takes the target option as its
@@ -1377,10 +1379,11 @@ class Analyzer:
         if any(word.dynamic for word in operands):
             return operands
         last = [word for word in operands if not word.text.startswith("-")][-1:]
-        # A `--` GNU took as a value still ends BSD's options (`install -S --`),
-        # and BSD's destination is the last word, whatever it starts with.
-        ended = operands[-1:] if "--" in [word.text for word in operands] else []
-        return plain[-1:] + last + ended if plain else operands
+        # BSD's getopt stops at the first word that is no option, or at a
+        # `--` GNU took as a value (`install -S --`), and BSD's destination is
+        # then the last word, whatever it starts with: `install a -x/../d`.
+        stopped = any(not re.match("-(?!-\\Z).", word.text, re.S) for word in operands[:-1])
+        return plain[-1:] + last + (operands[-1:] if stopped else []) if plain else operands
 
     def skip_wrapper(self, rest: list[Word], assignments: list[str], chdirs: list[Word], drops: list[str]) -> None:
         """Take a wrapper and its own options off the front of ``rest``,

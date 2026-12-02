@@ -1819,6 +1819,40 @@ class WrittenOperands(Direct):
             },
         )
 
+    def test_past_an_operand_bsd_writes_a_last_word_that_starts_with_a_dash(self) -> None:
+        def on(path: str, name: str = "install") -> str:
+            return f"'{name}' on '{path}' can disable the repository hooks." + HOOKS
+
+        self.returns(
+            "refused",
+            {
+                # BSD's getopt stops at a, and the last word is its destination.
+                "install a -x/../.git/hooks": on("-x/../.git/hooks"),
+                "install a b -x/../.git/hooks": on("-x/../.git/hooks"),
+                "install -p a -x/../.git/hooks": on("-x/../.git/hooks"),
+                "install a -x/../.git/config": on("-x/../.git/config"),
+                # GNU reads these last words as -S or -g with a value, and fails
+                # or writes b; BSD writes the last word.
+                "install a -S/../.git/hooks": on("-S/../.git/hooks"),
+                "install a b -S/../.git/hooks": on("-S/../.git/hooks"),
+                "install a -g/../.git/hooks": on("-g/../.git/hooks"),
+                # An upper-case git path has no t or S to send cp or ln down
+                # the target option's branch.
+                "cp a -x/../.GIT/hooks": on("-x/../.GIT/hooks", "cp"),
+                "ln a -x/../.GIT/HOOKS": on("-x/../.GIT/HOOKS", "ln"),
+                # x is -D's value to BSD and an operand to GNU: both fail.
+                "install -D x -x/../.git/hooks": on("-x/../.git/hooks"),
+                # BSD fails on --verbose, and GNU on -x.
+                "install --verbose a -x/../.git/hooks": on("-x/../.git/hooks"),
+                # GNU's target comes first, and BSD fails on -t.
+                "install -t out a -x/../.git/hooks": None,
+                # Only the last word: BSD's destination is -x, GNU's is b.
+                "install .git/config b -x": None,
+                # A word before the last that starts with `-` is a source.
+                "install a -x/../.git/hooks b": None,
+            },
+        )
+
     def test_bsd_install_takes_the_target_option_as_a_value(self) -> None:
         def on(path: str = ".git/hooks") -> str:
             return f"'install' on '{path}' can disable the repository hooks." + HOOKS

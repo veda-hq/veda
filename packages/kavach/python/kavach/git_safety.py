@@ -1312,14 +1312,18 @@ class Analyzer:
         value is no operand: in ``cp -S -t x .git/hooks``, ``-t`` is the
         suffix and ``.git/hooks`` the destination. A reader that stops at the
         first operand, as BSD's does, takes the last word that is no option
-        instead, so that word is judged too: ``cp a -S .git/hooks``."""
+        instead, so that word is judged too: ``cp a -S .git/hooks``.
+
+        BSD has no target directory option: past an operand it reads ``-t``
+        as a file, so with an operand before the target option the last word,
+        BSD's destination, is judged beside it: ``cp a -t out .git/hooks``."""
 
         if name not in TARGET_DIRECTORY_WRITERS:
             return operands
         shorts, longs = TARGET_DIRECTORY_WRITERS[name]
         plain: list[Word] = []
-        rest = iter(operands)
-        for word in rest:
+        rest = enumerate(operands)
+        for index, word in rest:
             option, equals, value = word.text.partition("=")
             named = next((full for full, shortest in longs.items() if option.startswith(shortest) and full.startswith(option)), "")
             # Past a short option that takes a value, the rest of the cluster
@@ -1337,9 +1341,12 @@ class Analyzer:
                 if not word.text.startswith("-"):
                     plain.append(word)
                 continue
-            given = Word(text=value, dynamic=word.dynamic) if attached else next(rest, None)
+            given = Word(text=value, dynamic=word.dynamic) if attached else next(rest, (index, None))[1]
             if target and given:
-                return [given]
+                # BSD's getopt stops at the first word that is no option, a
+                # lone `-` included, and reads every word after it as a file.
+                operand = any(not re.match("-.", earlier.text, re.S) for earlier in operands[:index])
+                return [given, *operands[-1:]] if operand else [given]
         if any(word.dynamic for word in operands):
             return operands
         last = [word for word in operands if not word.text.startswith("-")][-1:]

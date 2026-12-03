@@ -7729,5 +7729,213 @@ class InlineProgramsReviewedLinesAndInstallOptionsTest(CompilesCleanly):
                 self.assertIs(MODULE.install_long_options_are_unambiguous(args), unambiguous)
 
 
+class MutationPathOperandsTest(CompilesCleanly):
+    """`metadata_mutation_paths` past its value options, and
+    `mutation_path_operands`: each command's operands, its git branch, and
+    its signature's defaults (with `mutation_directories`')."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    def relative(self, paths: list[Path] | None) -> list[str] | None:
+        if paths is None:
+            return None
+        return [path.relative_to(self.root).as_posix() for path in paths]
+
+    def repository(self, name: str) -> Path:
+        folder = self.root / name
+        folder.mkdir()
+        git(folder, "init", "-q")
+        git(folder, "config", "user.email", "guard@example.invalid")
+        git(folder, "config", "user.name", "Guard Test")
+        git(folder, "config", "commit.gpgsign", "false")
+        (folder / "tracked.txt").write_text("base\n", encoding="utf-8")
+        git(folder, "add", "tracked.txt")
+        git(folder, "commit", "-qm", "base")
+        git(folder, "branch", "-M", "main")
+        git(folder, "remote", "add", "origin", "https://github.com/o/r")
+        return folder
+
+    def test_metadata_operands(self) -> None:
+        for line, expected in (
+            # A value option's value: the next word, or attached.
+            ("chmod --reference r f", ["f"]),
+            ("chmod --reference=r f", ["f"]),
+            ("chown --from a u f", ["f"]),
+            ("chown --from=a u f", ["f"]),
+            # A value option with no next word, at each place.
+            ("chmod --reference", None),
+            ("chmod -R --reference", None),
+            ("chmod --reference r", []),
+            ("chmod -R --reference r", []),
+            ("chown --from", None),
+            ("chown -R -R --from", None),
+            ("chown -R -R --from a u f", ["f"]),
+            # Long and short flags, before and after `--`.
+            ("chown --quiet u f", ["f"]),
+            ("chown --quiet --verbose u f", ["f"]),
+            ("chmod u+x --quiet", ["--quiet"]),
+            ("chown u --x f", None),
+            ("chown -- u --x", ["--x"]),
+            ("chown -- u -R", ["-R"]),
+            ("chown -R u f", ["f"]),
+            ("chown -Rv u f", ["f"]),
+            ("chown u - f", None),
+            ("chown -zR u f", None),
+            ("chown -Rz u f", None),
+        ):
+            with self.subTest(line=line):
+                name, *args = line.split()
+                self.assertEqual(
+                    self.relative(MODULE.metadata_mutation_paths(name, args, self.root)),
+                    expected,
+                )
+
+    def test_command_operands(self) -> None:
+        for line, expected in (
+            # A path-qualified reviewed command may be a shim.
+            ("/bin/cat f", None),
+            ("x/cat f", None),
+            ("x/pnpm f", None),
+            ("cat f", []),
+            ("x/touch f", ["f"]),
+            ("/bin/touch f", ["f"]),
+            ("python3 -c x", None),
+            ("node x.js", None),
+            ("touch git", ["git"]),
+            ("printf -v x y", None),
+            ("printf x", []),
+            ("cd x", []),
+            ("pushd x", []),
+            ("aa f", None),
+            ("sed -i s/a/b/ f", ["f"]),
+            ("adb push a /sdcard/x", []),
+            ("find f -delete", ["f"]),
+            ("truncate -s 0 f", ["f"]),
+            ("tee f", ["f"]),
+            ("dd of=f", ["f"]),
+            ("chmod u+x f", ["f"]),
+            # install's long options, and its directory mode, are its own.
+            ("ln --bogus a b", ["b", "a"]),
+            ("cp --bogus a b", ["b"]),
+            ("install --bogus a b", None),
+            ("ln -d a b", ["b", "a"]),
+            ("cp -d a b", ["b"]),
+            ("install -d a b", ["a", "b"]),
+            ("cp a b c", ["c"]),
+            ("cp a b", ["b"]),
+            ("cp a", []),
+            ("cp -S", None),
+            ("cp a $X", None),
+            ("ln a $X", None),
+            ("ln -s a b", ["b", "b/a", "a"]),
+            # Only mv takes a target folder.
+            ("mv -t d a", ["a", "d"]),
+            ("touch -t 202001010000 f", ["f"]),
+            ("mkdir -t d a", ["d", "a"]),
+            ("mv -S", None),
+            ("pnpm exec touch f", ["f"]),
+            ("make f", []),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    self.relative(MODULE.mutation_path_operands(line.split(), self.root)),
+                    expected,
+                )
+
+    def test_git_operands(self) -> None:
+        main = self.repository("main")
+        git(main, "worktree", "add", "-qb", "side", str(self.root / "linked"))
+        legacy = self.repository("legacy")
+        (legacy / ".git" / "remotes").mkdir()
+        (legacy / ".git" / "remotes" / "x").write_text(
+            "URL: https://github.com/o/r\n", encoding="utf-8"
+        )
+        for where, line, expected in (
+            ("main", "git", None),
+            ("main", "git -C .", None),
+            ("main", "git --bogus status", None),
+            ("main", "git -C $X status", None),
+            ("main", "git frobnicate", None),
+            ("main", "git status", []),
+            ("main", "git grep -Oless x", None),
+            ("main", "git -C . grep -Oless x", None),
+            ("main", "git worktree add ../w2", ["w2"]),
+            ("main", "git write-tree", []),
+            # Verbs that sort either side of `worktree` and `checkout-index`.
+            ("main", "git write-tree add x", []),
+            ("main", "git archive -o a.tar HEAD", ["main/a.tar"]),
+            ("main", "git checkout-index --prefix=out/ -a", ["main/out"]),
+            ("main", "git -C . checkout-index --prefix=out/ -a", ["main/out"]),
+            ("main", "git push origin", []),
+            ("main", "git -C . push ../x", None),
+            ("main", "git remote rename origin o2", []),
+            # Legacy remotes refuse a rename, not every remote write.
+            ("legacy", "git remote add o https://github.com/o/r", []),
+            ("legacy", "git remote rename origin o2", None),
+            # A path is read from the top: the linked worktree's own `.git`
+            # is not the main checkout's.
+            ("linked", "git remote add o .git", None),
+            ("main", "git remote add o .git", []),
+            ("linked", "git config branch.main.remote ./.git", None),
+            ("main", "git config branch.main.remote ./.git", []),
+            ("linked", "git config branch.main.remote origin", []),
+            ("linked", "git config branch.main.remote o2", []),
+            ("linked", "git fetch --set-upstream ./.git", None),
+            ("linked", "git fetch --set-upstream origin", []),
+            ("linked", "git fetch --set-upstream o2", None),
+            ("main", "git difftool", None),
+            ("main", "git submodule foreach true", None),
+            ("main", "git -C . submodule foreach true", None),
+            ("main", "git submodule status", []),
+            ("main", "git tag foreach", []),
+            ("main", "git add foreach", []),
+            ("main", "git fast-export --outp", None),
+            ("main", "git fast-export --output=$X --export-marks=m", None),
+            ("main", "git fast-export --export-marks=$X", None),
+            ("main", "git fast-export --export-marks=m", ["main/m"]),
+            ("main", "git -C . fast-export --export-marks=m", ["main/m"]),
+            ("linked", "git fast-export --export-marks=m", ["linked/m"]),
+            ("main", "git log --output=o", ["main/o"]),
+            ("main", "git -C . format-patch -o p", ["main/p"]),
+        ):
+            with self.subTest(where=where, line=line):
+                self.assertEqual(
+                    self.relative(
+                        MODULE.mutation_path_operands(line.split(), self.root / where)
+                    ),
+                    expected,
+                )
+
+    def test_signature_defaults(self) -> None:
+        # Everything after `cwd` is keyword-only.
+        with self.assertRaises(TypeError):
+            MODULE.mutation_path_operands(["touch", "f"], self.root, False)
+        with self.assertRaises(TypeError):
+            MODULE.mutation_directories("touch f", self.root, 0)
+        # A package script of `bun run` is read unless lookups changed.
+        (self.root / "package.json").write_text(
+            '{"scripts": {"build": "true"}}', encoding="utf-8"
+        )
+        self.assertEqual(MODULE.mutation_path_operands(["bun", "run", "build"], self.root), [])
+        # Each runner reads its program a line deeper; the ninth is refused.
+        for runners, expected, directories in (
+            (8, ["f"], [".", "f"]),
+            (9, None, None),
+        ):
+            words = ["pnpm", "exec"] * runners + ["touch", "f"]
+            with self.subTest(runners=runners):
+                self.assertEqual(
+                    self.relative(MODULE.mutation_path_operands(words, self.root)), expected
+                )
+                self.assertEqual(
+                    self.relative(MODULE.mutation_directories(" ".join(words), self.root)),
+                    directories,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

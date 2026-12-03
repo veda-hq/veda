@@ -6671,41 +6671,39 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
         return RunnerProgram(index, cwd, bins, fetched=True, packaged=packaged)
     if name == "mise":
         _subcommands, _modes, flags, values = RUNNER_SHELL_MODES["mise"]
-        folder, index = cwd, 0
-        while index < len(args) and args[index].startswith("-"):
-            option, attached, value = args[index].partition("=")
+        folder, words = cwd, iter(args)
+        for word in words:
+            if not word.startswith("-"):
+                break
+            option, attached, value = word.partition("=")
             if option in values:
                 if not attached:
-                    value = args[index + 1] if index + 1 < len(args) else ""
+                    value = next(words, "")
                 if option in {"-C", "--cd"}:
                     place = resolve_shell_path(value, folder)
                     if place is None:
                         return None
                     folder = place
-                index += 1 if attached else 2
-            elif option in flags:
-                index += 1
-            else:
+            elif option not in flags:
                 return None
-        if index >= len(args) or args[index] not in {"exec", "x"}:
+        else:
             return False
-        rest = args[index + 1 :]
+        if word not in {"exec", "x"}:
+            return False
+        rest = list(words)
         before = rest[: rest.index("--")] if "--" in rest else rest
-        at = 0
-        while at < len(before):
-            option, attached, value = before[at].partition("=")
+        tools = iter(before)
+        for word in tools:
+            option, attached, value = word.partition("=")
             if option in MISE_EXEC_VALUES:
                 if not attached:
-                    value = before[at + 1] if at + 1 < len(before) else ""
+                    value = next(tools, "")
                 if option in {"-C", "--cd"}:
                     place = resolve_shell_path(value, folder)
                     if place is None:
                         return None
                     folder = place
-                at += 1 if attached else 2
-            elif option in MISE_EXEC_FLAGS or re.fullmatch(r"-v+", option):
-                at += 1
-            else:
+            elif not (option in MISE_EXEC_FLAGS or re.fullmatch(r"-v+", option)):
                 # A tool argument (`node@24`, `npm:cowsay`) puts that tool's
                 # bins ahead of `PATH` (`mise exec node@24.21.0 -- which
                 # node` printed mise's node), so the program's name, or a
@@ -6714,8 +6712,10 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
                 return None
         if "--" not in rest:
             return False
-        start = index + 1 + rest.index("--") + 1
-        return RunnerProgram(start, folder, ()) if start < len(args) else False
+        # The program is the first word after `--`: as many words from the
+        # end as follow the `--`.
+        after = rest[rest.index("--") + 1 :]
+        return RunnerProgram(len(args) - len(after), folder, ()) if after else False
     return False
 
 
@@ -6745,7 +6745,7 @@ def runner_program_targets(
     found = runner_program(name, args, cwd)
     if found is None:
         return None
-    if found is False:
+    if not found:
         return []
     word = args[found.index]
     base = os.path.basename(word)
@@ -6788,22 +6788,20 @@ def shell_reads_program_text(args: list[str]) -> bool:
     `--rcfile <f>`) skips it, so `bash -o posix -c …` is read to its `-c`;
     an option this reader does not know cannot hide one, since the `-c`
     after it is still read."""
-    index = 0
-    while index < len(args):
-        item = args[index]
-        index += 1
+    words = iter(args)
+    for item in words:
         if item == "--":
-            return index >= len(args)
+            return next(words, None) is None
         if item in {"--version", "--help"}:
             continue
         if item in SHELL_VALUE_OPTIONS:
-            index += 1
+            next(words, None)
             continue
         if item.startswith(("-", "+")):
             if re.fullmatch(r"[-+][A-Za-z]*[cs][A-Za-z]*", item):
                 return True
             if re.fullmatch(r"[-+][A-Za-z]*[oO]", item):
-                index += 1
+                next(words, None)
             continue
         return False
     return not args or not all(item in {"--version", "--help"} for item in args)
@@ -6817,13 +6815,12 @@ SHELL_VALUE_OPTIONS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-fil
 def nested_shell_program(args: list[str]) -> str | None:
     """Return a shell interpreter's ``-c`` program, or fail closed."""
 
-    for index, item in enumerate(args):
+    words = iter(args)
+    for item in words:
         if item == "--":
             return None
         if item == "-c" or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", item):
-            if index + 1 >= len(args):
-                return None
-            return args[index + 1]
+            return next(words, None)
         if not item.startswith(("-", "+")):
             # Executing a script delegates mutation semantics to file content
             # that is outside this command parser's proof boundary.

@@ -7437,5 +7437,232 @@ class OptionWordsAndLinksTest(CompilesCleanly):
             self.assertIs(MODULE.bun_run_is_package_script(["bun", "run", "s"], folder), True)
 
 
+class MiseProgramsAndShellProgramTextTest(CompilesCleanly):
+    """`runner_program`'s npx tail and mise branch, `runner_program_targets`,
+    `shell_reads_program_text`, `nested_shell_program`, and the start of
+    `has_inline_interpreter_program`'s python branch."""
+
+    def test_npx_options_end(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            cwd = Path(raw).resolve()
+            for name, args, expected in (
+                ("npx", ["--bogus", "x"], None),
+                ("npx", [], False),
+                ("npx", ["-y"], False),
+                # `-p` with no value moves past the end.
+                ("npx", ["-p"], False),
+                ("npm", ["exec", "-p"], False),
+                ("npx", ["--", "x"], 1),
+                ("npx", ["-y", "x"], 1),
+            ):
+                with self.subTest(name=name, args=args):
+                    found = MODULE.runner_program(name, args, cwd)
+                    if isinstance(expected, int) and not isinstance(expected, bool):
+                        self.assertEqual(found.index, expected)
+                    else:
+                        self.assertIs(found, expected)
+            bins = tuple(place / "node_modules" / ".bin" for place in (cwd, *cwd.parents))
+            for args, expected in (
+                (["x"], MODULE.RunnerProgram(0, cwd, bins, fetched=True)),
+                (["-p", "pkg", "x"], MODULE.RunnerProgram(2, cwd, (), fetched=True, packaged=True)),
+                (["--ws", "x"], MODULE.RunnerProgram(1, cwd, (), fetched=True)),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(MODULE.runner_program("npx", args, cwd), expected)
+
+    def test_mise_program(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            cwd = Path(raw).resolve()
+            (cwd / "sub").mkdir()
+            (cwd / "other").mkdir()
+            sub, other = cwd / "sub", cwd / "other"
+            for name, args, expected in (
+                # Names no branch reads, below and above `mise`.
+                ("bun", ["exec", "--", "x"], False),
+                ("zzz", ["exec", "--", "x"], False),
+                ("mise", [], False),
+                ("mise", ["-q"], False),
+                ("mise", ["-j"], False),
+                ("mise", ["", "exec", "--", "x"], False),
+                ("mise", ["run", "--", "x"], False),
+                ("mise", ["exec", "--", "x"], (2, cwd)),
+                ("mise", ["x", "--", "x"], (2, cwd)),
+                ("mise", ["exec", "--", "x", "y"], (2, cwd)),
+                ("mise", ["-q", "exec", "--", "x"], (3, cwd)),
+                ("mise", ["-j", "2", "exec", "--", "x"], (4, cwd)),
+                ("mise", ["-j=2", "exec", "--", "x"], (3, cwd)),
+                ("mise", ["-C", "sub", "exec", "--", "x"], (4, sub)),
+                ("mise", ["-C=sub", "exec", "--", "x"], (3, sub)),
+                ("mise", ["--cd", "sub", "exec", "--", "x"], (4, sub)),
+                ("mise", ["-q", "-C", "sub", "exec", "--", "x"], (5, sub)),
+                ("mise", ["-C", "sub", "-C", "../other", "exec", "--", "x"], (6, other)),
+                ("mise", ["-C", "", "exec", "--", "x"], None),
+                ("mise", ["-C", "-", "exec", "--", "x"], None),
+                ("mise", ["-C"], None),
+                ("mise", ["--bogus", "exec", "--", "x"], None),
+                ("mise", ["-", "exec", "--", "x"], None),
+                # `-j` takes `exec`, so `--` is read as an option.
+                ("mise", ["-j", "exec", "--", "x"], None),
+                # `exec`'s own options, before `--`.
+                ("mise", ["exec"], False),
+                ("mise", ["exec", "--"], False),
+                ("mise", ["exec", "-q", "--"], False),
+                ("mise", ["exec", "-q"], False),
+                ("mise", ["exec", "-q", "--", "x", "y"], (3, cwd)),
+                ("mise", ["exec", "-q", "-v", "--", "x", "y", "z"], (4, cwd)),
+                ("mise", ["-q", "exec", "-q", "--", "x", "y", "z"], (4, cwd)),
+                ("mise", ["exec", "-vv", "--", "x"], (3, cwd)),
+                ("mise", ["exec", "--quiet", "-vvv", "--", "x", "y"], (4, cwd)),
+                ("mise", ["exec", "-c", "cmd", "--", "x"], (4, cwd)),
+                ("mise", ["exec", "-j", "2", "--", "x"], (4, cwd)),
+                ("mise", ["exec", "-j=2", "--", "x"], (3, cwd)),
+                ("mise", ["exec", "-C", "sub", "--", "x"], (4, sub)),
+                ("mise", ["exec", "-C=sub", "--", "x"], (3, sub)),
+                ("mise", ["exec", "--cd", "sub", "--", "x"], (4, sub)),
+                ("mise", ["exec", "-q", "-C", "sub", "--", "x"], (5, sub)),
+                ("mise", ["exec", "-C", "sub", "-C", "../other", "--", "x"], (6, other)),
+                ("mise", ["-C", "sub", "exec", "-C", "../other", "--", "x"], (6, other)),
+                ("mise", ["exec", "-C", "--", "x"], None),
+                ("mise", ["exec", "-C", "", "--", "x"], None),
+                ("mise", ["exec", "-C"], None),
+                ("mise", ["exec", "node@24", "--", "x"], None),
+                ("mise", ["exec", "--bogus", "--", "x"], None),
+                ("mise", ["exec", "-x", "--", "x"], None),
+                ("mise", ["exec", "-q", "node@24", "--", "x"], None),
+                ("mise", ["exec", "-vx", "--", "x"], None),
+                ("mise", ["exec", "-q", "node@24"], None),
+            ):
+                with self.subTest(name=name, args=args):
+                    found = MODULE.runner_program(name, args, cwd)
+                    if isinstance(expected, tuple):
+                        self.assertEqual(
+                            (type(found.index), found.index, found.folder, found.bins),
+                            (int, *expected, ()),
+                        )
+                        self.assertEqual((found.also, found.fetched, found.packaged), (None, False, False))
+                    else:
+                        self.assertIs(found, expected)
+
+    def test_runner_program_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            cwd = Path(raw).resolve()
+            (cwd / "other").mkdir()
+            other = cwd / "other"
+            targets = MODULE.runner_program_targets
+            # Every caller names the options; the first three may be named too.
+            self.assertEqual(
+                targets(name="mise", args=["exec", "--", "touch", "a"], cwd=cwd), [cwd / "a"]
+            )
+            (cwd / "node_modules" / ".bin").mkdir(parents=True)
+            (cwd / "node_modules" / ".bin" / "tool").write_text("")
+            for name, args, expected in (
+                # A shell, an interpreter, or an installed bin.
+                ("npx", ["sh", "run.sh"], []),
+                ("npx", ["node", "run.js"], []),
+                ("npx", ["tool", "a"], []),
+                ("npx", ["./tool", "a"], None),
+                ("npx", ["other", "a"], None),
+                ("npx", ["-p", "pkg", "sh", "run.sh"], None),
+                ("yarn", ["x"], []),
+                ("mise", ["exec"], []),
+                ("npx", ["--bogus", "x"], None),
+                ("mise", ["exec", "node@24", "--", "touch", "a"], None),
+                ("mise", ["-C", "other", "exec", "--", "touch", "a", "b/c"], [other, other / "a", other / "b/c"]),
+                ("mise", ["-C", "other", "exec", "-q", "--", "touch", "a"], [other, other / "a"]),
+                ("mise", ["-C", "other", "exec", "-q", "-q", "--", "touch", "a"], [other, other / "a"]),
+                ("mise", ["-C", "other", "exec", "--", "touch@1", "a"], [other, other / "a"]),
+            ):
+                with self.subTest(name=name, args=args):
+                    self.assertEqual(targets(name, args, cwd), expected)
+            # Each runner level counts one deeper, from 0 when not given.
+            def read(chain: list[str], **depth: int) -> set[Path] | None:
+                found = targets("mise", chain, cwd, **depth)
+                return None if found is None else set(found)
+
+            for levels, expected in ((8, {other / "a"}), (9, None)):
+                chain = ["exec", "--", *["mise", "exec", "--"] * (levels - 1), "touch", "other/a"]
+                with self.subTest(levels=levels):
+                    self.assertEqual(read(chain), expected)
+                    for depth in range(9):
+                        expected_at = None if depth + levels > 8 else {other / "a"}
+                        self.assertEqual(read(chain, nested_depth=depth), expected_at)
+
+    def test_shell_reads_program_text(self) -> None:
+        for args, expected in (
+            ([], True),
+            (["--"], True),
+            (["--", "s.sh"], False),
+            (["-x", "--"], True),
+            (["-x", "--", "s.sh"], False),
+            # Words sorting below `--`.
+            (["+x", "-c", "x"], True),
+            (["-", "-c", "x"], True),
+            (["--version"], False),
+            (["--help", "--version"], False),
+            (["--help", "s.sh"], False),
+            (["--version", "-c", "x"], True),
+            (["-o", "posix", "-c", "x"], True),
+            (["-o", "posix", "s.sh"], False),
+            (["-O", "extglob", "s.sh"], False),
+            (["--rcfile", "f", "s.sh"], False),
+            (["-o", "-c"], True),
+            (["-o"], True),
+            (["-xo", "f"], True),
+            (["-xo", "f", "s.sh"], False),
+            (["+O", "f", "s.sh"], False),
+            (["-eO", "f", "s.sh"], False),
+            (["-x", "f"], False),
+            (["-x", "s.sh"], False),
+            (["+x", "s.sh"], False),
+            (["-x"], True),
+            (["-s"], True),
+            (["-ec", "x"], True),
+            (["+c"], True),
+            (["s.sh"], False),
+            (["s.sh", "-c", "x"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.shell_reads_program_text(args), expected)
+
+    def test_nested_shell_program(self) -> None:
+        for args, expected in (
+            ([], None),
+            (["-x"], None),
+            (["-c"], None),
+            (["-x", "-c"], None),
+            (["-c", "p"], "p"),
+            (["-c", "p", "q"], "p"),
+            (["-x", "-c", "p", "q"], "p"),
+            (["-xc", "p"], "p"),
+            (["-cx", "p"], "p"),
+            # Words sorting below `--` and `-c`, and above.
+            (["+x", "-c", "p"], "p"),
+            (["-", "-c", "p"], "p"),
+            (["!", "-c", "p"], None),
+            (["--", "-c", "p"], None),
+            (["-a", "p"], None),
+            (["-x", "p"], None),
+            (["-d", "-c", "p"], "p"),
+            (["+c", "p"], None),
+            (["--c", "p"], None),
+            (["s.sh", "-c", "p"], None),
+            (["s.sh"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.nested_shell_program(args), expected)
+
+    def test_python_inline_program_starts(self) -> None:
+        for args, expected in (
+            ([], False),
+            (["-c", "x"], True),
+            (["-b"], False),
+            (["-b", "-c", "x"], True),
+            (["x", "-c"], False),
+            (["-W", "x", "-c", "y"], True),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.has_inline_interpreter_program("python3", args), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

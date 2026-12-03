@@ -7189,5 +7189,253 @@ class ShellBindingsAndPositionalsTest(CompilesCleanly):
         self.assertEqual(target.protected, (True,))
 
 
+class OptionWordsAndLinksTest(CompilesCleanly):
+    """`option_words`, `link_location`, `abbreviates`, `link_modes`,
+    `link_sources`, `relinked_locations`, `goes_through` and
+    `bun_run_is_package_script`, called directly."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.cwd = Path(temporary.name).resolve()
+
+    def test_option_words(self) -> None:
+        for args, parsed in (
+            ([], (set(), [])),
+            (["x", "-a"], ({"a"}, [])),
+            (["-a", "--"], ({"a"}, [])),
+            (["-a", "-b"], ({"a", "b"}, [])),
+            (["-ab"], ({"a", "b"}, [])),
+            # `--` ends the options; `+` and `-` are no options.
+            (["--", "-x"], (set(), [])),
+            (["+", "-x"], ({"x"}, [])),
+            (["+x", "-y"], ({"y"}, [])),
+            (["-", "-x"], ({"x"}, [])),
+            # A long value option takes the next word unless `=` gives it.
+            (["--suffix", "-x"], (set(), ["--suffix"])),
+            (["--suffix"], (set(), ["--suffix"])),
+            (["--suffix", "v", "-x"], ({"x"}, ["--suffix"])),
+            (["--suffix=s", "-x"], ({"x"}, ["--suffix"])),
+            (["--other", "-x"], ({"x"}, ["--other"])),
+            (["--other=a=b", "-x"], ({"x"}, ["--other"])),
+            (["--=a", "-x"], ({"x"}, ["--"])),
+            # A short value option takes the rest of its word, or the next.
+            (["-S"], ({"S"}, [])),
+            (["-S", "-x"], ({"S"}, [])),
+            (["-S", "v", "-x"], ({"S", "x"}, [])),
+            (["-Sbak", "-x"], ({"S", "x"}, [])),
+            (["-Sv", "-x"], ({"S", "x"}, [])),
+            (["-aS", "-x"], ({"a", "S"}, [])),
+            (["-aSv", "-x"], ({"a", "S", "x"}, [])),
+            (["-abS", "-x"], ({"a", "b", "S"}, [])),
+            (["-abSv", "-x"], ({"a", "b", "S", "x"}, [])),
+            (["-abcS", "-x"], ({"a", "b", "c", "S"}, [])),
+            (["-t", "-x", "y"], ({"t"}, [])),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.option_words(args, MODULE.LINK_VALUE_OPTIONS), parsed)
+
+    def test_link_location(self) -> None:
+        cwd = self.cwd
+        for raw, place in (
+            ("x", cwd / "x"),
+            ("a/b", cwd / "a" / "b"),
+            ("a/../b", cwd / "b"),
+            ("/x", Path("/x").resolve()),
+            (".", MODULE.NOT_AN_ENTRY),
+            ("..", MODULE.NOT_AN_ENTRY),
+            ("a/..", MODULE.NOT_AN_ENTRY),
+            ("/", MODULE.NOT_AN_ENTRY),
+            ("", MODULE.NOT_AN_ENTRY),
+            ("x~", None),
+            ("$x", None),
+            ("a*", None),
+            ("-/x", None),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(MODULE.link_location(raw, cwd), place)
+
+    def test_abbreviates(self) -> None:
+        for longs, named in (
+            ([], False),
+            (["--"], False),
+            (["--s"], True),
+            (["--sy"], True),
+            (["--symbolic"], True),
+            (["--x"], False),
+            (["--x", "--sym"], True),
+        ):
+            with self.subTest(longs=longs):
+                self.assertIs(MODULE.abbreviates(longs, "--symbolic"), named)
+
+    def test_link_modes(self) -> None:
+        for name, args, modes in (
+            ("ln", [], {"hard"}),
+            ("ln", ["-s"], {"symbolic"}),
+            ("ln", ["-l"], {"hard"}),
+            ("ln", ["--rel"], {"hard", "relative"}),
+            ("ln", ["-r", "--sym"], {"symbolic", "relative"}),
+            ("cp", [], set()),
+            ("cp", ["-r"], set()),
+            ("cp", ["-s"], {"symbolic"}),
+            ("cp", ["-l"], {"hard"}),
+            ("cp", ["--link", "--symbolic-link"], {"hard", "symbolic"}),
+            ("mv", ["-s"], set()),
+            ("lz", ["-s"], set()),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(MODULE.link_modes(name, args), modes)
+
+    def test_link_sources(self) -> None:
+        cwd = self.cwd
+        for positionals, target, modes, sources in (
+            # The last operand is the link, unless `-t` names its folder.
+            (["a", "b", "c"], None, {"hard"}, [cwd / "a", cwd / "b"]),
+            (["a", "b"], None, {"hard"}, [cwd / "a"]),
+            (["a"], None, {"hard"}, [cwd / "a"]),
+            (["a", "b"], "d", {"hard"}, [cwd / "a", cwd / "b"]),
+            (["a", "b", "c"], "d", {"hard"}, [cwd / "a", cwd / "b", cwd / "c"]),
+            ([], None, {"hard"}, []),
+            (["a"], None, set(), []),
+            # A symbolic link's operand reads from where the link lands.
+            (
+                ["a", "b", "d"],
+                None,
+                {"symbolic"},
+                [cwd / "d" / "a", cwd / "a", cwd / "d" / "b", cwd / "b"],
+            ),
+            (["a", "d"], None, {"symbolic"}, [cwd / "d" / "a", cwd / "a"]),
+            (["a"], None, {"symbolic"}, [cwd / "a"]),
+            (["a"], ".", {"symbolic"}, [cwd / "a"]),
+            (["a"], "sub/d", {"symbolic"}, [cwd / "sub" / "d" / "a", cwd / "sub" / "a"]),
+            (["a", "b"], "sub/d", {"symbolic"}, [
+                cwd / "sub" / "d" / "a", cwd / "sub" / "a", cwd / "sub" / "d" / "b", cwd / "sub" / "b",
+            ]),
+            (["a"], "-", {"symbolic"}, None),
+            (["a", "-"], None, {"symbolic"}, None),
+            (["a", "x~"], None, {"symbolic"}, None),
+            (["$a", "d"], None, {"hard"}, None),
+            ([""], None, {"hard"}, None),
+            (["a", "d"], None, {"hard", "symbolic"}, [cwd / "a", cwd / "d" / "a"]),
+        ):
+            with self.subTest(positionals=positionals, target=target, modes=modes):
+                self.assertEqual(MODULE.link_sources(positionals, target, cwd, modes), sources)
+
+    def test_relinked_locations(self) -> None:
+        cwd = self.cwd
+        (cwd / "f").write_text("x", encoding="utf-8")
+        (cwd / "dir").mkdir()
+        (cwd / "link").symlink_to("f")
+        for words, locations in (
+            (["rm", "a"], []),
+            # `ln` always counts: the last operand, and each name in it.
+            (["ln", "a"], [cwd / "a"]),
+            (["ln", "a", "b"], [cwd / "b", cwd / "b" / "a"]),
+            (["/bin/ln", "a", "b"], [cwd / "b", cwd / "b" / "a"]),
+            (["ln", "a", "b", "c"], [cwd / "c", cwd / "c" / "a", cwd / "c" / "b"]),
+            (["ln", "-t", "d", "a"], [cwd / "d" / "a"]),
+            (["ln", "-t", "d", "a", "b"], [cwd / "d" / "a", cwd / "d" / "b"]),
+            (["ln", "-s", ".."], []),
+            (["ln", "x", "."], [cwd / "x"]),
+            (["ln", "-t"], None),
+            (["ln", "a", "x~"], None),
+            # `cp` counts when it links, copies a tree or keeps links.
+            (["cp", "f", "g"], []),
+            (["cp", "-R", "f", "g"], [cwd / "g", cwd / "g" / "f"]),
+            (["cp", "-l", "f", "g"], [cwd / "g", cwd / "g" / "f"]),
+            (["cp", "--rec", "f", "g"], [cwd / "g", cwd / "g" / "f"]),
+            (["cp", "--x", "f", "g"], []),
+            # `mv` and `cp` count when a source is a symlink or a folder.
+            (["mv", "f", "g"], []),
+            (["mv", "-d", "f", "g"], []),
+            (["mv", "-R", "f", "g"], []),
+            (["mv", "--rec", "f", "g"], []),
+            (["mv", "/", "g"], []),
+            (["mv", "a", "g"], []),
+            (["mv", "dir", "g"], [cwd / "g", cwd / "g" / "dir"]),
+            (["mv", "link", "g"], [cwd / "g", cwd / "g" / "link"]),
+            (["cp", "link", "g"], [cwd / "g", cwd / "g" / "link"]),
+            (["mv", "f", "dir", "g"], [cwd / "g", cwd / "g" / "f", cwd / "g" / "dir"]),
+            (["mv", "x~", "g"], None),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.relinked_locations(words, cwd), locations)
+
+    def test_goes_through(self) -> None:
+        cwd = self.cwd
+        for words, relinked, through in (
+            (["touch", "a/x"], [cwd / "a"], True),
+            (["touch", "a"], [cwd / "a"], True),
+            (["touch", "b/x"], [cwd / "a"], False),
+            (["touch", "x/../a/y"], [cwd / "a"], True),
+            (["touch", ""], [cwd / "a"], False),
+            (["touch"], [cwd / "a"], False),
+            # The program's own name is no path.
+            (["a", "x"], [cwd / "a"], False),
+            # An option's value after `=`, only for a word that starts `-`.
+            (["touch", "--o=a/x"], [cwd / "a"], True),
+            (["touch", "k=a/x"], [cwd / "a"], False),
+            (["touch", "--o=a=b/x"], [cwd / "a"], False),
+            (["touch", "--o=a=b/x"], [cwd / "a=b"], True),
+            # A root is never an entry.
+            (["touch", "/"], [Path("/")], False),
+            (["touch", "/abs/x"], [Path("/abs")], True),
+            (["touch", "$x/a"], [cwd / "a"], False),
+        ):
+            with self.subTest(words=words, relinked=relinked):
+                self.assertIs(MODULE.goes_through(words, cwd, relinked), through)
+
+    def test_bun_run_is_package_script(self) -> None:
+        cwd = self.cwd
+        names = ("s", "+x", "-x", ".x", "a/b", "a\\b", "-")
+        scripts = {name: "true" for name in names}
+        scripts["k"] = 1
+        (cwd / "package.json").write_text(json.dumps({"scripts": scripts}), encoding="utf-8")
+        for words, script in (
+            (["bun", "run", "s"], True),
+            (["bun", "run", "s", "x"], True),
+            (["bun", "run", "+x"], True),
+            (["bun", "run"], False),
+            (["bun"], False),
+            (["bun", "a", "s"], False),
+            (["bun", "x", "s"], False),
+            (["npm", "run", "s"], False),
+            (["bun", "run", "-"], False),
+            (["bun", "run", "-x"], False),
+            (["bun", "run", ".x"], False),
+            (["bun", "run", "a/b"], False),
+            (["bun", "run", "a\\b"], False),
+            (["bun", "run", "k"], False),
+            (["bun", "run", "missing"], False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(MODULE.bun_run_is_package_script(words, cwd), script)
+
+    def test_bun_run_reads_only_a_plain_manifest(self) -> None:
+        manifest = json.dumps({"scripts": {"s": "true"}})
+        for name, write in (
+            ("missing", lambda folder: None),
+            ("bytes", lambda folder: (folder / "package.json").write_bytes(b'{"\xff": 1}')),
+            ("json", lambda folder: (folder / "package.json").write_text("{", encoding="utf-8")),
+            ("list", lambda folder: (folder / "package.json").write_text("[]", encoding="utf-8")),
+            (
+                "symlink",
+                lambda folder: (
+                    (folder / "real.json").write_text(manifest, encoding="utf-8"),
+                    (folder / "package.json").symlink_to("real.json"),
+                ),
+            ),
+        ):
+            with self.subTest(manifest=name), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary).resolve()
+                write(folder)
+                self.assertIs(MODULE.bun_run_is_package_script(["bun", "run", "s"], folder), False)
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary).resolve()
+            (folder / "package.json").write_text(manifest, encoding="utf-8")
+            self.assertIs(MODULE.bun_run_is_package_script(["bun", "run", "s"], folder), True)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -318,5 +318,173 @@ class CheckoutAndSwitchTest(CompilesCleanly):
                 )
 
 
+FROZEN = ("--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile")
+
+
+class WritersAndInstallsTest(CompilesCleanly):
+    def handle(self, handler: Callable[..., None], *args: str, answer: Answer = lambda git: done() if git[0] == "diff" else done(0, "c1"), alone: bool = True) -> list[tuple[str, ...]]:
+        self.calls.clear()
+        handler(list(args), ROOT, segment("git", alone=alone), self.context(answer))
+        return [git for _cwd, git in self.calls]
+
+    def test_switch(self) -> None:
+        for args, part in ((("a", "--", "b"), "in this shape"), (("a", "b"), "in this shape"), ((), "with no branch")):
+            with self.subTest(args=args):
+                self.refuses(lambda: self.handle(clone_writers.git_switch, *args), part)
+        self.assertEqual(self.handle(clone_writers.git_switch, "-c", "x"), [])
+        self.assertIn("HEAD^{commit}", [git[-1] for git in self.handle(clone_writers.git_switch, "-c", "x", "-f")])
+        self.assertIn("main^{commit}", [git[-1] for git in self.handle(clone_writers.git_switch, "main")])
+
+    def test_mv_and_reset(self) -> None:
+        for args in (("-n", "a", ".claude"), ("--dry-run", "a", ".claude")):
+            with self.subTest(args=args):
+                self.assertEqual(self.handle(clone_writers.git_mv, *args), [])
+        self.refuses(lambda: self.handle(clone_writers.git_mv, "a", ".claude"), "reaches")
+        for args, part in (
+            (("--hard",), "rewrites the work tree"),
+            (("--ha",), "rewrites the work tree"),
+            (("--h",), "is not an option"),
+            (("-q", "--merge"), "rewrites the work tree"),
+        ):
+            with self.subTest(args=args):
+                self.refuses(lambda: self.handle(clone_writers.git_reset, *args), part)
+        for args in (("--soft",), ("--",), ()):
+            with self.subTest(args=args):
+                self.assertEqual(self.handle(clone_writers.git_reset, *args), [])
+
+    def test_config(self) -> None:
+        for args in (("get", "user.name"), ("list",), ("user.name",), ("--list",), ("--get", "x"), ("--get", "x", "y")):
+            with self.subTest(args=args):
+                self.assertEqual(self.handle(clone_writers.git_config, *args), [])
+        for args, part in (
+            (("get", "--bogus"), "is not an option"),
+            (("user.name", "x"), "sets a value"),
+            ((), "sets a value"),
+            (("--", "user.name"), "sets a value"),
+            (("a", "--", "b"), "sets a value"),
+        ):
+            with self.subTest(args=args):
+                self.refuses(lambda: self.handle(clone_writers.git_config, *args), part)
+
+    def test_apply(self) -> None:
+        def answer(code: int, out: str) -> Answer:
+            return lambda _git: done(code, out)
+
+        clean = answer(0, "1\t1\ta.txt\0")
+        apply = clone_writers.git_apply
+        self.assertIn("-p1", self.handle(apply, "-p1", "x.patch", answer=clean)[0])
+        self.assertNotIn("-C1", self.handle(apply, "-C1", "x.patch", answer=clean)[0])
+        self.assertEqual(self.handle(apply, "ab1", answer=clean)[0][-1], str(ROOT / "ab1"))
+        passed = self.handle(apply, "-R", "--directory=d", "--whitespace=fix", "x", answer=clean)[0]
+        self.assertIn("-R", passed)
+        self.assertIn("--directory=d", passed)
+        self.assertNotIn("--whitespace=fix", passed)
+        for args in (("--check", "x"), ("--cached", "x")):
+            with self.subTest(args=args):
+                self.assertEqual(self.handle(apply, *args, answer=clean), [])
+        self.assertEqual(len(self.handle(apply, "--cached", "--index", "x", answer=clean)), 1)
+        for args, git, part in (
+            (("-px1", "a"), clean, "is not an option"),
+            (("-p", "a"), clean, "is not an option"),
+            (("x", "a~"), clean, "names `a~`, which this guard cannot resolve"),
+            ((), clean, "reading a patch from its input"),
+            (("-",), clean, "reading a patch from its input"),
+            (("x",), answer(1, ""), "could not read the patch's paths"),
+            (("x",), answer(-1, ""), "could not read the patch's paths"),
+            (("x",), answer(0, "1\t1\t.claude/x\0"), f"would write .claude/x, which reaches {ROOT / '.claude'}, the guard's settings;"),
+        ):
+            with self.subTest(args=args, git=git):
+                self.refuses(lambda: self.handle(apply, *args, answer=git), part)
+        self.refuses(lambda: self.handle(apply, "x", answer=clean, alone=False), "a command of its own")
+
+    def test_numstat_paths(self) -> None:
+        for output, paths in (
+            ("1\t1\ta.txt\0" "0\t0\t\0old.txt\0new.txt\0" "-\t-\tbin\0", ["a.txt", "old.txt", "new.txt", "bin"]),
+            ("\0" "1\t1\tb\0", ["b"]),
+            ("1\t1\tc\td\0", ["c\td"]),
+            ("0\t0\t\0old", ["old"]),
+            ("0\t0\t\0a\0b\0" "1\t1\tc\0", ["a", "b", "c"]),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(clone_writers.numstat_paths(output), paths)
+        for output in ("garbage\0", "a\tb\0"):
+            with self.subTest(output=output):
+                self.refuses(lambda: clone_writers.numstat_paths(output), "a record this guard cannot read")
+
+    def test_worktree_checkout(self) -> None:
+        checkout = clone_writers.worktree_checkout
+        for args in (("--", "x"), ("-b", "x", "main"), (), ("--merge", "main"), ("--conflict=diff3", "main"), ("main",)):
+            with self.subTest(args=args):
+                self.handle(checkout, *args)
+        self.assertIn("HEAD^{commit}", [git[-1] for git in self.handle(checkout, "-f")])
+        self.handle(checkout, "x", answer=lambda _git: done(1, ""))
+        for args, git, part in (
+            (("--", ".claude"), done(0, "c1"), "reaches"),
+            (("-p",), done(0, "c1"), "reaches"),
+            (("a", "b"), done(0, "c1"), "may name paths"),
+            ((".claude",), done(1, ""), "reaches"),
+        ):
+            with self.subTest(args=args):
+                self.refuses(lambda: self.handle(checkout, *args, answer=lambda _git: git), part)
+
+    def test_is_commit(self) -> None:
+        for code, out, found in ((0, "c", True), (1, "c", False), (-1, "c", False), (0, "", False), (0, " \n", False)):
+            with self.subTest(code=code, out=out):
+                context = self.context(lambda _git: done(code, out))
+                self.assertIs(clone_writers.is_commit("main", ROOT, context), found)
+        clone_writers.is_commit("-", ROOT, self.context())
+        self.assertEqual(self.calls[-1][1][-1], "@{-1}^{commit}")
+
+    def test_other_programs_in_a_worktree(self) -> None:
+        context = self.context()
+        for program in ("env", "ls"):
+            with self.subTest(program=program):
+                self.assertIsNone(
+                    clone_writers.judge_named_segment(segment(program, "checkout", "--", ".claude"), context)
+                )
+
+    def test_package_managers(self) -> None:
+        context = self.context()
+        for words in (
+            ("yarn", "test"),
+            ("npm",),
+            ("npm", "test"),
+            ("bun", "test"),
+            ("pnpm",),
+            ("pnpm", "-r"),
+            ("pnpm", "-C"),
+            ("pnpm", "test"),
+            ("pnpm", "-C", "dir", "test"),
+            ("pnpm", "--dir=x", "test"),
+            ("pnpm", "--reporter=x", "test"),
+            ("pnpm", "-r", "--if-present", "test"),
+            ("pnpm", "install", *FROZEN),
+            ("pnpm", "i", *reversed(FROZEN)),
+            ("pnpm", "install", *FROZEN, "--offline", "--prefer-offline", "--silent", "-s"),
+        ):
+            with self.subTest(words=words):
+                self.assertIsNone(clone_writers.judge_segment(segment(*words), context))
+        for words, part in (
+            (("yarn",), "`yarn` installs packages"),
+            (("npx", "x"), "installs and runs packages"),
+            (("npm", "install"), "`npm install`"),
+            (("yarn", "add", "x"), "`yarn add`"),
+            (("pnpm", "--bogus", "test"), "`pnpm --bogus` before"),
+            (("pnpm", "-r", "install", *FROZEN), "`pnpm install` can rewrite"),
+            (("pnpm", "-C", "d", "install", *FROZEN), "`pnpm install` can rewrite"),
+            (("pnpm", "install", *FROZEN[:2]), "can rewrite"),
+            (("pnpm", "install", *FROZEN, "--force"), "can rewrite"),
+            (("pnpm", "install", *FROZEN, "-s", "-s"), "can rewrite"),
+            (("pnpm", "install", FROZEN[0], *FROZEN), "can rewrite"),
+            (("pnpm", "add", "x"), "`pnpm add` can rewrite"),
+        ):
+            with self.subTest(words=words):
+                self.refuses(lambda: clone_writers.judge_segment(segment(*words), context), part)
+        self.refuses(
+            lambda: clone_writers.judge_segment(segment("pnpm", "install", *FROZEN, alone=False), context),
+            "a command of its own",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

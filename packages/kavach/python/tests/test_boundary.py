@@ -7111,6 +7111,420 @@ class TextToolsAndCurlTest(CompilesCleanly):
         self.assertIs(MODULE.printf_is_read_only([]), True)
 
 
+class RunnersAndPnpmSelectorsTest(CompilesCleanly):
+    """`pnpm exec`'s program, pnpm's selected folder and its workspace,
+    pariksha's reading checks, the generic operand reader, and the runners'
+    shell modes and interpreter words."""
+
+    @staticmethod
+    def write(path: Path, text: str | bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(text, bytes):
+            path.write_bytes(text)
+        else:
+            path.write_text(text, encoding="utf-8")
+
+    def package(self, folder: Path, name: object) -> None:
+        self.write(folder / "package.json", json.dumps({"name": name}))
+
+    def test_pnpm_exec_program_index(self) -> None:
+        for name, args, index in (
+            ("pnpm", ["exec", "x"], 1),
+            ("pnpm", ["exec", "--", "x"], 2),
+            # Names sorting below and above `pnpm`.
+            ("npx", ["exec", "x"], None),
+            ("yarn", ["exec", "x"], None),
+            ("pnpm", ["run", "x"], None),
+            ("pnpm", ["exec"], None),
+            ("pnpm", ["exec", "--"], None),
+            # A first word sorting below `--` is the program.
+            ("pnpm", ["exec", "!x", "y"], 1),
+            ("pnpm", ["exec", "-x"], None),
+            ("pnpm", ["exec", "--", "-x"], None),
+            ("pnpm", ["exec", "a=b"], None),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(MODULE.pnpm_exec_program_index(name, args), index)
+
+    def test_pnpm_slot_is_unplaced(self) -> None:
+        for verb, words, unplaced in (
+            ("exec", [], False),
+            ("exec", ["x", "-w"], False),
+            ("exec", ["--", "-w"], False),
+            ("exec", ["-w"], True),
+            # Words sorting below `--` that are no `--`.
+            ("exec", ["-"], True),
+            ("exec", ["-!"], True),
+            # A value at the end, spaced or attached.
+            ("exec", ["--reporter"], False),
+            ("exec", ["--reporter", "-w"], False),
+            ("exec", ["--reporter", "-w", "-w"], True),
+            ("exec", ["--reporter=silent", "-w"], True),
+            ("exec", ["--reporter=silent", "x"], False),
+            ("exec", ["-y", "-w"], True),
+            ("exec", ["-y", "x"], False),
+            ("exec", ["-y=1"], True),
+            # Only `--color` takes an attached value among the flags.
+            ("exec", ["--color"], False),
+            ("exec", ["--color=always"], False),
+            ("exec", ["--color=always", "-w"], True),
+            ("exec", ["--a=1"], True),
+            ("exec", ["--z=1"], True),
+            ("exec", ["--stream=1"], True),
+            ("run", ["--if-present"], False),
+            ("run", ["--if-present", "-w"], True),
+            ("pack", ["x"], True),
+            ("pack", ["--"], True),
+            ("pack", ["--pack-destination", "out"], False),
+            ("pack", ["--pack-destination", "out", "-w"], True),
+            ("pack", ["--out=x.tgz"], False),
+            ("pack", ["--dry-run=1"], True),
+        ):
+            with self.subTest(verb=verb, words=words):
+                self.assertEqual(MODULE.pnpm_slot_is_unplaced(verb, words), unplaced)
+
+    def test_workspace_packages(self) -> None:
+        def found(yaml: str | bytes | None, packages: dict[str, object], dirs: tuple[str, ...] = ()):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if yaml is not None:
+                    self.write(root / "pnpm-workspace.yaml", yaml)
+                for folder, name in packages.items():
+                    if isinstance(name, str) and name.startswith("raw:"):
+                        self.write(root / folder / "package.json", name[4:])
+                    else:
+                        self.package(root / folder, name)
+                for folder in dirs:
+                    (root / folder).mkdir(parents=True)
+                result = MODULE.workspace_packages(root)
+                if result is None:
+                    return None
+                return [(folder.relative_to(root).as_posix(), name) for folder, name in result]
+
+        for yaml, packages, dirs, expected in (
+            (None, {}, (), None),
+            (b"packages:\n  - \xff\n", {}, (), None),
+            # Items before the list are no packages.
+            ("  - x\npackages:\n  - a\n", {"x": "x", "a": "a"}, (), [("a", "a")]),
+            ("packages:\n  - a-b # note\n", {"a-b": "ab"}, (), [("a-b", "ab")]),
+            ("packages:\n  - 'a'\n  - \"b\"\n", {"a": "a", "b": "b"}, (), [("a", "a"), ("b", "b")]),
+            # A top-level key ends the list; a blank or an indented line does not.
+            ("packages:\n  - a\nother:\n  - b\n", {"a": "a", "b": "b"}, (), [("a", "a")]),
+            ("packages:\n  - a\n\n  - b\n", {"a": "a", "b": "b"}, (), [("a", "a"), ("b", "b")]),
+            ("packages:\n  - a\n  # c\n  - b\n", {"a": "a", "b": "b"}, (), [("a", "a"), ("b", "b")]),
+            ("packages:\n  - a\n# c\n  - b\n", {"a": "a", "b": "b"}, (), [("a", "a"), ("b", "b")]),
+            # Patterns this reading does not follow.
+            ("packages:\n  - '!a'\n", {"a": "a"}, (), None),
+            ("packages:\n  - x/y*/z\n", {}, (), None),
+            ("packages:\n  - x*/y/z\n", {}, (), None),
+            ("packages:\n  - ../x\n", {}, (), None),
+            ("packages:\n  - a/b*\n", {}, (), None),
+            # `*` lists the folder; a name sorting below `*` is a folder.
+            ("packages:\n  - a/b/*\n", {"a/b/c": "c", "a/d": "d"}, ("a/b/e",), [("a/b/c", "c")]),
+            ("packages:\n  - '%p'\n", {"other": "o"}, (), []),
+            ("packages:\n  - missing/*\n  - b\n", {"b": "b"}, (), [("b", "b")]),
+            ("packages:\n  - a\n  - b\n  - c\n  - d\n", {"a": "raw:[]", "b": "raw:{", "c": None, "d": "d"}, (), [("d", "d")]),
+        ):
+            with self.subTest(yaml=yaml):
+                self.assertEqual(found(yaml, packages, dirs), expected)
+
+    def test_pnpm_folder_unplaced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub").mkdir()
+            for args, unplaced in (
+                ([], False),
+                (["--dir"], False),
+                (["pack"], False),
+                (["pack", "x", "--dir", "a"], True),
+                (["exec", "--dir", "a"], False),
+                (["run", "--dir", "a"], False),
+                (["-r", "pack", "--dir", "a"], True),
+                (["--color", "pack", "-C", "x"], True),
+                (["--reporter=x", "pack", "--dir=a"], True),
+                (["--reporter", "silent", "pack", "--dir", "a"], True),
+                (["--reporter", "pack", "--dir", "a"], False),
+                (["--dir", "missing", "pack"], True),
+                (["--dir", "sub", "exec", "-w"], True),
+                (["--dir", "sub", "exec", "x"], False),
+                (["--dir", "sub", "pack"], False),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(MODULE.pnpm_folder_unplaced(args, root), unplaced)
+
+    def test_pnpm_selected_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "sub").mkdir()
+            self.package(root / "pkg", "pkg")
+            self.write(root / "pnpm-workspace.yaml", "packages:\n  - packages/*\n")
+            for folder, name in (
+                ("server", "@app/server"), ("web", "web"), ("space", "a b"), ("deep", "@s/a/b"),
+                ("bare", "@foo"), ("empty", "@e/"), ("twin1", "twin"), ("twin2", "twin"),
+            ):
+                self.package(root / "packages" / folder, name)
+            sub, pkg = root / "sub", root / "pkg"
+            web, server = root / "packages/web", root / "packages/server"
+            unplaced = MODULE.PNPM_UNPLACED
+            brace = MODULE.ShellWord("{./a", (True, False, False, False))
+            for args, expected in (
+                ([], None),
+                (["exec", "x"], None),
+                (["--dir", "sub", "exec", "x"], (sub, 2)),
+                (["--dir=sub", "exec", "x"], (sub, 1)),
+                (["-C", "sub", "run", "s"], (sub, 2)),
+                (["--dir", "sub", "pack"], (sub, 2)),
+                (["--dir", "{./sub}", "exec", "x"], (sub, 2)),
+                (["--dir", "sub", "exec", "--reporter", "silent", "x"], (sub, 2)),
+                (["--dir", "sub", "exec", "--", "-w"], (sub, 2)),
+                (["--dir", "sub", "exec", "-w"], unplaced),
+                (["--dir=sub", "exec", "-w"], unplaced),
+                # No subcommand, no value, a second selector, another option.
+                (["-C"], None),
+                (["--dir"], None),
+                (["--dir", "sub"], None),
+                (["--dir", "sub", "build"], None),
+                (["--dir=", "sub", "exec"], None),
+                (["--dir", "", "exec"], None),
+                (["--dir", "sub", "--dir", "sub", "exec"], None),
+                (["--dir", "sub", "-F", "web", "exec"], None),
+                (["--dir", "sub", "-r", "exec"], None),
+                (["-r", "--dir", "sub", "exec"], None),
+                (["-Csub", "exec"], None),
+                (["--dirx=sub", "exec"], None),
+                (["-C=sub", "exec"], None),
+                (["--dir", "missing", "exec"], None),
+                (["--dir", "$x", "exec"], None),
+                (["--dir", "{./su*}", "exec"], None),
+                (["--dir", brace, "exec", "x"], None),
+                # `--filter` by path needs a package there.
+                (["--filter", "./pkg", "exec", "x"], (pkg, 2)),
+                (["--filter={./pkg}", "exec", "x"], (pkg, 1)),
+                (["--filter", "./pkg", "run", "s"], (pkg, 2)),
+                (["--filter=./pkg", "exec", "-w"], unplaced),
+                (["-F", "./sub", "exec", "x"], None),
+                (["--filter", "./pkg", "pack"], None),
+                (["-F", "./pkg", "pack"], None),
+                # `--filter` by one package's name, with or without its scope.
+                (["--filter", "web", "exec", "x"], (web, 2)),
+                (["-F", "web", "run", "s"], (web, 2)),
+                (["--filter", "server", "run", "s"], (server, 2)),
+                (["--filter", "@app/server", "exec", "x"], (server, 2)),
+                (["--filter=web", "exec", "-w"], unplaced),
+                (["-F", "web", "exec", "-w"], unplaced),
+                (["--filter", "web", "pack"], None),
+                (["--filter", "a b", "exec", "x"], None),
+                (["--filter", "-x", "exec", "x"], None),
+                (["--filter", ".web", "exec", "x"], None),
+                (["--filter", "b", "exec", "x"], None),
+                (["--filter", "x", "exec", "y"], None),
+                (["--filter", "twin", "exec", "y"], None),
+                (["--filter=", "exec", "x"], None),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(MODULE.pnpm_selected_directory(args, root), expected)
+        with tempfile.TemporaryDirectory() as tmp:
+            # No workspace above: a name selects nothing.
+            self.assertIsNone(MODULE.pnpm_selected_directory(["--filter", "web", "exec", "x"], Path(tmp)))
+
+    def test_pariksha_readers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.write(
+                root / "pariksha/package.json",
+                json.dumps({"name": MODULE.PARIKSHA_PACKAGE, "bin": {"pariksha": "./dist/cli.js"}}),
+            )
+            for name in ("pariksha/src/cli.ts", "pariksha/dist/cli.js", "pariksha/other.ts",
+                         "other/src/cli.ts", "noname/src/cli.ts", "dirpkg/cli.js",
+                         "badjson/cli.js", "badbytes/cli.js", "loose/cli.js"):
+                self.write(root / name, "")
+            self.package(root / "other", "@a/x")
+            self.write(root / "noname/package.json", "{}")
+            (root / "dirpkg/package.json").mkdir()
+            self.write(root / "badjson/package.json", "{")
+            self.write(root / "badbytes/package.json", b"\xff")
+            for script, cli in (
+                ("pariksha/src/cli.ts", True),
+                ("pariksha/dist/cli.js", True),
+                ("pariksha/other.ts", False),
+                ("pariksha", False),
+                ("other/src/cli.ts", False),
+                ("noname/src/cli.ts", False),
+                ("dirpkg/cli.js", False),
+                ("badjson/cli.js", False),
+                ("badbytes/cli.js", False),
+                ("loose/cli.js", False),
+                ("missing.js", False),
+                ("$x", False),
+                ("", False),
+            ):
+                with self.subTest(script=script):
+                    self.assertIs(MODULE.pariksha_cli_file(script, root), cli)
+            cli = "pariksha/src/cli.ts"
+            for words, values in (
+                (["pariksha", "boundary", "--root", "."], {3}),
+                (["node", cli, "boundary", "--root", "."], {4}),
+                (["pariksha", "own-provenance", "--config", "c", "--root", "r"], {3, 5}),
+                (["pariksha", "boundary", "--root", "a", "--deny", "b"], {3, 5}),
+                # Names sorting above `pariksha`, between `node` and it, and
+                # below `node`.
+                (["zzz", "boundary", "--root", "."], set()),
+                (["abc", cli, "boundary", "--root", "."], set()),
+                (["npx", cli, "boundary", "--root", "."], set()),
+                (["node", "other/src/cli.ts", "boundary", "--root", "."], set()),
+                ([], set()),
+                (["node"], set()),
+                (["node", cli], set()),
+                (["pariksha"], set()),
+                (["pariksha", "boundary"], set()),
+                (["pariksha", "lint", "--root", "."], set()),
+                (["pariksha", "boundary", "--root"], set()),
+                (["pariksha", "boundary", "--root", "$x"], set()),
+                (["pariksha", "boundary", "--root", "-a"], set()),
+                (["pariksha", "boundary", "--root", "a", "--deny", "-b"], set()),
+                (["pariksha", "boundary", "--root", "-a", "--deny", "b"], set()),
+                (["pariksha", "boundary", "--config", "a"], set()),
+                (["pariksha", "boundary", "--root", "a", "--root"], set()),
+            ):
+                with self.subTest(words=words):
+                    self.assertEqual(MODULE.pariksha_read_values(words, root), frozenset(values))
+
+    def test_generic_mutation_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sub = root / "sub"
+            sub.mkdir()
+            for name, args, kwargs, expected in (
+                # The selected folder's words, and the selector's own.
+                ("pnpm", ["--dir=./sub", "exec", "./tool", "a/b"], {}, [sub, sub / "tool", sub / "a/b"]),
+                ("pnpm", ["--dir", "sub", "exec", "--", "pariksha", "boundary", "--root", ".."], {}, []),
+                ("pnpm", ["--dir", "sub", "exec", "pariksha", "boundary", "--root", ".."], {}, []),
+                ("pnpm", ["--dir", "sub", "exec", "+x", "pariksha", "boundary", "--root", ".."], {}, [root]),
+                ("pnpm", ["--dir", "sub", "exec", "--", "+x", "pariksha", "boundary", "--root", ".."], {}, [root]),
+                ("pnpm", ["--dir", "sub", "run", "pariksha", "boundary", "--root", ".."], {}, [root]),
+                ("pnpm", ["--dir", "sub", "run", "x"], {}, []),
+                ("pnpm", ["--dir", "sub", "pack"], {}, [sub]),
+                ("pnpm", ["--dir", "sub", "exec"], {}, []),
+                ("pnpm", ["--dir", "sub", "exec", "--"], {}, []),
+                ("pnpm", ["--dir", "sub", "exec", "-w"], {}, None),
+                ("pnpm", ["--dir", "sub", "exec", "./a/$x"], {}, None),
+                # Only pnpm selects a folder.
+                ("yarn", ["--dir", "sub", "exec", "x/y"], {}, [root / "x/y"]),
+                ("npm", ["--dir", "sub", "exec", "x/y"], {}, [root / "x/y"]),
+                ("pnpm", ["pack", "--dir", "x"], {}, None),
+                ("yarn", ["pack", "--dir", "x"], {}, []),
+                ("npm", ["pack", "--dir", "x"], {}, []),
+                # Turbo's filters, under `turbo run` and `pnpm turbo run` only.
+                ("turbo", ["run", "build", "--filter=./a"], {}, []),
+                ("turbo", ["run", "--filter=./a", "./b"], {}, [root / "b"]),
+                ("turbo", ["run", "./x"], {}, [root / "x"]),
+                ("turbo", ["build", "--filter=./a"], {}, [root / "a"]),
+                ("turbo", ["zz", "--filter=./a"], {}, [root / "a"]),
+                ("turbo", ["a", "--filter=./x"], {}, [root / "x"]),
+                ("yarn", ["run", "--filter=./a"], {}, [root / "a"]),
+                ("npm", ["run", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["run", "x", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["turbo", "run", "--filter=./a"], {}, []),
+                ("pnpm", ["turbo", "run", "x", "--filter=./a", "./b"], {}, [root / "b"]),
+                ("npm", ["turbo", "run", "--filter=./a"], {}, [root / "a"]),
+                ("yarn", ["turbo", "run", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["x", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["turbo", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["turbo", "zz", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["turbo", "a", "--filter=./x"], {}, [root / "x"]),
+                # A reading pariksha check's values; the program word.
+                ("pnpm", ["exec", "pariksha", "boundary", "--root", "a/b", "--deny", "c/d"], {}, []),
+                ("pnpm", ["exec", "./tool", "a/b"], {}, [root / "a/b"]),
+                ("x", ["./tool", "a/b"], {}, [root / "tool", root / "a/b"]),
+                # Expansions and attached options.
+                ("x", ["--x=$y"], {}, None),
+                ("x", ["$y"], {}, None),
+                ("x", ["-$y"], {}, []),
+                ("x", ["-o/tmp/x"], {}, None),
+                ("x", ["--o=./x"], {}, [root / "x"]),
+                ("x", ["a/~b"], {"read_namespaces": (root,)}, None),
+                ("x", ["a/~b"], {}, None),
+                ("x", ["./a", "./b/c"], {"read_namespaces": (root / "b",)}, [root / "a"]),
+                ("x", ["./a", "./b/c"], {}, [root / "a", root / "b/c"]),
+            ):
+                with self.subTest(name=name, args=args):
+                    self.assertEqual(MODULE.generic_mutation_paths(name, args, root, **kwargs), expected)
+
+    def test_runner_runs_shell_program(self) -> None:
+        for name, args, shell in (
+            ("foo", ["x"], False),
+            ("foo", ["sh", "-c", "x"], True),
+            ("npm", ["exec", "-c", "x"], True),
+            ("npm", ["-y", "exec", "-c", "x"], True),
+            ("npm", ["run", "-c", "y"], False),
+            ("npm", ["x", "-c", "y"], True),
+            ("pnpm", ["exec", "-c", "x"], True),
+            ("pnpm", ["dlx", "x"], False),
+            ("yarn", ["exec", "x"], True),
+            ("yarn", ["x"], False),
+            ("npx", [], False),
+            ("npx", ["--", "-c"], False),
+            ("npx", ["vitest", "-c", "f"], False),
+            ("npx", ["-c", "x"], True),
+            # `-` alone is a bare word; one sorting below `--` is an option.
+            ("npx", ["-"], False),
+            ("npx", ["-!"], True),
+            ("mise", ["exec", "-", "-c", "x"], True),
+            ("mise", ["exec", "node@20", "-c", "x"], True),
+            ("mise", ["exec", "node@20"], False),
+            # Values, spaced and attached.
+            ("npx", ["--package"], False),
+            ("npx", ["--package", "-c"], False),
+            ("npx", ["--package", "x", "-c", "y"], True),
+            ("npx", ["--package=x", "-c", "y"], True),
+            ("npx", ["--package=x"], False),
+            # Flags and clusters of them.
+            ("npx", ["-y", "-c", "x"], True),
+            ("npx", ["-y"], False),
+            ("npx", ["-x"], True),
+            ("npx", ["-z"], True),
+            ("npx", ["-zy"], True),
+            ("npx", ["-yz"], True),
+            ("npx", ["-yy"], False),
+            ("npx", ["-yy", "-c", "x"], True),
+            ("npx", ["-=x"], True),
+            ("npx", ["--yy"], True),
+            ("npx", ["-y-"], True),
+            ("pnpm", ["exec", "-rw", "x"], False),
+            ("pnpm", ["exec", "-rw", "-c", "x"], True),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIs(MODULE.runner_runs_shell_program(name, args), shell)
+
+    def test_runner_interpreter_and_verb(self) -> None:
+        node, python = MODULE.NODE_OPTIONS, MODULE.PYTHON_OPTIONS
+        for word, table in (
+            ("node", node),
+            ("node@20", node),
+            ("/usr/bin/node", node),
+            ("@x/node", node),
+            ("tsx@4", node),
+            ("python3.12", python),
+            ("python@3", python),
+            ("", None),
+            ("x/", None),
+            ("@node", None),
+            ("n@ode", None),
+            ("nodex", None),
+            ("onode", None),
+        ):
+            with self.subTest(word=word):
+                self.assertIs(MODULE.runner_interpreter(word), table)
+        for name, args, verb in (
+            ("pnpm", ["--dir", "x", "add"], 2),
+            ("yarn", ["--dir", "x", "add"], None),
+            ("bun", ["--dir", "x", "add"], None),
+            ("yarn", ["add"], 0),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(MODULE.runner_verb_index(name, args), verb)
+
+
 class AwkProgramAndGhTest(CompilesCleanly):
     def test_awk_programs(self) -> None:
         for program, read_only in (

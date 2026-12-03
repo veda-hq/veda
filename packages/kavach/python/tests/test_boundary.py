@@ -7511,6 +7511,8 @@ class RunnerProgramSlotsTest(CompilesCleanly):
         ):
             with self.subTest(name=name, args=args):
                 self.assertEqual(MODULE.runner_verb_index(name, args), index)
+        # A name read off a command line equals the literal, but is another object.
+        self.assertEqual(MODULE.runner_verb_index("".join(("pn", "pm")), ["--config.x=1", "add"]), 1)
 
     def test_runner_runs_inline_program(self) -> None:
         for name, args, inline in (

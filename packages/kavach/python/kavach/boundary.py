@@ -6822,28 +6822,21 @@ def has_inline_interpreter_program(name: str, args: list[str]) -> bool:
         # CPython accepts interpreter flags before ``-c`` in the same short
         # option word (for example ``-Ic``). ``-W`` and ``-X`` consume the
         # remainder as their own value, so a later c is not another option.
-        index = 0
-        while index < len(args):
-            item = args[index]
+        words = iter(args)
+        for item in words:
             if item == "--" or not item.startswith("-"):
                 return False
             if item in {"-W", "-X"}:
-                if index + 1 >= len(args):
-                    return False
-                index += 2
-                continue
-            if item.startswith(("-W", "-X")) and len(item) > 2:
-                index += 1
+                # The next word is the option's value.
+                next(words, None)
                 continue
             if item.startswith("--"):
-                index += 1
                 continue
-            for option in item[1:]:
+            for option in item.removeprefix("-"):
                 if option == "c":
                     return True
                 if option in {"W", "X"}:
                     break
-            index += 1
         return False
 
     short_options = NON_SHELL_INLINE_INTERPRETERS.get(name)
@@ -6865,12 +6858,13 @@ def has_inline_interpreter_program(name: str, args: list[str]) -> bool:
             *ALL_OPERAND_MUTATORS,
             *NAVIGATION_COMMANDS,
             *READ_ONLY_COMMANDS,
+            *GENERIC_SCOPED_COMMANDS,
         }
         # An unrecognized executable may itself be an interpreter (for
         # example pwsh -Command). No option-name heuristic can prove opaque
         # program text safe, so only commands with an explicit parser or a
         # reviewed worktree-scoped contract reach generic operand analysis.
-        return name not in parsed_commands | GENERIC_SCOPED_COMMANDS
+        return name not in parsed_commands
     long_options = (
         {"--eval", "--print"} if name in {"bun", "node", "nodejs"} else set()
     )
@@ -7066,37 +7060,35 @@ def reviewed_cli_words(command: str) -> list[str] | None:
 
     words: list[str] = []
     current: list[str] | None = None
-    index = 0
-    while index < len(command):
-        character = command[index]
+    characters = iter(command)
+    for character in characters:
         if character in " \t":
             if current is not None:
                 words.append("".join(current))
                 current = None
-            index += 1
             continue
         if current is None:
             if character == "=":
                 return None
             current = []
         if character == "'":
-            end = command.find("'", index + 1)
-            if end < 0:
+            for quoted in characters:
+                if quoted == "'":
+                    break
+                current.append(quoted)
+            else:
                 return None
-            current.append(command[index + 1 : end])
-            index = end + 1
         elif character == '"':
-            end = command.find('"', index + 1)
-            if end < 0:
+            for quoted in characters:
+                if quoted == '"':
+                    break
+                if quoted in REVIEWED_DOUBLE_QUOTED_UNSAFE:
+                    return None
+                current.append(quoted)
+            else:
                 return None
-            text = command[index + 1 : end]
-            if any(unsafe in text for unsafe in REVIEWED_DOUBLE_QUOTED_UNSAFE):
-                return None
-            current.append(text)
-            index = end + 1
         elif character in REVIEWED_BARE:
             current.append(character)
-            index += 1
         else:
             return None
     if current is not None:
@@ -7139,19 +7131,17 @@ def declared_path_values(
     values: list[str] = []
     options = subcommand.path_options
     operands_only = False
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    for word in words:
         if not operands_only:
             if word == "--":
                 operands_only = True
                 continue
             if word in options:
-                if index >= len(args):
+                path = next(words, None)
+                if path is None:
                     return None
-                values.append(args[index])
-                index += 1
+                values.append(path)
                 continue
             attached = next(
                 (
@@ -7165,8 +7155,6 @@ def declared_path_values(
             if attached is not None:
                 value = word[len(attached) :]
                 values.append(value[1:] if value.startswith("=") else value)
-                continue
-            if word.startswith("-") and not subcommand.path_operands:
                 continue
         # An operand path is confined even when it starts with `-`: a CLI
         # may read `-x/../../r.md` as one, and `--lint` resolves inside.
@@ -7219,12 +7207,12 @@ def reviewed_cli_named(
 ) -> ReviewedCLIEntry | None:
     """The reviewed CLI whose program opens ``command``, admitted or not."""
 
-    first = command.strip().split(maxsplit=1)
+    words = command.split()
     return next(
         (
             entry
             for entry in entries
-            if first and first[0] == entry.program and not judged_here(entry.program)
+            if words and words[0] == entry.program and not judged_here(entry.program)
         ),
         None,
     )
@@ -7267,7 +7255,7 @@ def install_uses_directory_mode(args: list[str]) -> bool:
             return True
         if item.startswith("--") or not item.startswith("-"):
             continue
-        for option in item[1:]:
+        for option in item.removeprefix("-"):
             if option == "d":
                 return True
             if option in value_options:
@@ -7299,13 +7287,11 @@ def install_long_options_are_unambiguous(args: list[str]) -> bool:
         "--suffix",
         "--target-directory",
     }
-    index = 0
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if item == "--":
             return True
         if not item.startswith("--"):
-            index += 1
             continue
         option, separator, value = item.partition("=")
         if option in flags:
@@ -7313,18 +7299,15 @@ def install_long_options_are_unambiguous(args: list[str]) -> bool:
                 option not in {"--backup", "--context"} or not value
             ):
                 return False
-            index += 1
             continue
         if option not in values:
             return False
         if separator:
             if not value:
                 return False
-            index += 1
             continue
-        if index + 1 >= len(args):
+        if next(words, None) is None:
             return False
-        index += 2
     return True
 
 

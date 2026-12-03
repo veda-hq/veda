@@ -7729,5 +7729,246 @@ class InlineProgramsReviewedLinesAndInstallOptionsTest(CompilesCleanly):
                 self.assertIs(MODULE.install_long_options_are_unambiguous(args), unambiguous)
 
 
+class FileCommandMutationPathsTest(CompilesCleanly):
+    """truncate, tee, dd, git worktree, git checkout-index, chmod, chown and
+    chgrp: the paths each one writes, read off its words."""
+
+    @staticmethod
+    def relative(paths: list[Path] | None, base: Path) -> list[str] | None:
+        if paths is None:
+            return None
+        return [os.path.relpath(path, base) for path in paths]
+
+    def test_truncate_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder).resolve()
+            for args, expected in (
+                (["a"], ["a"]),
+                # `--` ends options, once.
+                (["--", "-x"], ["-x"]),
+                (["--", "--", "a"], ["--", "a"]),
+                # A value option takes the next word, or fails closed last.
+                (["-r"], None),
+                (["a", "-r"], None),
+                (["a", "b", "-s"], None),
+                (["-s"], None),
+                (["--reference"], None),
+                (["--size"], None),
+                (["-r", "x", "a"], ["a"]),
+                (["-s", "1", "a"], ["a"]),
+                (["--size", "1", "a"], ["a"]),
+                (["--reference", "r", "a"], ["a"]),
+                (["-r", "-s", "a"], ["a"]),
+                (["-s", "1"], []),
+                (["a", "-s", "1", "b"], ["a", "b"]),
+                # Attached values.
+                (["-s1", "a"], ["a"]),
+                (["-rx", "a"], ["a"]),
+                (["--reference=r", "a"], ["a"]),
+                (["--size=1", "a"], ["a"]),
+                # Flags.
+                (["-c", "a"], ["a"]),
+                (["-oc", "a"], ["a"]),
+                (["--no-create", "a"], ["a"]),
+                (["a", "-c"], ["a"]),
+                # Anything else that looks like an option.
+                (["-x", "a"], None),
+                (["-", "a"], None),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(
+                        self.relative(MODULE.truncate_mutation_paths(args, cwd), cwd),
+                        expected,
+                    )
+
+    def test_tee_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder).resolve()
+            for args, expected in (
+                (["a"], ["a"]),
+                (["--", "-a"], ["-a"]),
+                (["--", "--", "a"], ["--", "a"]),
+                (["-a", "f"], ["f"]),
+                (["--append", "f"], ["f"]),
+                (["--output-error", "f"], ["f"]),
+                (["--output-error=warn", "f"], ["f"]),
+                (["-aip", "f"], ["f"]),
+                (["f", "-a", "g"], ["f", "g"]),
+                (["-x", "f"], None),
+                (["-", "f"], None),
+                ([os.devnull], []),
+                (["--", os.devnull], []),
+                ([os.devnull, "f"], ["f"]),
+                # Built at run time: equal to os.devnull, not the same object.
+                (["".join(os.devnull), "f"], ["f"]),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(
+                        self.relative(MODULE.tee_mutation_paths(args, cwd), cwd),
+                        expected,
+                    )
+
+    def test_dd_output(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder).resolve()
+            for args, expected in (
+                (["of=x"], ["x"]),
+                (["--help", "of=x"], ["x"]),
+                (["--version", "of=y"], ["y"]),
+                (["of=a=b"], ["a=b"]),
+                (["count=1"], []),
+                (["if=a", "bs=1", "of=x"], ["x"]),
+                # Operands that sort after `of` are not `of`.
+                (["oflag=sync", "of=x"], ["x"]),
+                (["seek=1", "status=none", "of=x"], ["x"]),
+                (["foo=1"], None),
+                (["x"], None),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(
+                        self.relative(MODULE.dd_mutation_paths(args, cwd), cwd),
+                        expected,
+                    )
+
+    def test_git_worktree_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder).resolve()
+            for words, command_index, expected in (
+                (["git", "worktree"], 1, []),
+                (["git", "worktree", "add", "p"], 1, ["p"]),
+                (["worktree", "add", "p"], 0, ["p"]),
+                (["x", "y", "worktree", "add", "p"], 2, ["p"]),
+                (["worktree", "add", "p", "HEAD"], 0, ["p"]),
+                (["worktree", "add", "-b"], 0, None),
+                (["worktree", "add", "-b", "n", "p"], 0, ["p"]),
+                (["worktree", "move", "a"], 0, ["a"]),
+                (["worktree", "move", "a", "b", "c"], 0, ["a", "b"]),
+                (["worktree", "lock", "a", "b"], 0, ["a"]),
+                (["worktree", "remove", "a", "b"], 0, ["a"]),
+                (["worktree", "remove"], 0, []),
+                (["worktree", "unlock", "a", "b"], 0, ["a"]),
+                (["worktree", "repair", "a", "b", "c"], 0, ["a", "b", "c"]),
+                # Other actions, sorting below and above each known one.
+                (["worktree", "Abc", "p"], 0, []),
+                (["worktree", "abc", "p"], 0, []),
+                (["worktree", "list", "a"], 0, []),
+                (["worktree", "prune", "a"], 0, []),
+                (["worktree", "rm", "a"], 0, []),
+                (["worktree", "s", "a"], 0, []),
+                (["worktree", "zap", "a"], 0, []),
+            ):
+                with self.subTest(words=words):
+                    self.assertEqual(
+                        self.relative(
+                            MODULE.git_worktree_mutation_paths(words, command_index, cwd),
+                            cwd,
+                        ),
+                        expected,
+                    )
+
+    def test_git_checkout_index_folders(self) -> None:
+        home = Path("~").expanduser().resolve()
+        with tempfile.TemporaryDirectory() as folder:
+            top = Path(folder).resolve()
+            # Outside any checkout.
+            self.assertIsNone(MODULE.git_checkout_index_paths(["--prefix=out/"], top))
+            self.assertEqual(MODULE.git_checkout_index_paths([], top), [])
+            git(top, "init", "-q")
+            (top / "sub").mkdir()
+            tilde = "--prefix=~/"
+            for args, expected in (
+                ([], []),
+                (["-a"], []),
+                (["--prefix"], None),
+                (["--prefix=$x/"], None),
+                (["--prefix=out/"], [top / "out"]),
+                (["--prefix=out"], [top]),
+                (["--prefix="], [top]),
+                (["--prefix", "a/", "--prefix=b/x"], [top / "a", top / "b"]),
+                (["--prefix=../x/"], [top.parent / "x"]),
+                ([tilde], [home]),
+                ([MODULE.ShellWord(tilde, (False,) * len(tilde))], [home]),
+                # A quoted tilde is a folder named `~`.
+                ([MODULE.ShellWord(tilde, (False,) * 9 + (True, False))], [top / "~"]),
+                ([MODULE.ShellWord("--prefix=", (False,) * 9)], [top]),
+            ):
+                for cwd in (top, top / "sub"):
+                    with self.subTest(args=args, cwd=cwd):
+                        self.assertEqual(MODULE.git_checkout_index_paths(args, cwd), expected)
+            # A linked worktree's top, not the main checkout's.
+            git(
+                top, "-c", "user.name=Guard Test", "-c", "user.email=guard@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "base",
+            )
+            linked = top / "linked"
+            git(top, "worktree", "add", "-q", "--detach", str(linked))
+            self.assertEqual(
+                MODULE.git_checkout_index_paths(["--prefix=out/"], linked), [linked / "out"]
+            )
+
+    def test_metadata_files(self) -> None:
+        # Built at run time: equal to the option, but not the same object.
+        reference = "".join(["--ref", "erence"])
+        owner_from = "".join(["--fr", "om"])
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder).resolve()
+            for name, args, expected in (
+                ("chown", ["u", "f"], ["f"]),
+                ("chgrp", ["g", "f", "h"], ["f", "h"]),
+                # Only chown takes --from, which names no file.
+                ("chown", ["--from=a:b", "u", "f"], ["f"]),
+                ("chown", ["--from", "a:b", "u", "f"], ["f"]),
+                ("chown", [owner_from, "a:b", "u", "f"], ["f"]),
+                ("chown", ["--from"], None),
+                ("chgrp", ["--from", "x", "g", "f"], None),
+                ("chgrp", ["--from=x", "g", "f"], None),
+                ("chmod", ["--from", "x", "755", "f"], None),
+                # A reference file replaces the mode or owner.
+                ("chmod", ["--reference=r", "f"], ["f"]),
+                ("chmod", ["--reference", "r", "f"], ["f"]),
+                ("chmod", [reference, "r", "f"], ["f"]),
+                ("chmod", ["--reference"], None),
+                ("chown", ["--reference=r", "f"], ["f"]),
+                ("chgrp", ["--reference=r", "f"], ["f"]),
+                ("chown", ["--from=u", "--reference=r", "f"], ["f"]),
+                ("chown", ["--reference=r", "--from=u", "f"], ["f"]),
+                # Flags.
+                ("chown", ["-R", "u", "f"], ["f"]),
+                ("chown", ["--verbose", "u", "f"], ["f"]),
+                ("chmod", ["-w", "f"], ["f"]),
+                ("chmod", ["755", "-R", "f"], ["f"]),
+                ("chown", ["--bogus", "u", "f"], None),
+                ("chown", ["-", "f"], None),
+                ("chown", ["-Z", "f"], None),
+                ("chown", ["-Rv", "u", "f"], ["f"]),
+                ("chown", ["-zR", "u", "f"], None),
+                ("chown", ["-Rz", "u", "f"], None),
+                ("chown", ["--quiet", "--verbose", "u", "f"], ["f"]),
+                ("chmod", ["u+x", "--quiet"], ["--quiet"]),
+                ("chown", ["--", "u", "--x"], ["--x"]),
+                # A value option last has no value, or takes the last word.
+                ("chown", ["-R", "-R", "--from"], None),
+                ("chmod", ["-R", "--reference", "r"], []),
+                # A symbolic chmod mode ends the options; for chown and chgrp
+                # it is an owner or group like any other.
+                ("chmod", ["u+x", "f"], ["f"]),
+                ("chmod", ["-R", "u+x", "f"], ["f"]),
+                ("chmod", ["u+x", "-R", "f"], ["-R", "f"]),
+                ("chown", ["u+x", "-R", "f"], ["f"]),
+                ("chgrp", ["a=r", "-R", "f"], ["f"]),
+                # `--` ends the options.
+                ("chmod", ["--", "-w", "f"], ["f"]),
+                ("chmod", ["--", "u+x", "f"], ["f"]),
+                ("chmod", ["755", "--", "f"], ["f"]),
+                ("chown", ["--", "-u", "f"], ["f"]),
+                ("chown", ["u", "--", "f"], ["f"]),
+            ):
+                with self.subTest(name=name, args=args):
+                    self.assertEqual(
+                        self.relative(MODULE.metadata_mutation_paths(name, args, cwd), cwd),
+                        expected,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7436,36 +7436,30 @@ def truncate_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
     """Resolve files truncated by a supported GNU ``truncate`` invocation."""
 
     positionals: list[str] = []
-    index = 0
     options = True
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if options and item == "--":
             options = False
-            index += 1
             continue
         if options and item in {"-r", "--reference", "-s", "--size"}:
-            if index + 1 >= len(args):
+            if next(words, None) is None:
                 return None
-            index += 2
             continue
         if options and (
             re.fullmatch(r"-[rs].+", item)
             or item.startswith("--reference=")
             or item.startswith("--size=")
         ):
-            index += 1
             continue
         if options and (
             item in {"--help", "--io-blocks", "--no-create", "--version"}
             or re.fullmatch(r"-[co]+", item)
         ):
-            index += 1
             continue
         if options and item.startswith("-"):
             return None
         positionals.append(item)
-        index += 1
     return resolve_mutation_paths(positionals, cwd)
 
 
@@ -7524,7 +7518,7 @@ def dd_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
             continue
         if "=" not in item:
             return None
-        name, value = item.split("=", 1)[0], shell_option_value(item)
+        name, value = item.partition("=")[0], shell_option_value(item)
         if name not in operands:
             return None
         if name == "of":
@@ -7578,11 +7572,7 @@ def git_checkout_index_paths(args: list[str], cwd: Path) -> list[Path] | None:
         return None
     targets: list[Path] = []
     for prefix in prefixes:
-        named = (
-            ShellWord(prefix + "x", (*prefix.protected, True))
-            if isinstance(prefix, ShellWord) else prefix + "x"
-        )
-        target = resolve_shell_path(named, state[0])
+        target = resolve_shell_path(shell_suffixed(prefix, "x"), state[0])
         if target is None:
             return None
         targets.append(target.parent)
@@ -7594,10 +7584,12 @@ def metadata_mutation_paths(
 ) -> list[Path] | None:
     """Resolve files changed by chmod, chown, and chgrp."""
 
-    short_flags = {
-        "chmod": set("RfcvHLP"),
-        "chown": set("RcfhvnHLPx"),
-        "chgrp": set("RcfhvnHLPx"),
+    # Each value option maps to whether it names a reference file, which
+    # makes every positional a path.
+    short_flags, value_options = {
+        "chmod": (set("RfcvHLP"), {"--reference": True}),
+        "chown": (set("RcfhvnHLPx"), {"--from": False, "--reference": True}),
+        "chgrp": (set("RcfhvnHLPx"), {"--reference": True}),
     }[name]
     long_flags = {
         "--changes",
@@ -7612,27 +7604,21 @@ def metadata_mutation_paths(
         "--verbose",
         "--version",
     }
-    value_options = {"--reference"}
-    if name == "chown":
-        value_options.add("--from")
 
     positionals: list[str] = []
     reference_mode = False
-    index = 0
     options = True
     chmod_mode = re.compile(
         r"[ugoa]*[-+=][rwxXstugo]*(?:,[ugoa]*[-+=][rwxXstugo]*)*"
     )
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if options and item == "--":
             options = False
-            index += 1
             continue
         if options and name == "chmod" and chmod_mode.fullmatch(item):
             positionals.append(item)
             options = False
-            index += 1
             continue
         matching_value = next(
             (
@@ -7643,26 +7629,21 @@ def metadata_mutation_paths(
             None,
         )
         if options and matching_value:
-            reference_mode = reference_mode or matching_value == "--reference"
-            if item == matching_value:
-                if index + 1 >= len(args):
-                    return None
-                index += 2
-            else:
-                index += 1
+            reference_mode = reference_mode or value_options[matching_value]
+            # `--reference r` takes the next word; `--reference=r` holds its
+            # value (no option here has an `=` of its own).
+            if "=" not in item and next(words, None) is None:
+                return None
             continue
         if options and item in long_flags:
-            index += 1
             continue
         if options and item.startswith("--"):
             return None
         if options and item.startswith("-"):
-            if len(item) == 1 or not set(item[1:]).issubset(short_flags):
+            if not item[1:] or not set(item[1:]).issubset(short_flags):
                 return None
-            index += 1
             continue
         positionals.append(item)
-        index += 1
 
     path_values = positionals if reference_mode else positionals[1:]
     return resolve_mutation_paths(path_values, cwd)

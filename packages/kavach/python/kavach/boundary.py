@@ -7677,7 +7677,8 @@ def mutation_path_operands(
     its own)."""
 
     name = os.path.basename(words[0])
-    if name in GENERIC_SCOPED_COMMANDS | READ_ONLY_COMMANDS and words[0] != name:
+    _program, *args = words
+    if name in {*GENERIC_SCOPED_COMMANDS, *READ_ONLY_COMMANDS} and words[0] != name:
         # A path-qualified executable can be a repository-controlled shim, so
         # its behavior cannot inherit the reviewed command's basename contract.
         return None
@@ -7691,9 +7692,9 @@ def mutation_path_operands(
         # a consumer's trusted commands are matched before this parser runs,
         # by `trusted_request`.
         return None
-    if has_inline_interpreter_program(name, words[1:]):
+    if has_inline_interpreter_program(name, args):
         return None
-    if name == "printf" and not printf_is_read_only(words[1:]):
+    if name == "printf" and not printf_is_read_only(args):
         # `printf -v PATH ...` steers every later lookup.
         return None
     if name in READ_ONLY_COMMANDS:
@@ -7706,22 +7707,23 @@ def mutation_path_operands(
         return []
     if name == "git":
         command_index, git_cwd = git_command(words, cwd)
-        if command_index is None or git_cwd is None or command_index >= len(words):
+        # git_command gives both or neither, and its index is never past the
+        # words: past the last one, there is no verb.
+        if git_cwd is None or command_index not in range(len(words)):
             return None
-        if words[command_index] not in GIT_KNOWN_VERBS:
+        verb, *verb_args = words[command_index:]
+        if verb not in GIT_KNOWN_VERBS:
             return None
-        if git_runs_program(words[command_index], words[command_index + 1 :]):
+        if git_runs_program(verb, verb_args):
             return None
-        if words[command_index] == "worktree":
+        if verb == "worktree":
             return git_worktree_mutation_paths(words, command_index, git_cwd)
-        if words[command_index] == "checkout-index":
-            return git_checkout_index_paths(words[command_index + 1 :], git_cwd)
-        if words[command_index] in {"push", "send-pack"}:
-            return git_push_destinations(
-                words[command_index], words[command_index + 1 :], git_cwd, push_hosts
-            )
-        if words[command_index] in {"remote", "config", "fetch", "pull"}:
-            written = git_remote_url_writes(words[command_index], words[command_index + 1 :])
+        if verb == "checkout-index":
+            return git_checkout_index_paths(verb_args, git_cwd)
+        if verb in {"push", "send-pack"}:
+            return git_push_destinations(verb, verb_args, git_cwd, push_hosts)
+        if verb in {"remote", "config", "fetch", "pull"}:
+            written = git_remote_url_writes(verb, verb_args)
             if written is None:
                 return None
             urls, repositories, renamed = written
@@ -7743,31 +7745,26 @@ def mutation_path_operands(
                         for url in config.remotes.get(name, [])
                         for each in git_rewritten_urls(url, config.rewrites)
                     ]
-                remotes = config.remotes if words[command_index] in {"fetch", "pull"} else None
+                remotes = config.remotes if verb in {"fetch", "pull"} else None
                 for url in urls:
                     if not git_destination_is_placed(url, state[0], state[2], hosts=push_hosts):
                         return None
                 for name in repositories:
-                    if remotes is None and git_remote_nick(name):
-                        # A branch's `remote` set to a name: that remote's
-                        # URLs are read when the branch is pushed.
-                        continue
-                    if not git_destination_is_placed(
-                        name, state[0], state[2], remotes, hosts=push_hosts
+                    # A branch's `remote` set to a name passes: that remote's
+                    # URLs are read when the branch is pushed.
+                    if (remotes is not None or not git_remote_nick(name)) and not (
+                        git_destination_is_placed(
+                            name, state[0], state[2], remotes, hosts=push_hosts
+                        )
                     ):
                         return None
-        if words[command_index] in GIT_UNPLACED_RUNNERS or (
-            words[command_index] == "submodule"
-            and "foreach" in words[command_index + 1 :]
-        ):
+        if verb in GIT_UNPLACED_RUNNERS or (verb == "submodule" and "foreach" in verb_args):
             return None
-        if words[command_index] in {
+        if verb in {
             "fast-export", "pack-objects", "read-tree", "interpret-trailers",
             "commit-graph", "multi-pack-index",
         }:
-            top_relative = git_top_relative_outputs(
-                words[command_index], words[command_index + 1 :]
-            )
+            top_relative = git_top_relative_outputs(verb, verb_args)
             state = checkout_state(git_cwd) if top_relative else None
             if top_relative is None or (top_relative and state is None):
                 return None
@@ -7779,7 +7776,7 @@ def mutation_path_operands(
             if written is None or above is None:
                 return None
             return written + above
-        if words[command_index] in READ_GIT:
+        if verb in READ_GIT:
             outputs = git_inspection_outputs(words, command_index)
             return (
                 resolve_mutation_paths(outputs, git_cwd)
@@ -7790,24 +7787,20 @@ def mutation_path_operands(
         if outputs is None or destinations is None:
             return None
         return resolve_mutation_paths(outputs + destinations, git_cwd)
-    if name == "sed":
-        return sed_mutation_paths(words[1:], cwd)
-    if name == "adb":
-        return adb_mutation_paths(words[1:], cwd)
-    if name == "find":
-        return find_mutation_paths(words[1:], cwd)
-    if name == "truncate":
-        return truncate_mutation_paths(words[1:], cwd)
-    if name == "tee":
-        return tee_mutation_paths(words[1:], cwd)
-    if name == "dd":
-        return dd_mutation_paths(words[1:], cwd)
+    reader = {
+        "sed": sed_mutation_paths,
+        "adb": adb_mutation_paths,
+        "find": find_mutation_paths,
+        "truncate": truncate_mutation_paths,
+        "tee": tee_mutation_paths,
+        "dd": dd_mutation_paths,
+    }.get(name)
+    if reader is not None:
+        return reader(args, cwd)
     if name in {"chmod", "chown", "chgrp"}:
-        return metadata_mutation_paths(name, words[1:], cwd)
+        return metadata_mutation_paths(name, args, cwd)
     if name in {"cp", "install", "ln"}:
-        if name == "install" and not install_long_options_are_unambiguous(
-            words[1:]
-        ):
+        if name == "install" and not install_long_options_are_unambiguous(args):
             return None
         value_options = {
             "cp": {"-S", "--suffix"},
@@ -7825,14 +7818,14 @@ def mutation_path_operands(
             "ln": {"-S", "--suffix"},
         }[name]
         parsed = command_positionals(
-            words[1:],
+            args,
             value_options=value_options,
             target_options={"-t", "--target-directory"},
         )
         if parsed is None:
             return None
         positionals, target_directory = parsed
-        directory_mode = name == "install" and install_uses_directory_mode(words[1:])
+        directory_mode = name == "install" and install_uses_directory_mode(args)
         if target_directory is not None:
             destinations = [target_directory]
         elif directory_mode:
@@ -7842,28 +7835,28 @@ def mutation_path_operands(
         else:
             destinations = []
         written = resolve_mutation_paths(destinations, cwd)
-        modes = link_modes(name, words[1:])
+        modes = link_modes(name, args)
         if written is None or not modes:
             return written
         linked = link_sources(positionals, target_directory, cwd, modes)
         return None if linked is None else written + linked
-    if name in GIT_RUNNERS and any(os.path.basename(word) == "git" for word in words[1:]):
+    if name in GIT_RUNNERS and any(os.path.basename(word) == "git" for word in args):
         # `GIT_DIR=<outside> pnpm exec git init`, `npx git rebase -x <cmd>`:
         # what the runner hands git is read here only as an unknown
         # runner's path-like words, so none of git's own readers apply.
         return None
-    if name in GIT_RUNNERS and runner_runs_shell_program(name, words[1:]):
+    if name in GIT_RUNNERS and runner_runs_shell_program(name, args):
         return None
-    if name in GIT_RUNNERS and runner_runs_inline_program(name, words[1:]):
+    if name in GIT_RUNNERS and runner_runs_inline_program(name, args):
         return None
     if name in GIT_RUNNERS:
         program = runner_program_targets(
-            name, words[1:], cwd, read_namespaces=read_namespaces, push_hosts=push_hosts,
+            name, args, cwd, read_namespaces=read_namespaces, push_hosts=push_hosts,
             nested_depth=nested_depth,
         )
         if program is None:
             return None
-        operands = generic_mutation_paths(name, words[1:], cwd, read_namespaces=read_namespaces)
+        operands = generic_mutation_paths(name, args, cwd, read_namespaces=read_namespaces)
         return None if operands is None else operands + program
     if name in ALL_OPERAND_MUTATORS:
         value_options = {
@@ -7885,7 +7878,7 @@ def mutation_path_operands(
             else set()
         )
         parsed = command_positionals(
-            words[1:],
+            args,
             value_options=value_options,
             target_options=target_options,
         )
@@ -7896,9 +7889,7 @@ def mutation_path_operands(
             [target_directory] if target_directory is not None else []
         )
         return resolve_mutation_paths(path_values, cwd)
-    return generic_mutation_paths(
-        name, words[1:], cwd, read_namespaces=read_namespaces
-    )
+    return generic_mutation_paths(name, args, cwd, read_namespaces=read_namespaces)
 
 
 def mutation_directories(

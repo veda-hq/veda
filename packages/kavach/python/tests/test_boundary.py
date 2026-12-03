@@ -7729,5 +7729,176 @@ class InlineProgramsReviewedLinesAndInstallOptionsTest(CompilesCleanly):
                 self.assertIs(MODULE.install_long_options_are_unambiguous(args), unambiguous)
 
 
+class SedFindMutationPathsTest(CompilesCleanly):
+    """``install``'s option values, and the files ``sed -i`` and ``find``
+    write, read off their words."""
+
+    def paths(
+        self, function: Callable[[list[str], Path], list[Path] | None], args: list[str]
+    ) -> list[str] | None:
+        """The function's paths relative to a folder holding the file ``p``."""
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "p").write_text("", encoding="utf-8")
+            found = function(args, root)
+        if found is None:
+            return None
+        return [path.relative_to(root).as_posix() for path in found]
+
+    def test_install_long_option_takes_its_value(self) -> None:
+        for args, unambiguous in (
+            (["--mode"], False),
+            (["--mode", "644"], True),
+            (["x", "--mode"], False),
+            (["x", "--mode", "644"], True),
+            (["x", "y", "--mode"], False),
+            (["x", "y", "z", "--mode", "644"], True),
+            # The value is skipped whatever it looks like.
+            (["--mode", "--bogus"], True),
+            (["--mode", "644", "--bogus"], False),
+            (["--mode", "644", "x", "--bogus"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.install_long_options_are_unambiguous(args), unambiguous)
+
+    def test_sed_files(self) -> None:
+        for args, files in (
+            ([], []),
+            (["s/a/b/"], []),
+            (["s/a/b/", "f"], ["f"]),
+            # Without `-i ''`, an existing first positional is the program.
+            (["p", "f"], ["f"]),
+            (["p", "f", "-i"], ["f"]),
+            (["-n", "s", "f"], ["f"]),
+            (["-n", "-s", "s", "f", "g"], ["f", "g"]),
+            # A program from an option makes every positional a file.
+            (["-e", "s", "f"], ["f"]),
+            (["-e", "s", "p", "f"], ["p", "f"]),
+            (["f", "-e", "s"], ["f"]),
+            (["-e", "--", "f"], ["f"]),
+            (["-e", "-n", "p"], ["p"]),
+            (["--expression", "s", "f"], ["f"]),
+            (["-f", "script", "f"], ["f"]),
+            (["--file", "script", "f"], ["f"]),
+            (["-e"], None),
+            (["f", "-e"], None),
+            (["f", "--file"], None),
+            (["-es", "f"], ["f"]),
+            (["-fscript", "f"], ["f"]),
+            (["--expression=s", "f"], ["f"]),
+            (["--file=script", "f"], ["f"]),
+            (["--expression=s", "-n", "f"], ["f"]),
+            # `--` ends the options.
+            (["--", "s", "f"], ["f"]),
+            (["--", "-x", "f"], ["f"]),
+            (["--", "s", "-e", "f"], ["-e", "f"]),
+            (["--", "s", "-n", "f"], ["-n", "f"]),
+            (["--", "s", "--", "f"], ["--", "f"]),
+            (["--", "-i", "", "f"], None),
+            # `-i ''`: BSD's program is the next positional, kept only when
+            # it exists as a file.
+            (["-i", "", "s", "f"], ["f"]),
+            (["-i", "", "p", "f"], ["p", "f"]),
+            (["-i", "", "p"], ["p"]),
+            (["-i", "", "q"], []),
+            (["-i", "", "", "f"], None),
+            (["-i", "", "-n", "s", "f"], ["f"]),
+            (["-i", "", "-e", "s", "q"], ["q"]),
+            (["-n", "-i", "", "s", "f", "g"], ["f", "g"]),
+            # `-i` with a suffix, or before a non-empty word.
+            (["-i", "x", "s", "f"], ["s", "f"]),
+            (["-i", "-n", ""], []),
+            (["-i", "-n", "", "f"], ["f"]),
+            (["-i", "-n", "s", ""], None),
+            (["-i", "x", "", "f"], None),
+            (["-i"], []),
+            # A word other than `-i` before `''` takes no suffix.
+            (["-n", "", "q"], ["q"]),
+            (["-E", "", "q"], ["q"]),
+            (["-ix", "", "q"], ["q"]),
+            (["s", "", "q"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(self.paths(MODULE.sed_mutation_paths, args), files)
+
+    def test_find_destinations(self) -> None:
+        for args, destinations in (
+            ([], []),
+            (["a"], []),
+            # A test or action before any root reads as an unknown option.
+            (["-delete"], None),
+            (["-name", "x", "-fprint", "out"], None),
+            (["a", "-delete"], ["a"]),
+            (["a", "b", "-delete"], ["a", "b"]),
+            (["a", "-name", "x", "-delete"], ["a"]),
+            # Leading options before the roots.
+            (["-H"], []),
+            (["-H", "a", "-delete"], ["a"]),
+            (["-H", "-L", "-P", "a", "-delete"], ["a"]),
+            (["-L", "-delete"], None),
+            (["-L", "--", "-delete"], ["."]),
+            (["-P", "-H", "a", "b", "-delete"], ["a", "b"]),
+            (["-D", "tree", "a", "-delete"], ["a"]),
+            (["-H", "-D", "tree", "a", "-delete"], ["a"]),
+            (["-D", "tree", "-delete"], None),
+            (["-D", "tree", "--", "-delete"], ["."]),
+            (["-D", "tree"], []),
+            (["-D"], None),
+            (["-H", "-D"], None),
+            (["-D", "tree", "-H", "a", "-delete"], None),
+            (["-O3", "a", "-delete"], ["a"]),
+            (["-O3"], []),
+            (["-O", "a", "-delete"], None),
+            (["-D", "tree", "-O1", "a", "-delete"], ["a"]),
+            (["-O1", "-O1", "a", "-delete"], None),
+            (["--", "a", "-delete"], ["a"]),
+            (["--"], []),
+            (["--", "-a", "-delete"], ["."]),
+            (["-O2", "--", "a", "-delete"], ["a"]),
+            (["-H", "--", "-delete"], ["."]),
+            (["-x", "a", "-delete"], None),
+            (["-H", "-x", "a", "-delete"], None),
+            (["--", "--", "a", "-delete"], ["."]),
+            # Roots end at an operator or a test.
+            (["a", "!", "-name", "x", "-delete"], ["a"]),
+            (["a", "(", "-name", "x", ")", "-delete"], ["a"]),
+            (["a", ")", "-delete"], ["a"]),
+            (["a", ",", "-delete"], ["a"]),
+            (["a", "-delete", "b"], ["a"]),
+            (["a", "-name", "b", "-delete"], ["a"]),
+            (["!", "a", "-delete"], ["."]),
+            (["b", "c", "-print"], []),
+            # Nested commands fail closed.
+            (["a", "-exec", "rm", ";"], None),
+            (["a", "-execdir", "rm", ";"], None),
+            (["a", "-ok", "rm", ";"], None),
+            (["a", "-okdir", "rm", ";"], None),
+            # Output actions name the files they write.
+            (["a", "-fprint", "out"], ["out"]),
+            (["a", "-fprint0", "out"], ["out"]),
+            (["a", "-fls", "out"], ["out"]),
+            (["a", "-fprintf", "out", "%p"], ["out"]),
+            (["a", "-fprint"], None),
+            (["a", "-fprint0"], None),
+            (["a", "-fls"], None),
+            (["a", "-fprintf", "out"], None),
+            (["a", "-fprintf"], None),
+            (["a", "-fls", "one", "-fprint0", "two"], ["one", "two"]),
+            (["a", "-fls", "one", "-name", "x", "-fprint", "two"], ["one", "two"]),
+            (["a", "-name", "x", "-fprint", "out"], ["out"]),
+            (["--", "-fprint", "out"], ["out"]),
+            (["a", "-fls", "-fprint", "out"], ["-fprint"]),
+            (["a", "-fprint", "-fls", "out"], ["-fls"]),
+            (["a", "-fprintf", "one", "-fprint", "two"], ["one"]),
+            (["a", "-fprintf", "one", "%p", "-fprint", "two"], ["one", "two"]),
+            (["a", "-fprintf", "one", "%p", "-fls"], None),
+            (["a", "-delete", "-fprint", "out"], ["a", "out"]),
+            (["a", "-fprint", "$out"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(self.paths(MODULE.find_mutation_paths, args), destinations)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7317,41 +7317,34 @@ def sed_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
     positionals: list[str] = []
     program_from_option = False
     empty_suffix = False
-    index = 0
     options = True
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    # The word after the one being read, so `-i` can see whether `''` follows.
+    following = next(words, None)
+    while following is not None:
+        item, following = following, next(words, None)
         if options and item == "--":
             options = False
-            index += 1
             continue
         if options and item in {"-e", "--expression", "-f", "--file"}:
-            if index + 1 >= len(args):
+            if following is None:
                 return None
             program_from_option = True
-            index += 2
+            following = next(words, None)
             continue
         if options and any(
             item.startswith(prefix)
             for prefix in ("-e", "-f", "--expression=", "--file=")
         ):
             program_from_option = True
-            index += 1
             continue
-        if (
-            options
-            and item == "-i"
-            and index + 1 < len(args)
-            and args[index + 1] == ""
-        ):
+        if options and item == "-i" and following == "":
             empty_suffix = True
-            index += 2
+            following = next(words, None)
             continue
         if options and item.startswith("-"):
-            index += 1
             continue
         positionals.append(item)
-        index += 1
     # BSD sed reads `-i ''` as an empty suffix and the next positional as the
     # program; GNU sed reads `''` as the program and every positional as a
     # file. Which sed runs is unknown, so both readings' files are resolved.
@@ -7375,31 +7368,35 @@ def sed_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
 def find_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
     """Resolve paths changed by supported mutating ``find`` actions."""
 
-    index = 0
-    while index < len(args) and args[index] in {"-H", "-L", "-P"}:
-        index += 1
-    if index < len(args) and args[index] == "-D":
-        if index + 1 >= len(args):
+    words = iter(args)
+    # The first word not yet placed, or None once every word is.
+    word: str | None
+    for word in words:
+        if word not in {"-H", "-L", "-P"}:
+            break
+    else:
+        word = None
+    if word == "-D":
+        if next(words, None) is None:
             return None
-        index += 2
-    if index < len(args) and re.fullmatch(r"-O\d+", args[index]):
-        index += 1
-    if index < len(args) and args[index] == "--":
-        index += 1
-    elif index < len(args) and args[index].startswith("-"):
+        word = next(words, None)
+    if word is not None and re.fullmatch(r"-O\d+", word):
+        word = next(words, None)
+    if word == "--":
+        word = next(words, None)
+    elif word is not None and word.startswith("-"):
         # An unknown leading option makes the path/expression boundary
         # ambiguous. A mutating invocation must therefore fail closed.
         return None
 
+    rest = [] if word is None else [word, *words]
     roots: list[str] = []
-    while index < len(args):
-        item = args[index]
+    for item in rest:
         if item in {"!", "(", ")", ","} or item.startswith("-"):
             break
         roots.append(item)
-        index += 1
 
-    expression = args[index:]
+    expression = rest[len(roots):]
     if any(
         action in expression
         for action in {"-exec", "-execdir", "-ok", "-okdir"}
@@ -7417,17 +7414,15 @@ def find_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
         "-fprint0": 1,
         "-fprintf": 2,
     }
-    expression_index = 0
-    while expression_index < len(expression):
-        action = expression[expression_index]
+    actions = iter(expression)
+    for action in actions:
         value_count = output_action_values.get(action)
         if value_count is None:
-            expression_index += 1
             continue
-        if expression_index + value_count >= len(expression):
+        values = [next(actions, None) for _ in range(value_count)]
+        if None in values:
             return None
-        destinations.append(expression[expression_index + 1])
-        expression_index += value_count + 1
+        destinations.append(values[0])
 
     return resolve_mutation_paths(destinations, cwd)
 

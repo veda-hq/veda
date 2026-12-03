@@ -5561,15 +5561,16 @@ def pnpm_exec_program_index(name: str, args: list[str]) -> int | None:
     if name != "pnpm" or args[:1] != ["exec"]:
         return None
     index = 2 if args[1:2] == ["--"] else 1
-    if index >= len(args):
-        return None
-    program = args[index]
+    # No program reads as an option: nothing to run.
+    program = next(iter(args[index:]), "-")
     if program.startswith("-") or "=" in program:
         return None
     return index
 
 
-PNPM_SELECTOR_OPTIONS = {"-C": "dir", "--dir": "dir", "-F": "filter", "--filter": "filter"}
+# Each selector option, and whether it names the folder itself (`--dir`)
+# rather than a package (`--filter`).
+PNPM_SELECTOR_OPTIONS = {"-C": True, "--dir": True, "-F": False, "--filter": False}
 
 # What `pnpm_selected_directory` reads after the selector: the subcommands
 # whose paths pnpm 12.9 reads from the selected folder (probed: `pnpm --dir
@@ -5616,19 +5617,17 @@ def pnpm_slot_is_unplaced(verb: str, words: list[str]) -> bool:
 
     _subcommands, _modes, flags, values = RUNNER_SHELL_MODES["pnpm"]
     own_flags, own_values = PNPM_SELECTED_SUBCOMMANDS[verb]
-    index = 0
-    while index < len(words):
-        word = words[index]
+    items = iter(words)
+    for word in items:
         if verb != "pack" and (word == "--" or not word.startswith("-")):
             return False
         option, attached, _value = word.partition("=") if word.startswith("--") else (word, "", "")
         if option in PNPM_SLOT_MOVERS:
             return True
         if option in values or option in own_values:
-            index += 1 if attached else 2
-        elif not attached and (option in flags or option in own_flags) or attached and option == "--color":
-            index += 1
-        else:
+            if not attached:
+                next(items, None)
+        elif not (not attached and (option in flags or option in own_flags) or attached and option == "--color"):
             return True
     return False
 
@@ -5649,7 +5648,7 @@ def workspace_packages(root: Path) -> list[tuple[Path, str]] | None:
             listing = True
             continue
         if listing and re.match(r"\s+-\s", line):
-            patterns.append(line.split("-", 1)[1].split(" #", 1)[0].strip().strip("'\""))
+            patterns.append(line.partition("-")[2].partition(" #")[0].strip().strip("'\""))
             continue
         if listing and line.strip() and not line.startswith((" ", "\t", "#")):
             listing = False
@@ -5700,16 +5699,20 @@ def pnpm_folder_unplaced(args: list[str], cwd: Path) -> bool:
     """
 
     selected = pnpm_selected_directory(args, cwd)
-    if selected == PNPM_UNPLACED:
+    if isinstance(selected, str):
+        # The one string it answers: `PNPM_UNPLACED`.
         return True
     if isinstance(selected, tuple):
         return False
     _subcommands, _modes, flags, values = RUNNER_SHELL_MODES["pnpm"]
-    index = 0
-    while index < len(args) and args[index].startswith("-"):
-        option, attached, _value = args[index].partition("=")
-        index += 2 if option in values and not attached else 1
-    return args[index : index + 1] == ["pack"] and any(pnpm_is_dir_option(word) for word in args)
+    words = iter(args)
+    for word in words:
+        if not word.startswith("-"):
+            return word == "pack" and any(pnpm_is_dir_option(item) for item in args)
+        option, attached, _value = word.partition("=")
+        if option in values and not attached:
+            next(words, None)
+    return False
 
 
 def pnpm_selected_directory(args: list[str], cwd: Path) -> tuple[Path, int] | str | None:
@@ -5726,40 +5729,35 @@ def pnpm_selected_directory(args: list[str], cwd: Path) -> tuple[Path, int] | st
     selected but the subcommand's own words may move it
     (`pnpm_slot_is_unplaced`): the line is then unresolved."""
 
-    index = 0
-    selector: tuple[str, str] | None = None
-    while index < len(args) and args[index].startswith("-"):
-        item = args[index]
-        option, attached = (item.split("=", 1) + [None])[:2] if item.startswith("--") else (item, None)
-        kind = PNPM_SELECTOR_OPTIONS.get(option)
-        if kind is None or selector is not None:
-            return None
-        if attached is None:
-            if index + 1 >= len(args):
-                return None
-            value = args[index + 1]
-            index += 2
-        else:
-            value = shell_option_value(item)
-            index += 1
-        if not value or has_dynamic_markers(value) and not re.fullmatch(r"\{\.{1,2}/[^{}$`*?\[]*\}", value):
-            return None
-        selector = (kind, value)
-    if selector is None or index >= len(args) or args[index] not in PNPM_SELECTED_SUBCOMMANDS:
+    # The selector is the first word: a second one, or any other option
+    # before the subcommand, is no subcommand below.
+    item = next(iter(args), "")
+    option, attached, _value = item.partition("=") if item.startswith("--") else (item, "", "")
+    names_folder = PNPM_SELECTOR_OPTIONS.get(option)
+    if names_folder is None:
         return None
-    kind, value = selector
-    if args[index] == "pack" and kind != "dir":
+    if attached:
+        value, index = shell_option_value(item), 1
+    else:
+        value, index = next(iter(args[1:]), ""), 2
+    if not value or has_dynamic_markers(value) and not re.fullmatch(r"\{\.{1,2}/[^{}$`*?\[]*\}", value):
+        return None
+    verb = next(iter(args[index:]), "")
+    if verb not in PNPM_SELECTED_SUBCOMMANDS:
+        return None
+    rest = args[index + 1 :]
+    if verb == "pack" and not names_folder:
         # `--filter <pkg> pack` was not probed: read from the command's
         # folder, as before.
         return None
-    if kind == "dir" or value.startswith(("./", "../", "{./", "{../")) or value in (".", ".."):
+    if names_folder or value.startswith(("./", "../", "{./", "{../")) or value in (".", ".."):
         relative = value[1:-1] if value.startswith("{") and value.endswith("}") else value
         target = resolve_shell_path(relative, cwd)
         if target is None or not target.is_dir():
             return None
-        if kind == "filter" and not (target / "package.json").is_file():
+        if not names_folder and not (target / "package.json").is_file():
             return None
-        if pnpm_slot_is_unplaced(args[index], args[index + 1 :]):
+        if pnpm_slot_is_unplaced(verb, rest):
             return PNPM_UNPLACED
         return target, index
     if re.search(r"[^A-Za-z0-9@/._-]", value) or value.startswith(("-", ".")):
@@ -5773,9 +5771,10 @@ def pnpm_selected_directory(args: list[str], cwd: Path) -> tuple[Path, int] | st
         exact = [folder for folder, package in packages if package.startswith("@") and package.split("/", 1)[-1] == value]
     if len(exact) != 1:
         return None
-    if pnpm_slot_is_unplaced(args[index], args[index + 1 :]):
+    (package_folder,) = exact
+    if pnpm_slot_is_unplaced(verb, rest):
         return PNPM_UNPLACED
-    return exact[0].resolve(), index
+    return package_folder.resolve(), index
 
 
 # pariksha's checks that only read what their path options name, and those
@@ -5837,19 +5836,21 @@ def pariksha_read_values(words: list[str], cwd: Path) -> frozenset[int]:
 
     if words[:1] == ["pariksha"]:
         at = 1
-    elif words[:1] == ["node"] and len(words) > 1 and pariksha_cli_file(words[1], cwd):
+    elif words[:1] == ["node"] and pariksha_cli_file(next(iter(words[1:]), ""), cwd):
         at = 2
     else:
         return frozenset()
-    if at >= len(words) or words[at] not in PARIKSHA_READING_CHECKS:
+    check = next(iter(words[at:]), "")
+    if check not in PARIKSHA_READING_CHECKS:
         return frozenset()
-    allowed = PARIKSHA_READING_CHECKS[words[at]]
+    allowed = PARIKSHA_READING_CHECKS[check]
     rest = words[at + 1 :]
     if len(rest) % 2 or any(has_dynamic_markers(word) for word in rest):
         return frozenset()
     values: set[int] = set()
     for offset in range(0, len(rest), 2):
-        if rest[offset] not in allowed or rest[offset + 1].startswith("-"):
+        option, value = rest[offset : offset + 2]
+        if option not in allowed or value.startswith("-"):
             return frozenset()
         values.add(at + 1 + offset + 1)
     return frozenset(values)
@@ -5859,7 +5860,6 @@ def generic_mutation_paths(
     name: str,
     args: list[str],
     cwd: Path,
-    *,
     read_namespaces: tuple[Path, ...] = (),
     program_at: int | None = None,
 ) -> list[Path] | None:
@@ -5905,21 +5905,23 @@ def generic_mutation_paths(
         # itself unless told otherwise, so the folder is a target too
         # (`pnpm --dir .githooks pack`).
         folder, subcommand = selected
-        after_words = args[subcommand + 1 :]
-        # `exec`'s program, when the slot is empty (`--` or nothing before it).
-        program = (
-            (1 if after_words[:1] == ["--"] else 0)
-            if args[subcommand] == "exec" else None
-        )
-        if program is not None and (program >= len(after_words) or after_words[program].startswith("-")):
-            program = None
+        verb, *after_words = args[subcommand:]
+        match verb:
+            case "exec":
+                # `exec`'s program, when the slot is empty (`--` or nothing
+                # before it); none when what follows reads as an option.
+                program = 1 if after_words[:1] == ["--"] else 0
+                if next(iter(after_words[program:]), "-").startswith("-"):
+                    program = None
+            case _:
+                program = None
         before = generic_mutation_paths(name, args[:subcommand], cwd, read_namespaces=read_namespaces)
         after = generic_mutation_paths(
             name, after_words, folder, read_namespaces=read_namespaces, program_at=program,
         )
         if before is None or after is None:
             return None
-        return before + after + ([folder] if args[subcommand] == "pack" else [])
+        return before + after + ([folder] if verb == "pack" else [])
     turbo_run = (name == "turbo" and args[:1] == ["run"]) or (
         name == "pnpm" and args[:2] == ["turbo", "run"]
     )
@@ -5936,10 +5938,9 @@ def generic_mutation_paths(
         if start is not None else frozenset()
     )
     for index, item in enumerate(args):
-        if index in read_values:
-            continue
-        if turbo_run and item.startswith("--filter="):
-            # Turbo filters are graph selectors rather than filesystem paths.
+        if index in read_values or turbo_run and item.startswith("--filter="):
+            # What a reading check reads; and Turbo filters are graph
+            # selectors rather than filesystem paths.
             continue
         attached = "=" in item
         candidate = shell_option_value(item) if attached else item
@@ -5957,7 +5958,7 @@ def generic_mutation_paths(
             # command-specific. Never reinterpret the complete token as a safe
             # relative path under the worktree.
             return None
-        if index == program_index:
+        if index in {program_index}:
             # The program pnpm runs, not a place the command writes: after the
             # dynamic-marker refusal above, `/bin/bash` reads as `bash` does.
             continue
@@ -6061,27 +6062,28 @@ def runner_runs_shell_program(name: str, args: list[str]) -> bool:
         if not shell_options:
             return True
         slot = args[verb + 1 :]
-    index = 0
-    while index < len(slot):
-        word = slot[index]
-        index += 1
+    words = iter(slot)
+    for word in words:
         if word == "--":
             return False
-        if not word.startswith("-") or word == "-":
-            if name == "mise":
-                # `mise exec node@20 -c <cmd>`: tool versions come first.
-                continue
+        if not word.startswith("-") or not word[1:]:
+            match name:
+                case "mise":
+                    # `mise exec node@20 -c <cmd>`: tool versions come first.
+                    continue
             return False
         option, attached, _ = word.partition("=")
         if option in shell_options:
             return True
         if option in values:
             if not attached:
-                index += 1
+                next(words, None)
             continue
         if option in flags:
             continue
-        if not option.startswith("--") and len(option) > 2 and all(f"-{letter}" in flags for letter in option[1:]):
+        # A cluster of the slot's flags (`-yq`); a single letter is one of
+        # them only as listed above, and `--` is no letter of any.
+        if re.fullmatch(r"-[A-Za-z]+", option) and all(f"-{letter}" in flags for letter in option[1:]):
             continue
         return True
     return False
@@ -6167,8 +6169,8 @@ def runner_interpreter(word: str) -> InterpreterOptions | None:
     """The option table of an interpreter word on a runner's line, with a
     package version dropped (`npx node@20`, `pnpm dlx tsx@4`)."""
     name = os.path.basename(word)
-    if "@" in name[1:]:
-        name = name[0] + name[1:].partition("@")[0]
+    # A leading `@` is a scope's, not a version's.
+    name = name[:1] + name[1:].partition("@")[0]
     if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", name):
         return PYTHON_OPTIONS
     return RUNNER_INTERPRETERS.get(name)

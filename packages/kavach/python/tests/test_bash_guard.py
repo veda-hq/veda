@@ -182,6 +182,24 @@ class ChangedDirectories(GuardRun):
         self.assert_allows("cd ,x && git push origin main")
 
 
+class WordsTheShellReadsOtherwise(GuardRun):
+    def test_an_assignment_that_ends_in_git_is_no_git_call_s_variable(self) -> None:
+        # bash runs `push` here, not git.
+        self.assert_allows("GIT_DIR=$X/git push origin main", cwd=self.repository("a"))
+
+    def test_a_case_word_s_substitution_keeps_its_cd_to_itself(self) -> None:
+        self.assert_allows(
+            "case $(cd $X; true) in a) true;; b) git push origin main;; esac", cwd=self.repository("a")
+        )
+
+    def test_a_case_word_s_substitution_ends_no_subshell_around_the_case(self) -> None:
+        self.assert_refuses(
+            "( cd $X; case $(echo a) in a) git push origin main;; esac )",
+            "BLOCKED: cannot statically resolve the directory '$X'.",
+            cwd=self.repository("a"),
+        )
+
+
 class ConfigOverrides(GuardRun):
     PLUS = "BLOCKED: '-c remote.origin.push=+a:b' sets a forcing '+' push refspec for this command."
 

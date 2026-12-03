@@ -6909,6 +6909,511 @@ class DeviceAndSegmentsTest(CompilesCleanly):
                 )
 
 
+class RunnerProgramSlotsTest(CompilesCleanly):
+    """`runner_verb_index` to `runner_program`'s npm slot, called directly."""
+
+    @staticmethod
+    def build(base: Path) -> None:
+        def manifest(folder: Path, scripts: dict[str, str]) -> None:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "package.json").write_text(json.dumps({"name": folder.name, "scripts": scripts}))
+
+        (base / "ws").mkdir()
+        (base / "ws" / "pnpm-workspace.yaml").write_text("packages:\n  - 'pkgs/*'\n")
+        manifest(base / "ws", {"rootonly": "x"})
+        manifest(base / "ws" / "pkgs" / "a", {"both": "x", "aonly": "x"})
+        manifest(base / "ws" / "pkgs" / "b", {"both": "x"})
+        (base / "ws" / "sub").mkdir()
+        manifest(base / "plain", {"pscript": "x"})
+        # A workspace with no manifest of its own, inside a package.
+        (base / "plain" / "inner").mkdir()
+        (base / "plain" / "inner" / "pnpm-workspace.yaml").write_text("packages:\n  - 'pkgs/*'\n")
+        (base / "bare").mkdir()
+        (base / "wsnopkg" / "sub").mkdir(parents=True)
+        (base / "wsnopkg" / "pnpm-workspace.yaml").write_text("packages:\n  - 'pkgs/*'\n")
+        # A pattern `workspace_packages` does not follow.
+        (base / "wsbad").mkdir()
+        (base / "wsbad" / "pnpm-workspace.yaml").write_text("packages:\n  - '!x'\n")
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+        self.build(self.base)
+
+    def program(self, name: str, where: str, words: str) -> object:
+        """`runner_program`'s answer, its paths relative to the test's folder
+        (each bin folder above it read as `^`)."""
+        found = MODULE.runner_program(name, words.split(), self.base / where)
+        if not isinstance(found, MODULE.RunnerProgram):
+            return found
+
+        def relative(place: Path | None) -> str | None:
+            if place is None:
+                return None
+            return place.relative_to(self.base).as_posix() if place.is_relative_to(self.base) else "^"
+
+        bins = [relative(place) for place in found.bins]
+        bins = [place for place in bins if place != "^"] + (["^"] if "^" in bins else [])
+        return (found.index, relative(found.folder), tuple(bins), relative(found.also), found.fetched, found.packaged)
+
+    def test_runner_verb_index(self) -> None:
+        for name, args, index in (
+            ("npm", ["-s", "x"], 1),
+            ("npm", ["-s", "-q", "x"], 2),
+            ("mise", ["-s", "x"], None),
+            ("yarn", ["-s", "x"], None),
+            ("bun", ["-s", "x"], None),
+            ("npm", [], 0),
+            ("npm", ["install", "-x"], 0),
+            ("npm", ["--prefix"], 2),
+            ("npm", ["--prefix", "-s", "x"], 2),
+            ("npm", ["--prefix", "x", "install"], 2),
+            ("npm", ["--prefix=x", "install"], 1),
+            ("npm", ["--prefix=x", "-s", "install"], 2),
+            ("npm", ["--prefix=x", "--prefix", "y", "install"], 3),
+            ("npm", ["--bogus", "install"], None),
+            ("pnpm", ["--config.x=1", "add"], 1),
+            ("pnpm", ["--config.x=1", "-r", "add"], 2),
+            ("pnpm", ["--config.x", "add"], None),
+            ("npm", ["--config.x=1", "install"], None),
+            ("mise", ["--config.x=1"], None),
+            ("yarn", ["--config.x=1"], None),
+            ("yarn", ["--x=1"], None),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(MODULE.runner_verb_index(name, args), index)
+        # A name read off a command line equals the literal, but is another object.
+        self.assertEqual(MODULE.runner_verb_index("".join(("pn", "pm")), ["--config.x=1", "add"]), 1)
+
+    def test_runner_runs_inline_program(self) -> None:
+        for name, args, inline in (
+            ("npm", ["--prefix"], False),
+            ("npm", ["-s"], False),
+            ("npx", ["node", "-e", "1"], True),
+            ("npx", ["node", "x.js"], False),
+            ("npx", ["-y", "node", "-e", "1"], True),
+            ("npm", ["--prefix", "x", "install", "node", "-e", "1"], False),
+            ("npm", ["--prefix", "x", "exec", "node", "-e", "1"], True),
+            ("npm", ["exec", "node", "-e", "1"], True),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIs(MODULE.runner_runs_inline_program(name, args), inline)
+
+    def test_interpreter_reads_program_text(self) -> None:
+        node, python = MODULE.NODE_OPTIONS, MODULE.PYTHON_OPTIONS
+        for table, args, reads in (
+            (node, [], True),
+            (node, ["--"], True),
+            (node, ["--", "-"], True),
+            (node, ["--", ""], False),
+            (node, ["--", "+"], False),
+            (node, ["--", "x.js"], False),
+            (node, ["--", "-", "x.js"], True),
+            (node, [""], False),
+            (node, ["+x"], False),
+            (node, ["-"], True),
+            (node, ["x.js", "-"], False),
+            (node, ["run"], True),
+            (node, ["run", "run"], False),
+            (node, ["run", "x.ts"], False),
+            (node, ["run", "-"], True),
+            (node, ["-v"], False),
+            (node, ["-v", "x.js"], False),
+            (node, ["-v", "-e", "1"], True),
+            (node, ["--version"], False),
+            (node, ["--version", "-"], True),
+            (node, ["--test", "--eval=1"], True),
+            (node, ["-r"], True),
+            (node, ["-r", "x"], True),
+            (node, ["-r", "x", "y.js"], False),
+            (node, ["-r", "x", "-e", "1"], True),
+            (node, ["-r", "-v"], True),
+            (node, ["-r", "data:x"], True),
+            (node, ["-r", "data:x", "y.js"], True),
+            (node, ["--import"], True),
+            (node, ["--import", "--version"], True),
+            (node, ["--import", "x", "y.js"], False),
+            (node, ["--import", "data:x", "y.js"], True),
+            (node, ["--import=data:x", "y.js"], True),
+            (node, ["--import=x", "y.js"], False),
+            (node, ["--import=x", "--version"], False),
+            (node, ["-T"], True),
+            (node, ["-T", "y.js"], False),
+            (node, ["--no-warnings", "y.js"], False),
+            (node, ["--bogus"], True),
+            (node, ["--bogus=1", "y.js"], False),
+            (node, ["-rx", "y.js"], False),
+            (node, ["-rx", "-v"], False),
+            (node, ["-r=x", "y.js"], False),
+            (node, ["-rdata:x"], True),
+            (node, ["-rdata:x", "y.js"], True),
+            (node, ["-r-data:x", "y.js"], False),
+            (node, ["-x"], True),
+            (node, ["-x", "y.js"], True),
+            (node, ["-x=1", "y.js"], True),
+            (node, ["-pe"], True),
+            (python, ["-I", "x.py"], False),
+            (python, ["-IB"], True),
+            (python, ["-IB", "-V"], False),
+            (python, ["-Ic"], True),
+            (python, ["-h", "x.py"], False),
+            (python, ["-Wignore", "x.py"], False),
+            (python, ["-W", "x", "x.py"], False),
+            (python, ["-Wdata:x", "x.py"], True),
+            (python, ["-Iq", "x.py"], False),
+        ):
+            with self.subTest(table=table is node, args=args):
+                self.assertIs(MODULE.interpreter_reads_program_text(table, args), reads)
+
+    def test_npm_sets_program_config(self) -> None:
+        for args, sets in (
+            ([], False),
+            (["--"], False),
+            (["--", "--userconfig"], False),
+            (["-", "--userconfig=x"], True),
+            (["", "--userc"], True),
+            (["+", "--node-o"], True),
+            (["-x", "--scr"], True),
+            (["--u"], True),
+            (["--g"], True),
+            (["--glob"], True),
+            (["--global"], False),
+            (["--global", "--x"], False),
+            (["--x"], False),
+            (["--=x"], True),
+            (["--NODE_O"], True),
+            (["-u"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.npm_sets_program_config(args), sets)
+
+    def test_package_scripts(self) -> None:
+        plain = self.base / "plain"
+        (plain / "sub").mkdir()
+        (self.base / "bad").mkdir()
+        (self.base / "bad" / "package.json").write_text("{")
+        (self.base / "bytes").mkdir()
+        (self.base / "bytes" / "package.json").write_bytes(b'{"scripts": {"\xff": 1}}')
+        (self.base / "folder" / "package.json").mkdir(parents=True)
+        (self.base / "list").mkdir()
+        (self.base / "list" / "package.json").write_text("[]")
+        (self.base / "other").mkdir()
+        (self.base / "other" / "package.json").write_text('{"scripts": ["a"]}')
+        none = frozenset()
+        for where, moved, scripts in (
+            ("plain/sub", None, {"pscript"}),
+            ("plain/sub", False, {"pscript"}),
+            ("plain/sub", True, none),
+            ("plain", True, {"pscript"}),
+            ("plain", False, {"pscript"}),
+            ("bare", False, none),
+            ("bare", True, none),
+            ("bad", False, none),
+            ("bad", True, none),
+            ("bytes", False, none),
+            ("bytes", True, none),
+            ("folder", False, none),
+            ("folder", True, none),
+            ("list", True, none),
+            ("other", True, none),
+        ):
+            with self.subTest(where=where, moved=moved):
+                folder = self.base / where
+                found = MODULE.package_scripts(folder) if moved is None else MODULE.package_scripts(folder, moved)
+                self.assertEqual(found, scripts)
+
+    def test_pnpm_bins(self) -> None:
+        def bins(where: str, recursive: bool, moved: bool) -> tuple[str, ...]:
+            found = MODULE.pnpm_bins(self.base / where, recursive, moved)
+            return tuple(place.relative_to(self.base).as_posix() for place in found)
+
+        for where, recursive, moved, places in (
+            ("plain", False, False, ("plain/node_modules/.bin",)),
+            ("plain", True, False, ()),
+            ("plain/sub", False, True, ("plain/sub/node_modules/.bin",)),
+            ("bare", False, False, ()),
+            ("bare", True, False, ()),
+            ("ws/pkgs/a", False, False, ("ws/pkgs/a/node_modules/.bin", "ws/node_modules/.bin")),
+            ("ws/pkgs/a", True, False, ("ws/node_modules/.bin",)),
+            ("ws/sub", False, False, ("ws/node_modules/.bin", "ws/node_modules/.bin")),
+            ("ws/sub", False, True, ("ws/sub/node_modules/.bin", "ws/node_modules/.bin")),
+            ("wsnopkg/sub", False, False, ("wsnopkg/node_modules/.bin",)),
+        ):
+            with self.subTest(where=where, recursive=recursive, moved=moved):
+                (self.base / where).mkdir(parents=True, exist_ok=True)
+                self.assertEqual(bins(where, recursive, moved), places)
+
+    def test_yarn_and_other_names(self) -> None:
+        for name, words, found in (
+            ("zz", "dlx", False),
+            ("x", "uname", False),
+            ("yarn", "dlx", None),
+            ("yarn", "run dlx", False),
+            ("yarn", "run x dlx", None),
+            ("yarn", "x dlx", None),
+            ("yarn", "a dlx", None),
+            ("yarn", "x run dlx", None),
+            ("yarn", "run dlx -- dlx", False),
+            ("yarn", "-- dlx", False),
+            ("yarn", "", False),
+            ("yarn", "add x", False),
+            ("yarn", "x run", False),
+        ):
+            with self.subTest(name=name, words=words):
+                self.assertEqual(self.program(name, "bare", words), found)
+
+    def test_pnpm_global_options(self) -> None:
+        for where, words, found in (
+            ("bare", "--reporter", False),
+            ("bare", "--dir", False),
+            ("bare", "-r", False),
+            ("bare", "recursive", False),
+            ("bare", "exec", False),
+            ("bare", "add", False),
+            ("bare", "", False),
+            ("bare", "uname", (0, "bare", (), None, False, False)),
+            ("bare", "--reporter=x add uname", False),
+            ("bare", "--reporter x add uname", False),
+            ("bare", "--reporter=x uname", (1, "bare", (), None, False, False)),
+            ("bare", "--reporter x uname", (2, "bare", (), None, False, False)),
+            ("bare", "--config.x add", None),
+            ("bare", "--config.x=1 add", False),
+            ("bare", "--config.x=1 uname", (1, "bare", (), None, False, False)),
+            ("bare", "--bogus=x add", None),
+            ("bare", "--a=x add", None),
+            ("bare", "--zz=x add", None),
+            ("bare", "--color=always add", False),
+            ("bare", "--color add", False),
+            ("bare", "-y uname", (1, "bare", (), None, False, False)),
+            ("bare", "add -x", False),
+            ("plain", "uname", (0, "plain", ("plain/node_modules/.bin",), None, False, False)),
+            ("plain", "recursive uname", (1, "plain", (), None, False, False)),
+            ("plain", "multi uname", (1, "plain", (), None, False, False)),
+            ("plain", "-r uname", (1, "plain", (), None, False, False)),
+            ("plain", "-y -r uname", (2, "plain", (), None, False, False)),
+            ("plain", "pscript", False),
+            ("plain", "recursive pscript", False),
+            ("ws", "recursive uname", (1, "ws", ("ws/node_modules/.bin",), "ws", False, False)),
+            ("ws", "-r uname", (1, "ws", ("ws/node_modules/.bin",), "ws", False, False)),
+            ("ws", "-r both", False),
+            ("ws", "-r aonly", False),
+            ("ws", "-r rootonly", (1, "ws", ("ws/node_modules/.bin",), "ws", False, False)),
+            ("ws", "-r --include-workspace-root rootonly", False),
+            ("ws", "rootonly", False),
+            ("ws/pkgs/a", "aonly", False),
+            ("wsbad", "-r uname", None),
+            ("wsbad", "uname", (0, "wsbad", ("wsbad/node_modules/.bin",), None, False, False)),
+            ("ws/pkgs/a", "-r uname", (1, "ws/pkgs/a", ("ws/node_modules/.bin",), "ws", False, False)),
+        ):
+            with self.subTest(where=where, words=words):
+                self.assertEqual(self.program("pnpm", where, words), found)
+
+    def test_pnpm_selectors(self) -> None:
+        a_bins = ("ws/pkgs/a/node_modules/.bin", "ws/node_modules/.bin")
+        inner_bins = ("plain/inner/node_modules/.bin",)
+        for where, words, found in (
+            ("ws/sub", "-w uname", (1, "ws", ("ws/node_modules/.bin", "ws/node_modules/.bin"), None, False, False)),
+            (
+                "wsnopkg/sub", "-w uname",
+                (1, "wsnopkg", ("wsnopkg/node_modules/.bin", "wsnopkg/node_modules/.bin"), None, False, False),
+            ),
+            (
+                "wsnopkg/sub", "--workspace-root uname",
+                (1, "wsnopkg", ("wsnopkg/node_modules/.bin", "wsnopkg/node_modules/.bin"), None, False, False),
+            ),
+            ("bare", "-w uname", None),
+            ("ws", "--dir missing uname", None),
+            ("ws", "--dir=missing uname", None),
+            ("ws", "-C missing uname", None),
+            ("ws", "-C=missing uname", None),
+            ("ws", "--filter a uname", (2, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "--filter=a uname", (1, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "--filter nothere uname", None),
+            ("ws", "--filter a --filter b uname", None),
+            ("ws", "-w --filter a uname", None),
+            ("ws", "--filter a -w uname", None),
+            ("ws", "--filter=nothere uname", None),
+            ("ws", "--filter=nothere both", False),
+            ("ws", "--filter=nothere aonly", None),
+            ("plain", "--filter=nothere uname", (1, "plain", (), None, False, False)),
+            ("plain", "--filter nothere uname", (2, "plain", (), None, False, False)),
+            ("plain", "--filter=nothere pscript", False),
+            ("ws", "--dir pkgs/a uname", (2, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "--dir=pkgs/a uname", (1, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "--dir pkgs/a both", False),
+            ("ws", "--dir pkgs/a rootonly", (2, "ws/pkgs/a", a_bins, None, False, False)),
+            ("plain", "--dir missing uname", None),
+            ("plain", "--dir=missing uname", None),
+            ("plain", "-C missing uname", None),
+            ("plain", "--filter a --filter b uname", None),
+            ("plain", "-w --filter a uname", None),
+            ("plain", "--filter a -w uname", None),
+            ("plain", "--filter a --reporter x -w uname", None),
+            ("plain/inner", "-r --include-workspace-root pscript", (2, "plain/inner", inner_bins, "plain/inner", False, False)),
+            ("plain/inner", "-r pscript", (1, "plain/inner", inner_bins, "plain/inner", False, False)),
+            ("plain/inner", "pscript", False),
+        ):
+            with self.subTest(where=where, words=words):
+                self.assertEqual(self.program("pnpm", where, words), found)
+
+    def test_pnpm_settings_and_fail_closed_verbs(self) -> None:
+        for words, found in (
+            ("config set x", None),
+            ("config delete x", None),
+            ("config get x", False),
+            ("config", False),
+            ("c", False),
+            ("c set x", None),
+            ("set x", None),
+            ("-r config set x", None),
+            ("-r config get x", False),
+            ("-r c", False),
+            ("--reporter x config set y", None),
+            ("--reporter x config delete y", None),
+            ("--reporter x config get y", False),
+            ("-r -r -r config set y", None),
+            ("-r -r -r config get y", False),
+            ("-r -r config set y", None),
+            ("with 1 x", None),
+            ("create x", None),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(self.program("pnpm", "bare", words), found)
+
+    def test_pnpm_exec_and_dlx_slot(self) -> None:
+        a_bins = ("ws/pkgs/a/node_modules/.bin", "ws/node_modules/.bin")
+        plain_bins = ("plain/node_modules/.bin",)
+        for where, words, found in (
+            ("plain", "exec uname", (1, "plain", plain_bins, None, False, False)),
+            ("plain", "dlx uname", (1, "plain", (), None, True, False)),
+            ("plain", "-r exec uname", (2, "plain", (), None, False, False)),
+            ("plain", "-r dlx uname", (2, "plain", (), None, True, False)),
+            ("plain", "-r -r exec uname", (3, "plain", (), None, False, False)),
+            ("plain", "--reporter x exec uname", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec --package x uname", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec --package=x uname", (2, "plain", plain_bins, None, False, False)),
+            ("plain", "dlx --package x uname", (3, "plain", (), None, True, True)),
+            ("plain", "dlx --package=x uname", (2, "plain", (), None, True, True)),
+            ("plain", "dlx -y --package x uname", (4, "plain", (), None, True, True)),
+            ("plain", "dlx --package x -y uname", (4, "plain", (), None, True, True)),
+            ("plain", "dlx -y uname", (2, "plain", (), None, True, False)),
+            ("plain", "dlx --reporter x uname", (3, "plain", (), None, True, False)),
+            ("plain", "dlx --allow-build x uname", (3, "plain", (), None, True, False)),
+            ("plain", "dlx --cpu x uname", (3, "plain", (), None, True, False)),
+            ("plain", "exec --cpu x uname", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec -- -x", (2, "plain", plain_bins, None, False, False)),
+            ("plain", "exec -- uname", (2, "plain", plain_bins, None, False, False)),
+            ("plain", "exec -y -- -x", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec --", False),
+            ("plain", "exec -y --", False),
+            ("plain", "exec - uname", None),
+            ("plain", "exec -y", False),
+            ("plain", "exec --reporter", False),
+            ("plain", "exec --reporter x", False),
+            ("plain", "exec --reporter -y", False),
+            ("plain", "exec --reporter=x -y uname", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec --reporter -y uname", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec --dir", None),
+            ("plain", "exec --dir sub uname", (3, "plain/sub", ("plain/sub/node_modules/.bin",), None, False, False)),
+            ("plain", "exec -C=sub uname", (2, "plain/sub", ("plain/sub/node_modules/.bin",), None, False, False)),
+            ("ws", "exec --dir pkgs/a uname", (3, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "exec --dir=pkgs/a uname", (2, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "exec --dir $X uname", None),
+            ("ws", "--dir pkgs/a exec --dir pkgs/b uname", None),
+            ("ws", "-w exec --dir pkgs/b uname", None),
+            ("ws", "exec --filter a uname", (3, "ws", (), "ws", False, False)),
+            ("ws", "exec -r uname", (2, "ws", (), "ws", False, False)),
+            ("ws", "exec -w uname", (2, "ws", (), "ws", False, False)),
+            ("ws", "-r exec uname", (2, "ws", ("ws/node_modules/.bin",), "ws", False, False)),
+            ("ws", "dlx uname", (1, "ws", (), None, True, False)),
+            ("plain", "exec --bogus uname", None),
+            ("plain", "exec --bogus=1 uname", None),
+            ("plain", "exec -y uname", (2, "plain", plain_bins, None, False, False)),
+            ("plain", "exec uname -x", (1, "plain", plain_bins, None, False, False)),
+        ):
+            with self.subTest(where=where, words=words):
+                self.assertEqual(self.program("pnpm", where, words), found)
+
+    def test_npm_and_npx(self) -> None:
+        up = ("bare/node_modules/.bin", "node_modules/.bin", "^")
+        for name, words, found in (
+            ("npm", "", False),
+            ("npm", "-s", False),
+            ("npm", "--prefix", False),
+            ("npm", "--prefix=x", False),
+            ("npm", "--prefix x", False),
+            ("npm", "--bogus exec x", None),
+            ("npm", "--userconfig x exec x", None),
+            ("npm", "exec uname", (1, "bare", up, None, True, False)),
+            ("npm", "x uname", (1, "bare", up, None, True, False)),
+            ("npm", "-s exec uname", (2, "bare", up, None, True, False)),
+            ("npm", "-s -q exec uname", (3, "bare", up, None, True, False)),
+            ("npm", "--loglevel x exec uname", (3, "bare", up, None, True, False)),
+            ("npm", "--prefix x exec uname", (3, "bare", (), None, True, False)),
+            ("npm", "--prefix=x exec uname", (2, "bare", (), None, True, False)),
+            ("npm", "--prefix=x -s exec uname", (3, "bare", (), None, True, False)),
+            ("npm", "--prefix -s exec uname", (3, "bare", (), None, True, False)),
+            ("npm", "-w x exec uname", (3, "bare", (), None, True, False)),
+            ("npm", "init", False),
+            ("npm", "init x", None),
+            ("npm", "init -y", False),
+            ("npm", "-s init", False),
+            ("npm", "-s init -y", False),
+            ("npm", "-s init x", None),
+            ("npm", "-s -q init", False),
+            ("npm", "create x", None),
+            ("npm", "innit x", None),
+            ("npm", "explore x -- ls", None),
+            ("npm", "view x", False),
+            ("npm", "config set x", None),
+            ("npm", "config delete x", None),
+            ("npm", "config get x", False),
+            ("npm", "config", False),
+            ("npm", "c", False),
+            ("npm", "c set x", None),
+            ("npm", "set x", None),
+            ("npm", "-s config set x", None),
+            ("npm", "-s config get x", False),
+            ("npm", "--prefix x config set y", None),
+            ("npm", "--prefix x config get y", False),
+            ("npm", "-s -q -y config set x", None),
+            ("npm", "exec", False),
+            ("npm", "exec --", False),
+            ("npm", "exec -- -x", (2, "bare", up, None, True, False)),
+            ("npm", "exec -- uname", (2, "bare", up, None, True, False)),
+            ("npm", "exec -y -- -x", (3, "bare", up, None, True, False)),
+            ("npm", "exec - uname", None),
+            ("npm", "exec -p x uname", (3, "bare", (), None, True, True)),
+            ("npm", "exec -p=x uname", (2, "bare", (), None, True, True)),
+            ("npm", "exec -p", False),
+            ("npm", "exec -p -y", False),
+            ("npm", "exec -p -y uname", (3, "bare", (), None, True, True)),
+            ("npm", "exec -p=x -y uname", (3, "bare", (), None, True, True)),
+            ("npm", "exec --ws uname", (2, "bare", (), None, True, False)),
+            ("npm", "exec --workspaces uname", (2, "bare", (), None, True, False)),
+            ("npm", "exec -y uname", (2, "bare", up, None, True, False)),
+            ("npm", "exec --bogus uname", None),
+            ("npm", "exec -w x uname", (3, "bare", (), None, True, False)),
+            ("npm", "exec --allow-scripts x uname", (3, "bare", up, None, True, False)),
+            ("npm", "exec uname -x", (1, "bare", up, None, True, False)),
+            ("npx", "", False),
+            ("npx", "uname", (0, "bare", up, None, True, False)),
+            ("npx", "-y uname", (1, "bare", up, None, True, False)),
+            ("npx", "-s uname", None),
+            ("npx", "--ws uname", (1, "bare", (), None, True, False)),
+            ("npx", "-p x uname", (2, "bare", (), None, True, True)),
+            ("npx", "-p=x -y uname", (2, "bare", (), None, True, True)),
+            ("npx", "--", False),
+            ("npx", "-- uname", (1, "bare", up, None, True, False)),
+            ("npx", "--userconfig x", None),
+            ("npx", "init x", (0, "bare", up, None, True, False)),
+            ("npx", "config set x", (0, "bare", up, None, True, False)),
+        ):
+            with self.subTest(name=name, words=words):
+                self.assertEqual(self.program(name, "bare", words), found)
+
+
 class TextToolsAndCurlTest(CompilesCleanly):
     def test_xargs(self) -> None:
         for args, read_only in (

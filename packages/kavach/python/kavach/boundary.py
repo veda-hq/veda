@@ -6836,28 +6836,21 @@ def has_inline_interpreter_program(name: str, args: list[str]) -> bool:
         # CPython accepts interpreter flags before ``-c`` in the same short
         # option word (for example ``-Ic``). ``-W`` and ``-X`` consume the
         # remainder as their own value, so a later c is not another option.
-        index = 0
-        while index < len(args):
-            item = args[index]
+        words = iter(args)
+        for item in words:
             if item == "--" or not item.startswith("-"):
                 return False
             if item in {"-W", "-X"}:
-                if index + 1 >= len(args):
-                    return False
-                index += 2
-                continue
-            if item.startswith(("-W", "-X")) and len(item) > 2:
-                index += 1
+                # The next word is the option's value.
+                next(words, None)
                 continue
             if item.startswith("--"):
-                index += 1
                 continue
-            for option in item[1:]:
+            for option in item.removeprefix("-"):
                 if option == "c":
                     return True
                 if option in {"W", "X"}:
                     break
-            index += 1
         return False
 
     short_options = NON_SHELL_INLINE_INTERPRETERS.get(name)
@@ -6879,12 +6872,13 @@ def has_inline_interpreter_program(name: str, args: list[str]) -> bool:
             *ALL_OPERAND_MUTATORS,
             *NAVIGATION_COMMANDS,
             *READ_ONLY_COMMANDS,
+            *GENERIC_SCOPED_COMMANDS,
         }
         # An unrecognized executable may itself be an interpreter (for
         # example pwsh -Command). No option-name heuristic can prove opaque
         # program text safe, so only commands with an explicit parser or a
         # reviewed worktree-scoped contract reach generic operand analysis.
-        return name not in parsed_commands | GENERIC_SCOPED_COMMANDS
+        return name not in parsed_commands
     long_options = (
         {"--eval", "--print"} if name in {"bun", "node", "nodejs"} else set()
     )
@@ -7080,37 +7074,35 @@ def reviewed_cli_words(command: str) -> list[str] | None:
 
     words: list[str] = []
     current: list[str] | None = None
-    index = 0
-    while index < len(command):
-        character = command[index]
+    characters = iter(command)
+    for character in characters:
         if character in " \t":
             if current is not None:
                 words.append("".join(current))
                 current = None
-            index += 1
             continue
         if current is None:
             if character == "=":
                 return None
             current = []
         if character == "'":
-            end = command.find("'", index + 1)
-            if end < 0:
+            for quoted in characters:
+                if quoted == "'":
+                    break
+                current.append(quoted)
+            else:
                 return None
-            current.append(command[index + 1 : end])
-            index = end + 1
         elif character == '"':
-            end = command.find('"', index + 1)
-            if end < 0:
+            for quoted in characters:
+                if quoted == '"':
+                    break
+                if quoted in REVIEWED_DOUBLE_QUOTED_UNSAFE:
+                    return None
+                current.append(quoted)
+            else:
                 return None
-            text = command[index + 1 : end]
-            if any(unsafe in text for unsafe in REVIEWED_DOUBLE_QUOTED_UNSAFE):
-                return None
-            current.append(text)
-            index = end + 1
         elif character in REVIEWED_BARE:
             current.append(character)
-            index += 1
         else:
             return None
     if current is not None:
@@ -7153,19 +7145,17 @@ def declared_path_values(
     values: list[str] = []
     options = subcommand.path_options
     operands_only = False
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    for word in words:
         if not operands_only:
             if word == "--":
                 operands_only = True
                 continue
             if word in options:
-                if index >= len(args):
+                path = next(words, None)
+                if path is None:
                     return None
-                values.append(args[index])
-                index += 1
+                values.append(path)
                 continue
             attached = next(
                 (
@@ -7179,8 +7169,6 @@ def declared_path_values(
             if attached is not None:
                 value = word[len(attached) :]
                 values.append(value[1:] if value.startswith("=") else value)
-                continue
-            if word.startswith("-") and not subcommand.path_operands:
                 continue
         # An operand path is confined even when it starts with `-`: a CLI
         # may read `-x/../../r.md` as one, and `--lint` resolves inside.
@@ -7233,12 +7221,12 @@ def reviewed_cli_named(
 ) -> ReviewedCLIEntry | None:
     """The reviewed CLI whose program opens ``command``, admitted or not."""
 
-    first = command.strip().split(maxsplit=1)
+    words = command.split()
     return next(
         (
             entry
             for entry in entries
-            if first and first[0] == entry.program and not judged_here(entry.program)
+            if words and words[0] == entry.program and not judged_here(entry.program)
         ),
         None,
     )
@@ -7281,7 +7269,7 @@ def install_uses_directory_mode(args: list[str]) -> bool:
             return True
         if item.startswith("--") or not item.startswith("-"):
             continue
-        for option in item[1:]:
+        for option in item.removeprefix("-"):
             if option == "d":
                 return True
             if option in value_options:
@@ -7313,13 +7301,11 @@ def install_long_options_are_unambiguous(args: list[str]) -> bool:
         "--suffix",
         "--target-directory",
     }
-    index = 0
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if item == "--":
             return True
         if not item.startswith("--"):
-            index += 1
             continue
         option, separator, value = item.partition("=")
         if option in flags:
@@ -7327,18 +7313,15 @@ def install_long_options_are_unambiguous(args: list[str]) -> bool:
                 option not in {"--backup", "--context"} or not value
             ):
                 return False
-            index += 1
             continue
         if option not in values:
             return False
         if separator:
             if not value:
                 return False
-            index += 1
             continue
-        if index + 1 >= len(args):
+        if next(words, None) is None:
             return False
-        index += 2
     return True
 
 
@@ -7348,41 +7331,34 @@ def sed_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
     positionals: list[str] = []
     program_from_option = False
     empty_suffix = False
-    index = 0
     options = True
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    # The word after the one being read, so `-i` can see whether `''` follows.
+    following = next(words, None)
+    while following is not None:
+        item, following = following, next(words, None)
         if options and item == "--":
             options = False
-            index += 1
             continue
         if options and item in {"-e", "--expression", "-f", "--file"}:
-            if index + 1 >= len(args):
+            if following is None:
                 return None
             program_from_option = True
-            index += 2
+            following = next(words, None)
             continue
         if options and any(
             item.startswith(prefix)
             for prefix in ("-e", "-f", "--expression=", "--file=")
         ):
             program_from_option = True
-            index += 1
             continue
-        if (
-            options
-            and item == "-i"
-            and index + 1 < len(args)
-            and args[index + 1] == ""
-        ):
+        if options and item == "-i" and following == "":
             empty_suffix = True
-            index += 2
+            following = next(words, None)
             continue
         if options and item.startswith("-"):
-            index += 1
             continue
         positionals.append(item)
-        index += 1
     # BSD sed reads `-i ''` as an empty suffix and the next positional as the
     # program; GNU sed reads `''` as the program and every positional as a
     # file. Which sed runs is unknown, so both readings' files are resolved.
@@ -7406,31 +7382,35 @@ def sed_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
 def find_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
     """Resolve paths changed by supported mutating ``find`` actions."""
 
-    index = 0
-    while index < len(args) and args[index] in {"-H", "-L", "-P"}:
-        index += 1
-    if index < len(args) and args[index] == "-D":
-        if index + 1 >= len(args):
+    words = iter(args)
+    # The first word not yet placed, or None once every word is.
+    word: str | None
+    for word in words:
+        if word not in {"-H", "-L", "-P"}:
+            break
+    else:
+        word = None
+    if word == "-D":
+        if next(words, None) is None:
             return None
-        index += 2
-    if index < len(args) and re.fullmatch(r"-O\d+", args[index]):
-        index += 1
-    if index < len(args) and args[index] == "--":
-        index += 1
-    elif index < len(args) and args[index].startswith("-"):
+        word = next(words, None)
+    if word is not None and re.fullmatch(r"-O\d+", word):
+        word = next(words, None)
+    if word == "--":
+        word = next(words, None)
+    elif word is not None and word.startswith("-"):
         # An unknown leading option makes the path/expression boundary
         # ambiguous. A mutating invocation must therefore fail closed.
         return None
 
+    rest = [] if word is None else [word, *words]
     roots: list[str] = []
-    while index < len(args):
-        item = args[index]
+    for item in rest:
         if item in {"!", "(", ")", ","} or item.startswith("-"):
             break
         roots.append(item)
-        index += 1
 
-    expression = args[index:]
+    expression = rest[len(roots):]
     if any(
         action in expression
         for action in {"-exec", "-execdir", "-ok", "-okdir"}
@@ -7448,17 +7428,15 @@ def find_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
         "-fprint0": 1,
         "-fprintf": 2,
     }
-    expression_index = 0
-    while expression_index < len(expression):
-        action = expression[expression_index]
+    actions = iter(expression)
+    for action in actions:
         value_count = output_action_values.get(action)
         if value_count is None:
-            expression_index += 1
             continue
-        if expression_index + value_count >= len(expression):
+        values = [next(actions, None) for _ in range(value_count)]
+        if None in values:
             return None
-        destinations.append(expression[expression_index + 1])
-        expression_index += value_count + 1
+        destinations.append(values[0])
 
     return resolve_mutation_paths(destinations, cwd)
 
@@ -7467,36 +7445,30 @@ def truncate_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
     """Resolve files truncated by a supported GNU ``truncate`` invocation."""
 
     positionals: list[str] = []
-    index = 0
     options = True
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if options and item == "--":
             options = False
-            index += 1
             continue
         if options and item in {"-r", "--reference", "-s", "--size"}:
-            if index + 1 >= len(args):
+            if next(words, None) is None:
                 return None
-            index += 2
             continue
         if options and (
             re.fullmatch(r"-[rs].+", item)
             or item.startswith("--reference=")
             or item.startswith("--size=")
         ):
-            index += 1
             continue
         if options and (
             item in {"--help", "--io-blocks", "--no-create", "--version"}
             or re.fullmatch(r"-[co]+", item)
         ):
-            index += 1
             continue
         if options and item.startswith("-"):
             return None
         positionals.append(item)
-        index += 1
     return resolve_mutation_paths(positionals, cwd)
 
 
@@ -7555,7 +7527,7 @@ def dd_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
             continue
         if "=" not in item:
             return None
-        name, value = item.split("=", 1)[0], shell_option_value(item)
+        name, value = item.partition("=")[0], shell_option_value(item)
         if name not in operands:
             return None
         if name == "of":
@@ -7609,11 +7581,7 @@ def git_checkout_index_paths(args: list[str], cwd: Path) -> list[Path] | None:
         return None
     targets: list[Path] = []
     for prefix in prefixes:
-        named = (
-            ShellWord(prefix + "x", (*prefix.protected, True))
-            if isinstance(prefix, ShellWord) else prefix + "x"
-        )
-        target = resolve_shell_path(named, state[0])
+        target = resolve_shell_path(shell_suffixed(prefix, "x"), state[0])
         if target is None:
             return None
         targets.append(target.parent)
@@ -7625,10 +7593,12 @@ def metadata_mutation_paths(
 ) -> list[Path] | None:
     """Resolve files changed by chmod, chown, and chgrp."""
 
-    short_flags = {
-        "chmod": set("RfcvHLP"),
-        "chown": set("RcfhvnHLPx"),
-        "chgrp": set("RcfhvnHLPx"),
+    # Each value option maps to whether it names a reference file, which
+    # makes every positional a path.
+    short_flags, value_options = {
+        "chmod": (set("RfcvHLP"), {"--reference": True}),
+        "chown": (set("RcfhvnHLPx"), {"--from": False, "--reference": True}),
+        "chgrp": (set("RcfhvnHLPx"), {"--reference": True}),
     }[name]
     long_flags = {
         "--changes",
@@ -7643,27 +7613,21 @@ def metadata_mutation_paths(
         "--verbose",
         "--version",
     }
-    value_options = {"--reference"}
-    if name == "chown":
-        value_options.add("--from")
 
     positionals: list[str] = []
     reference_mode = False
-    index = 0
     options = True
     chmod_mode = re.compile(
         r"[ugoa]*[-+=][rwxXstugo]*(?:,[ugoa]*[-+=][rwxXstugo]*)*"
     )
-    while index < len(args):
-        item = args[index]
+    words = iter(args)
+    for item in words:
         if options and item == "--":
             options = False
-            index += 1
             continue
         if options and name == "chmod" and chmod_mode.fullmatch(item):
             positionals.append(item)
             options = False
-            index += 1
             continue
         matching_value = next(
             (
@@ -7674,26 +7638,21 @@ def metadata_mutation_paths(
             None,
         )
         if options and matching_value:
-            reference_mode = reference_mode or matching_value == "--reference"
-            if item == matching_value:
-                if index + 1 >= len(args):
-                    return None
-                index += 2
-            else:
-                index += 1
+            reference_mode = reference_mode or value_options[matching_value]
+            # `--reference r` takes the next word; `--reference=r` holds its
+            # value (no option here has an `=` of its own).
+            if "=" not in item and next(words, None) is None:
+                return None
             continue
         if options and item in long_flags:
-            index += 1
             continue
         if options and item.startswith("--"):
             return None
         if options and item.startswith("-"):
-            if len(item) == 1 or not set(item[1:]).issubset(short_flags):
+            if not item[1:] or not set(item[1:]).issubset(short_flags):
                 return None
-            index += 1
             continue
         positionals.append(item)
-        index += 1
 
     path_values = positionals if reference_mode else positionals[1:]
     return resolve_mutation_paths(path_values, cwd)

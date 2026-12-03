@@ -31,6 +31,7 @@ the README names that limit.
 
 from __future__ import annotations
 
+import itertools
 import os
 import subprocess
 from dataclasses import dataclass
@@ -144,6 +145,7 @@ BUN_INSTALLS = {"install", "i", "add", "a", "remove", "rm", "update", "link", "u
 # pnpm's options before its subcommand: the recursive-run ones veda uses.
 PNPM_GLOBAL_FLAGS = {"-r", "--recursive", "-w", "--workspace-root", "-s", "--silent", "--stream", "--parallel", "--aggregate-output", "--no-bail", "--bail", "--sort", "--no-sort", "--if-present"}
 PNPM_GLOBAL_VALUES = {"-C", "--dir", "-F", "--filter"}
+PNPM_GLOBAL_ATTACHED = {"--dir", "--filter", "--reporter", "--workspace-concurrency"}
 # The one install that passes: it reinstalls what the fenced lockfile pins,
 # runs no lifecycle script and no pnpmfile.
 FROZEN_REQUIRED = {"--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile"}
@@ -509,7 +511,8 @@ def git_switch(args: list[str], cwd: Path, segment: Segment, context: Context) -
             # A new branch at HEAD, with the work tree rewritten to HEAD.
             check_switch("HEAD", segment, cwd, command, context)
         return
-    check_switch(before[0], segment, cwd, command, context)
+    (rev,) = before
+    check_switch(rev, segment, cwd, command, context)
 
 
 def git_restore(args: list[str], cwd: Path, segment: Segment, context: Context) -> None:
@@ -556,9 +559,10 @@ def git_read_tree(args: list[str], cwd: Path, segment: Segment, context: Context
 
 def git_config(args: list[str], cwd: Path, segment: Segment, context: Context) -> None:
     command = "git config"
-    if args[:1] in (["get"], ["list"]):
-        parse_options(args[1:], CONFIG, command)
-        return
+    match args:
+        case ["get" | "list", *rest]:
+            parse_options(rest, CONFIG, command)
+            return
     options, before, after = parse_options(args, CONFIG, command)
     # `git config <name>` alone reads that name.
     reads = any(name in CONFIG_READS for name in options) or (len(before) == 1 and not after)
@@ -574,11 +578,10 @@ def git_apply(args: list[str], cwd: Path, segment: Segment, context: Context) ->
     passed: list[str] = []
     rest: list[str] = []
     for word in args:
-        if len(word) > 2 and word[:2] in ("-p", "-C") and word[2:].isdigit():
-            if word[:2] == "-p":
-                passed.append(word)
-            continue
-        rest.append(word)
+        if not (word[:2] in ("-p", "-C") and word[2:].isdigit()):
+            rest.append(word)
+        elif word.startswith("-p"):
+            passed.append(word)
     options, before, after = parse_options(rest, APPLY, command)
     reads = {"--check", "--stat", "--numstat", "--summary"}
     if any(name in options for name in reads):
@@ -615,22 +618,18 @@ def numstat_paths(output: str) -> list[str]:
     `added<TAB>deleted<TAB>path<NUL>`, or for a rename the path left empty
     and `old<NUL>new<NUL>` after it."""
 
-    parts = output.split("\0")
+    parts = iter(output.split("\0"))
     paths: list[str] = []
-    index = 0
-    while index < len(parts):
-        record = parts[index]
-        index += 1
+    for record in parts:
         if not record:
             continue
-        fields = record.split("\t", 2)
-        if len(fields) != 3:
-            raise Refused(f"`git apply --numstat` gave a record this guard cannot read, and {WAY_OUT}")
-        if fields[2]:
-            paths.append(fields[2])
-        else:
-            paths.extend(parts[index : index + 2])
-            index += 2
+        match record.split("\t", 2):
+            case [_added, _deleted, ""]:
+                paths.extend(itertools.islice(parts, 2))
+            case [_added, _deleted, path]:
+                paths.append(path)
+            case _:
+                raise Refused(f"`git apply --numstat` gave a record this guard cannot read, and {WAY_OUT}")
     return paths
 
 
@@ -651,11 +650,12 @@ GIT_HANDLERS: dict[str, Callable[[list[str], Path, Segment, Context], None]] = {
 # shape a branch switch, which stays open there. Every other option is
 # still refused, so `-f`, `-p` and the paths stay judged.
 WORKTREE_CHECKOUT = (
-    CHECKOUT[0] | frozenset(
-        "-m --merge --recurse-submodules --no-recurse-submodules "
-        "--ignore-other-worktrees --overwrite-ignore --no-overwrite-ignore".split()
-    ),
-    CHECKOUT[1] | frozenset({"--conflict"}),
+    frozenset({
+        *CHECKOUT[0],
+        *"-m --merge --recurse-submodules --no-recurse-submodules "
+        "--ignore-other-worktrees --overwrite-ignore --no-overwrite-ignore".split(),
+    }),
+    frozenset({*CHECKOUT[1], "--conflict"}),
 )
 
 
@@ -684,13 +684,14 @@ def worktree_checkout(args: list[str], cwd: Path, segment: Segment, context: Con
             # where the protected paths already match HEAD, as in a clone.
             check_switch("HEAD", segment, cwd, command, context)
         return
-    if not is_commit(before[0], cwd, context):
+    (rev,) = before
+    if not is_commit(rev, cwd, context):
         # No commit by that name: git reads it as a path.
         check_paths(before, cwd, command, context)
 
 
 def is_commit(word: str, cwd: Path, context: Context) -> bool:
-    rev = "@{-1}" if word == "-" else word
+    rev = PREVIOUS_BRANCH.get(word, word)
     found = context.git(cwd, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}")
     return found.returncode == 0 and bool(found.stdout.strip())
 
@@ -741,7 +742,8 @@ def judge_named_segment(segment: Segment, context: Context) -> None:
     except Refused:
         # An option before the subcommand that this guard does not read
         # (`git -c x=y log`): open, unless a path writer follows it.
-        named = next((word for word in words[1:] if word in NAMED_PATH_WRITERS), None)
+        # git's own word, its basename `git`, names no path writer.
+        named = next((word for word in words if word in NAMED_PATH_WRITERS), None)
         if named is None:
             return
         raise Refused(
@@ -768,35 +770,44 @@ def judge_package_manager(name: str, words: list[str], segment: Segment) -> None
     installs = {"npm": NPM_INSTALLS, "yarn": YARN_INSTALLS, "bun": BUN_INSTALLS}.get(name)
     if installs is None:
         raise Refused(f"`{name}` installs and runs packages, and {WAY_OUT}: use `{FROZEN}`")
-    if name == "yarn" and len(words) == 1:
+    _program, *args = words
+    if (name, args) == ("yarn", []):
         raise Refused(f"`yarn` installs packages into node_modules, and {WAY_OUT}: use `{FROZEN}`")
-    found = next((word for word in words[1:] if word in installs), None)
+    found = next((word for word in args if word in installs), None)
     if found is not None:
         raise Refused(f"`{name} {found}` installs or rewrites packages, and {WAY_OUT}: use `{FROZEN}`")
 
 
-def judge_pnpm(words: list[str], segment: Segment) -> None:
-    index = 1
-    while index < len(words) and words[index].startswith("-"):
-        option = words[index]
+def pnpm_start(words: list[str]) -> list[str]:
+    """pnpm's words from its subcommand on, past its reviewed global options."""
+
+    rest = iter(words[1:])
+    for option in rest:
+        if not option.startswith("-"):
+            return [option, *rest]
         if option in PNPM_GLOBAL_VALUES:
-            index += 2
-        elif option in PNPM_GLOBAL_FLAGS or option.split("=", 1)[0] in {"--dir", "--filter", "--reporter", "--workspace-concurrency"}:
-            index += 1
-        else:
+            next(rest, None)
+        elif option not in PNPM_GLOBAL_FLAGS and option.partition("=")[0] not in PNPM_GLOBAL_ATTACHED:
             raise Refused(f"`pnpm {option}` before the subcommand is not read here, and {WAY_OUT}")
-    if index >= len(words):
+    return []
+
+
+def judge_pnpm(words: list[str], segment: Segment) -> None:
+    rest = pnpm_start(words)
+    if not rest:
         return
-    sub = words[index]
+    sub, *args = rest
     if sub not in PNPM_INSTALLS:
         return
-    rest = set(words[index + 1 :])
+    given = set(args)
     frozen = (
-        index == 1
+        # No global option before the subcommand.
+        not words[1].startswith("-")
         and sub in ("install", "i")
-        and FROZEN_REQUIRED <= rest
-        and rest <= FROZEN_ALLOWED
-        and len(rest) == len(words) - 2
+        and FROZEN_REQUIRED <= given
+        and given <= FROZEN_ALLOWED
+        # No option twice.
+        and sorted(given) == sorted(args)
     )
     if not frozen:
         raise Refused(

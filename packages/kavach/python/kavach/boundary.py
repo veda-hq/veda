@@ -6208,12 +6208,17 @@ def runner_verb_index(name: str, args: list[str]) -> int | None:
     else:
         flags, values = frozenset(), frozenset()
     index = 0
-    while index < len(args) and args[index].startswith("-"):
-        option, attached, _ = args[index].partition("=")
+    words = iter(args)
+    for word in words:
+        if not word.startswith("-"):
+            break
+        option, attached, _ = word.partition("=")
         if name == "pnpm" and option.startswith("--config.") and attached:
             index += 1
         elif option in values:
             index += 1 if attached else 2
+            if not attached:
+                next(words, None)
         elif option in flags:
             index += 1
         else:
@@ -6255,13 +6260,11 @@ def interpreter_reads_program_text(table: InterpreterOptions, args: list[str]) -
     `runner_runs_inline_program`)."""
     no_stdin = False
     subcommand = False
-    index = 0
-    while index < len(args):
-        word = args[index]
-        index += 1
+    words = iter(args)
+    for word in words:
         if word == "--":
             # `node -- -` and `python3 -- -` read standard input too.
-            return index >= len(args) or args[index] == "-"
+            return next(words, "-") == "-"
         if word == "-":
             return True
         if not word.startswith("-"):
@@ -6278,8 +6281,7 @@ def interpreter_reads_program_text(table: InterpreterOptions, args: list[str]) -
                 no_stdin = True
             elif option in table.values:
                 if not attached:
-                    value = args[index] if index < len(args) else ""
-                    index += 1
+                    value = next(words, "")
                 if value.startswith("data:"):
                     return True
             elif option not in table.flags and not attached:
@@ -6290,18 +6292,17 @@ def interpreter_reads_program_text(table: InterpreterOptions, args: list[str]) -
             no_stdin = True
             continue
         if word in table.values:
-            if index < len(args) and args[index].startswith("data:"):
+            if next(words, "").startswith("data:"):
                 return True
-            index += 1
             continue
         if word in table.flags:
             continue
-        letters = word[1:]
-        if len(letters) > 1 and f"-{letters[0]}" in table.values:
+        if word[:2] in table.values:
             # `-Wignore::DeprecationWarning`, `-r./x`: the value is attached.
-            if letters[1:].startswith("data:"):
+            if word[2:].startswith("data:"):
                 return True
             continue
+        letters = word[1:]
         if attached:
             return True
         if any(letter in table.inline_letters for letter in letters):
@@ -6331,8 +6332,6 @@ PNPM_COMMANDS = frozenset({
     "prune", "fetch", "unlink", "dislink", "docs", "home", "repo", "self-update", "setup", "login",
     "adduser", "team", "owner", "owners", "logout", "with", "edit", "profile", "token", "xmas", "help",
 })
-# The options of `pnpm dlx`'s own slot that take the next word.
-PNPM_DLX_VALUES = frozenset({"--package", "--allow-build", "--cpu", "--os", "--libc"})
 # Not `--userconfig`: npm reads node-options from the file it names (#277).
 NPM_GLOBAL_VALUES = frozenset({"--prefix", "--loglevel", "-w", "--workspace"})
 NPM_GLOBAL_FLAGS = frozenset({
@@ -6351,7 +6350,7 @@ def npm_sets_program_config(args: list[str]) -> bool:
     for word in args:
         if word == "--":
             return False
-        if word.startswith("--") and len(word) > 2:
+        if word.startswith("--"):
             key = word[2:].partition("=")[0].lower().replace("_", "-")
             # `--global` is npm's own setting, not a prefix npm expands.
             if key != "global" and any(setting.startswith(key) for setting in NPM_PROGRAM_CONFIG):
@@ -6406,12 +6405,12 @@ def package_scripts(folder: Path, moved: bool = False) -> frozenset[str]:
     """The script names of the package ``folder`` is in, or, when `--dir`
     moved pnpm there (``moved``), of ``folder``'s own manifest (as
     `pnpm_bins` reads it)."""
-    root = folder if moved and (folder / "package.json").exists() else (
-        None if moved else nearest_holding(folder, "package.json")
-    )
+    # A moved folder with no manifest of its own fails to read (OSError).
+    root = folder if moved else nearest_holding(folder, "package.json")
     try:
         manifest = json.loads((root / "package.json").read_text(encoding="utf-8")) if root else {}
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (OSError, ValueError):
+        # ValueError covers a bad manifest's UnicodeDecodeError too.
         return frozenset()
     scripts = manifest.get("scripts") if isinstance(manifest, dict) else None
     return frozenset(scripts) if isinstance(scripts, dict) else frozenset()
@@ -6458,35 +6457,35 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
         # names (`yarn run dlx`, Cubic on #285). A `run` later on the line
         # may be an option's value (`yarn --cwd run dlx`).
         words = args[: args.index("--")] if "--" in args else args
-        if any(word == "dlx" and not (at == 1 and words[0] == "run") for at, word in enumerate(words)):
+        if "dlx" in (words[2:] if words[:1] == ["run"] else words):
             return None
         return False
     if name == "pnpm":
         _subcommands, _modes, flags, values = RUNNER_SHELL_MODES["pnpm"]
-        recursive, index = False, 0
+        recursive = False
         selectors: list[str] = []
-        while index < len(args):
-            word = args[index]
+        words = enumerate(args)
+        for index, word in words:
             option, attached, _ = word.partition("=")
             if word.startswith("--config.") and attached:
-                index += 1
-            elif option in values:
+                continue
+            if option in values:
                 if option in {"-C", "--dir", "-F", "--filter", "--filter-prod"}:
                     selectors.extend([word] if attached else args[index : index + 2])
-                index += 1 if attached else 2
-            elif option in flags or (attached and option == "--color"):
+                if not attached:
+                    next(words, None)
+            elif option in flags:
+                # `--color=always` too.
                 recursive = recursive or option in {"-r", "--recursive"}
                 if option in {"-w", "--workspace-root"}:
                     selectors.append(option)
-                index += 1
             elif word.startswith("-"):
                 return None
             elif word in {"recursive", "multi", "m"}:
                 recursive = True
-                index += 1
             else:
                 break
-        if index >= len(args):
+        else:
             return False
         verb = args[index]
         if verb in PNPM_COMMANDS and verb not in {"exec", "dlx", "with", "create", "set", "config", "c"}:
@@ -6505,9 +6504,10 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
             selected = pnpm_selected_directory(selectors + ["run"], cwd)
             if isinstance(selected, tuple):
                 folder, moved = selected[0], True
-            elif selectors[0].partition("=")[0] in {"-C", "--dir"} or sum(
-                word.startswith("-") for word in selectors
-            ) > 1:
+            elif selectors[0].partition("=")[0] in {"-C", "--dir"} or any(
+                # The first is always an option: a second one follows.
+                word.startswith("-") for word in selectors[1:]
+            ):
                 return None
             else:
                 recursive, unplaced = True, True
@@ -6519,14 +6519,19 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
             # `script-shell`), written where the guard does not read.
             return None
         if verb in {"exec", "dlx"}:
-            slot_values = values | (PNPM_DLX_VALUES if verb == "dlx" else frozenset())
-            unbinned, hidden, packaged = verb == "dlx", False, False
-            index += 1
-            while index < len(args) and args[index].startswith("-"):
-                option, attached, value = args[index].partition("=")
-                if args[index] == "--":
-                    index += 1
+            # `values` lists what dlx's own slot takes too (`--package`, `--cpu`).
+            fetched = verb in {"dlx"}
+            unbinned, hidden, packaged, ended = fetched, False, False, False
+            slot = enumerate(args[index + 1 :], index + 1)
+            for index, word in slot:
+                # The program is the first word that is no option, or the
+                # word after `--`.
+                if ended or not word.startswith("-"):
                     break
+                if word == "--":
+                    ended = True
+                    continue
+                option, attached, value = word.partition("=")
                 if option in {"-F", "--filter", "--filter-prod", "-r", "--recursive", "-w", "--workspace-root"}:
                     # pnpm 12.9 applies a selector in the slot too
                     # (`pnpm exec --filter <pkg> tsc` ran the package's), so
@@ -6534,11 +6539,10 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
                     # is read as the bare line, from here and from the
                     # workspace root (`RunnerProgram.also`).
                     unbinned = hidden = True
-                packaged = packaged or (verb == "dlx" and option == "--package")
-                if option in slot_values:
+                packaged = packaged or (fetched and option == "--package")
+                if option in values:
                     if not attached:
-                        index += 1
-                        value = args[index] if index < len(args) else ""
+                        _at, value = next(slot, (None, ""))
                     if option in {"-C", "--dir"}:
                         if moved:
                             # pnpm reads this `--dir` from the shell's
@@ -6551,14 +6555,13 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
                         folder, moved = place, True
                 elif option not in flags:
                     return None
-                index += 1
-            if index >= len(args):
+            else:
                 return False
             bins = () if unbinned else pnpm_bins(folder, recursive, moved)
             spread = recursive or hidden
             return RunnerProgram(
                 index, folder, bins, nearest_holding(folder, "pnpm-workspace.yaml") if spread else None,
-                fetched=verb == "dlx", packaged=packaged,
+                fetched=fetched, packaged=packaged,
             )
         if verb in PNPM_COMMANDS:
             return False
@@ -6576,7 +6579,8 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
             packages = workspace_packages(root) if root is not None else []
             if packages is None:
                 return None
-            each = [package_scripts(package, True) for package, _name in packages]
+            # Each package holds its manifest (`workspace_packages` read it).
+            each = [package_scripts(package) for package, _name in packages]
             if unplaced and root is not None:
                 # Outside a workspace, a filter has only this package to
                 # select, read below as any line's is.
@@ -6602,51 +6606,61 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
     if name in {"npm", "npx"}:
         if npm_sets_program_config(args):
             return None
-        index = 0
-        if name == "npm":
-            while index < len(args) and args[index].startswith("-"):
-                option, attached, _ = args[index].partition("=")
-                if option in NPM_GLOBAL_VALUES:
-                    index += 1 if attached else 2
-                elif option in NPM_GLOBAL_FLAGS:
-                    index += 1
+        # Where npx's slot starts, and npm's after its verb.
+        start, moved = 0, False
+        match name:
+            case "npm":
+                words = enumerate(args)
+                for index, word in words:
+                    if not word.startswith("-"):
+                        break
+                    option, attached, _ = word.partition("=")
+                    if option in NPM_GLOBAL_VALUES:
+                        if not attached:
+                            next(words, None)
+                    elif option not in NPM_GLOBAL_FLAGS:
+                        return None
                 else:
+                    # No verb.
+                    return False
+                moved = any(word.partition("=")[0] in {"--prefix", "-w", "--workspace"} for word in args[:index])
+                verb = args[index]
+                if verb in {"init", "create", "innit", "explore"} and any(
+                    not word.startswith("-") for word in args[index + 1 :]
+                ):
+                    # `npm init <x>` runs `create-<x>`, a package it downloads;
+                    # `npm explore <pkg> -- <cmd>` runs a command in its folder.
                     return None
-            moved = any(word.partition("=")[0] in {"--prefix", "-w", "--workspace"} for word in args[:index])
-            verb = args[index] if index < len(args) else ""
-            if verb in {"init", "create", "innit", "explore"} and any(
-                not word.startswith("-") for word in args[index + 1 :]
-            ):
-                # `npm init <x>` runs `create-<x>`, a package it downloads;
-                # `npm explore <pkg> -- <cmd>` runs a command in its folder.
-                return None
-            if verb == "set" or (verb in {"config", "c"} and args[index + 1 : index + 2] in (["set"], ["delete"])):
-                return None
-            if verb not in {"exec", "x"}:
-                return False
-            index += 1
-        else:
-            moved = False
+                if verb == "set" or (verb in {"config", "c"} and args[index + 1 : index + 2] in (["set"], ["delete"])):
+                    return None
+                if verb not in {"exec", "x"}:
+                    return False
+                start = index + 1
         _subcommands, _modes, flags, values = NPM_EXEC_SLOT
-        downloads, packaged = moved, False
-        while index < len(args) and args[index].startswith("-"):
-            option, attached, _ = args[index].partition("=")
-            if args[index] == "--":
-                index += 1
+        downloads, packaged, ended = moved, False, False
+        slot = enumerate(args[start:], start)
+        for index, word in slot:
+            # The program is the first word that is no option, or the word
+            # after `--`.
+            if ended or not word.startswith("-"):
                 break
+            if word == "--":
+                ended = True
+                continue
+            option, attached, _ = word.partition("=")
             if option in values:
                 # A program from `--package` may be a bin of a package it
                 # downloads; under `--prefix` or a workspace, npm looks in
                 # another folder's bins.
                 downloads = downloads or option in {"--package", "-p", "-w", "--workspace"}
                 packaged = packaged or option in {"--package", "-p"}
-                index += 1 if attached else 2
+                if not attached:
+                    next(slot, None)
             elif option in flags:
                 downloads = downloads or option in {"--workspaces", "--ws"}
-                index += 1
             else:
                 return None
-        if index >= len(args):
+        else:
             return False
         # npm 11 looks in every folder above, too (`npm exec` ran the
         # workspace root's bin from `packages/kavach`, and npx an outer

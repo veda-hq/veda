@@ -7241,6 +7241,164 @@ class AwkProgramAndGhTest(CompilesCleanly):
         self.assertIs(MODULE.gh_api_is_read_only(["-f", "query=query x", "graphql"]), True)
 
 
+class MutationDirectoriesAndReadInputTest(CompilesCleanly):
+    """`mutation_directories` and `read_input`, issue #536."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        (self.root / "sub").mkdir()
+        (self.root / "repo").mkdir()
+        git(self.root / "repo", "init", "-q")
+
+    def directories(self, command: str, cwd: str = "", **options) -> list[str] | None:
+        """The folders, relative to the temporary root."""
+
+        found = MODULE.mutation_directories(command, self.root / cwd, **options)
+        if found is None:
+            return None
+        return [path.relative_to(self.root).as_posix() for path in found]
+
+    def test_where_each_segment_writes(self) -> None:
+        for command, cwd, expected in (
+            ("touch f", "", [".", "f"]),
+            ("cat f || true", "", []),
+            # The program's own folder must be its name: `x/` sorts after it.
+            ("x/touch f", "", None),
+            # A loop navigates under the fail-closed rule, its word quoted too.
+            ("while 'true'; do cd sub; done", "", None),
+            ("while true; do cd sub; done", "", None),
+            # A shell under `-n` runs nothing; the line goes on after it.
+            ("bash -n y && touch f", "", [".", "f"]),
+            ("bash -c 'touch f'", "", [".", "f"]),
+            # A loop's value reads `git log $b` as `git log main`.
+            ("for b in main; do git log $b; done", "repo", []),
+            # Read-only `ls` passes through a link made before it; `cd` does not.
+            ("ln -s sub link && ls link", "", [".", "link", "link/sub", "sub"]),
+            ("ln -s sub link && cat link/x", "", [".", "link", "link/sub", "sub"]),
+            ("ln -s sub link && cd link", "", None),
+            # A `git -C` after the first word, for names below and above `git`;
+            # git itself and wrapped commands are judged elsewhere.
+            ("cp git -C d", "repo", None),
+            ("touch git -C x", "repo", None),
+            ("git add git -C x", "repo", ["repo"]),
+            ("env touch git -C x", "repo", ["repo", "repo/git", "repo/x"]),
+            # `cd <dir>` and `cd -- <dir>` move; every other form fails closed.
+            ("cd sub && touch f", "", ["sub", "sub/f"]),
+            ("cd -- sub && touch f", "", ["sub", "sub/f"]),
+            ("cd +x && touch f", "", ["+x", "+x/f"]),
+            ("cd -- -- && touch f", "", ["--", "--/f"]),
+            ("cd && touch f", "", None),
+            ("cd -- && touch f", "", None),
+            ("cd a b && touch f", "", None),
+            ("cd + b && touch f", "", None),
+            ("cd -- a b && touch f", "", None),
+            # git with no verb, before and after `-C`.
+            ("git", "", []),
+            ("git -C sub", "", []),
+            # Only the program word's markers fail closed here.
+            ('git commit -m "a$x"', "repo", ["repo"]),
+            # A wrapped read-only command is still read-only, unless it is adb.
+            ("env [ -f x ]", "", []),
+            ("env adb devices", "", ["."]),
+            ("TMPDIR=sub adb devices", "", ["sub", "."]),
+            ("TMPDIR=sub touch f", "", [".", "f"]),
+            # What cannot be read or placed fails closed.
+            ("touch 'f", "", None),
+            ("TMPDIR=", "", None),
+            ("git rebase -x 'touch f'", "", None),
+            ("git rebase -x 'cd a b'", "repo", None),
+            ("cp x~ y", "", None),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.directories(command, cwd), expected)
+
+    def test_nesting_depth(self) -> None:
+        once = "bash -c 'touch f'"
+        twice = "bash -c \"bash -c 'touch f'\""
+        rebase = "git rebase -x 'touch f'"
+        rebase_twice = "git rebase -x \"git rebase -x 'touch f'\""
+        for command, cwd, depth, expected in (
+            ("touch f", "", 8, [".", "f"]),
+            ("touch f", "", 9, None),
+            (once, "", 7, [".", "f"]),
+            (once, "", 8, None),
+            (twice, "", 6, [".", "f"]),
+            (twice, "", 7, None),
+            (rebase, "repo", 7, ["repo", "repo/f", "repo"]),
+            (rebase, "repo", 8, None),
+            (rebase_twice, "repo", 6, ["repo", "repo/f", "repo", "repo"]),
+            (rebase_twice, "repo", 7, None),
+        ):
+            with self.subTest(command=command, depth=depth):
+                self.assertEqual(
+                    self.directories(command, cwd, nested_depth=depth), expected
+                )
+
+    def test_push_order(self) -> None:
+        for command, expected in (
+            ("ls | cat", {"wrote": False, "pushed": False, "unordered": True}),
+            ("touch f", {"wrote": True, "pushed": False, "unordered": False}),
+            ("git push", {"wrote": False, "pushed": True, "unordered": False}),
+        ):
+            with self.subTest(command=command):
+                order = {"wrote": False, "pushed": False, "unordered": False}
+                self.directories(command, push_order=order)
+                self.assertEqual(order, expected)
+        # A write passes after a push, and not beside one (`git push & touch f`).
+        for unordered, expected in ((False, [".", "f"]), (True, None)):
+            with self.subTest(unordered=unordered):
+                order = {"wrote": False, "pushed": True, "unordered": unordered}
+                self.assertEqual(self.directories("touch f", push_order=order), expected)
+
+    def test_collected_segments(self) -> None:
+        repo = self.root / "repo"
+        for command, cwd, expected in (
+            ("X=1 touch a b", "", [(("touch", "a", "b"), self.root, ("X=1",), True)]),
+            (
+                "touch a; touch b",
+                "",
+                [
+                    (("touch", "a"), self.root, (), False),
+                    (("touch", "b"), self.root, (), False),
+                ],
+            ),
+            (
+                "git rebase -x 'touch f'",
+                "repo",
+                [
+                    (("touch", "f"), repo, (), False),
+                    (("git", "rebase", "-x", "touch f"), repo, (), True),
+                ],
+            ),
+        ):
+            with self.subTest(command=command):
+                collected: list = []
+                self.directories(command, cwd, collected=collected)
+                self.assertEqual(collected, expected)
+
+    def test_read_input_checks_each_field(self) -> None:
+        for payload, denied in (
+            ({"cwd": "/x", "tool_name": "Bash", "tool_input": {}}, False),
+            ({}, False),
+            ({"cwd": 1}, True),
+            ({"tool_name": 1}, True),
+            ({"tool_input": "x"}, True),
+        ):
+            with self.subTest(payload=payload):
+                stdin = io.StringIO(json.dumps(payload))
+                with mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stderr(
+                    io.StringIO()
+                ):
+                    if denied:
+                        with self.assertRaises(SystemExit):
+                            MODULE.read_input()
+                    else:
+                        self.assertEqual(MODULE.read_input(), payload)
+
+
 class ShellBindingsAndPositionalsTest(CompilesCleanly):
     @staticmethod
     def words(text: str) -> list[str]:

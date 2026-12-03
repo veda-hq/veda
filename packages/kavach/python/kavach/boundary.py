@@ -7929,8 +7929,9 @@ def mutation_directories(
         relinked = []
     if push_order is None:
         push_order = {"wrote": False, "pushed": False, "unordered": False}
-    tokens = tokenize_command(command)
-    if tokens is None:
+    tokens, segments = tokenize_command(command), split_commands(command)
+    # Both are None for a line that cannot be read.
+    if None in (tokens, segments):
         return None
     if any(is_shell_operator(token) and token in {"&", "|", "|&"} for token in tokens):
         push_order["unordered"] = True
@@ -7942,9 +7943,6 @@ def mutation_directories(
         is_shell_operator(token) and token in {"||", "(", ")"}
         for token in tokens
     )
-    segments = split_commands(command)
-    if segments is None:
-        return None
     if curl_environment_is_moved(command) or curl_config_is_unproven(segments):
         # A config, a format or a variable decides what curl writes, out of
         # the command line's sight.
@@ -7952,15 +7950,15 @@ def mutation_directories(
     if claude_environment_is_moved(command):
         # A program BUN_OPTIONS or NODE_OPTIONS loads runs inside claude.
         return None
-    alone = alone and len(segments) == 1
+    alone = alone and not segments[1:]
     # A loop body runs once per iteration while this model applies each `cd`
     # once, so `for n in a b; do cd ..; done` would be read one level short:
     # loops navigate under the same fail-closed rule.
     complex_control = complex_control or any(
-        isinstance(words[0], ShellWord)
-        and words[0].quote_start is None
-        and words[0] in {"for", "while", "until"}
-        for words in segments
+        isinstance(first, ShellWord)
+        and first.quote_start is None
+        and first in {"for", "while", "until"}
+        for first, *_rest in segments
     )
     current = cwd.resolve()
     mutations: list[Path] = []
@@ -7973,7 +7971,7 @@ def mutation_directories(
             return None
         words, wrapped, lookup_modified = parsed
         prefix = raw_words[: len(raw_words) - len(words)]
-        read_only = segment_is_read_only_bound(words, bindings) if words else True
+        read_only = not words or segment_is_read_only_bound(words, bindings)
         update_bindings(without_control_words(raw_words) or [], bindings)
         if not words:
             persistent_lookup_modified = (
@@ -8067,21 +8065,24 @@ def mutation_directories(
         target = current
         verb = ""
         if name == "git":
+            # Given a folder, git_command returns both or neither.
             _index, git_target = git_command(words, current)
-            if _index is None or git_target is None:
+            if _index is None:
                 return None
             target = git_target
-            verb = words[_index] if _index < len(words) else ""
+            verb = words[_index] if _index in range(len(words)) else ""
             if verb in {"push", "send-pack"}:
                 if push_order["wrote"]:
                     return None
                 push_order["pushed"] = True
+            # The options before the verb; `words[0]` is `git`, which matches
+            # none of the forms below.
             if not read_only and any(
                 option in {"-c", "--config-env", "--git-dir", "--work-tree"}
                 or option.startswith(
                     ("--config-env=", "--git-dir=", "--work-tree=")
                 )
-                for option in words[1:_index]
+                for option in words[:_index]
             ):
                 return None
             # Above the read-only gate: `GIT_EXTERNAL_DIFF=<cmd> git diff`
@@ -8091,10 +8092,12 @@ def mutation_directories(
             # `--exec-path=<dir>` runs git's own helpers from <dir>: git 2.54
             # runs `<dir>/git` for the `gc --auto` after a commit. Bare
             # `--exec-path` only prints the folder.
-            if any(word.startswith("--exec-path=") for word in words[1:_index]):
+            if any(word.startswith("--exec-path=") for word in words[:_index]):
                 return None
             programs = (
-                git_runner_programs(words, _index) if _index < len(words) else []
+                git_runner_programs(words, _index)
+                if _index in range(len(words))
+                else []
             )
             if programs is None:
                 return None
@@ -8125,16 +8128,18 @@ def mutation_directories(
         # the server it may start (ANDROID_USER_HOME, TMPDIR) into a checkout,
         # so the command needs an owned worktree and the moved state directory
         # is confined like any other destination.
-        if not read_only or (wrapped and name == "adb"):
+        is_adb = name == "adb"
+        if not read_only or (wrapped and is_adb):
             if has_dynamic_markers(words[0]) or (
                 name in OPTION_BLIND_MUTATORS
-                and not expansions_are_inert(name, words[1:])
+                and not expansions_are_inert(name, words)
             ):
                 # An expansion that may become an option makes the operands
                 # unknown: `git log $X` with X=--output=<elsewhere> writes
-                # there.
+                # there. `words[0]` is `name` itself, past the first test: no
+                # expansion, and not `--`.
                 return None
-            if name == "adb":
+            if is_adb:
                 state = adb_state_paths(prefix, current)
                 if state is None:
                     return None
@@ -8143,7 +8148,7 @@ def mutation_directories(
             if collected is not None:
                 collected.append((tuple(words), current, tuple(prefix), alone))
             operand_targets = mutation_path_operands(
-                words, current if name == "git" else target,
+                words, current,
                 lookup_modified=lookup_modified,
                 read_namespaces=read_namespaces,
                 push_hosts=push_hosts,

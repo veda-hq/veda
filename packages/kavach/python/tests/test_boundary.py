@@ -7437,5 +7437,297 @@ class OptionWordsAndLinksTest(CompilesCleanly):
             self.assertIs(MODULE.bun_run_is_package_script(["bun", "run", "s"], folder), True)
 
 
+class InlineProgramsReviewedLinesAndInstallOptionsTest(CompilesCleanly):
+    """`has_inline_interpreter_program` through `install_long_options_are_unambiguous`."""
+
+    class Entry:
+        def __init__(self, **fields: object) -> None:
+            self.__dict__.update(fields)
+
+    def test_python_inline_program(self) -> None:
+        for args, inline in (
+            ([], False),
+            (["-c", "x"], True),
+            (["-Ic", "x"], True),
+            (["-+c"], True),
+            (["-b"], False),
+            (["-u"], False),
+            (["-"], False),
+            (["-", "-c"], True),
+            (["--", "-c"], False),
+            (["x", "-c"], False),
+            (["c"], False),
+            (["-W", "ignore", "-c", "x"], True),
+            (["-X", "dev", "-c"], True),
+            (["-W", "-c"], False),
+            (["-W"], False),
+            (["-Wc"], False),
+            (["-Xc"], False),
+            (["-IWc"], False),
+            (["-Wdefault", "-c"], True),
+            (["-Xdev", "-c"], True),
+            (["--config"], False),
+            (["--foo", "-c"], True),
+        ):
+            for name in ("python", "python3", "python3.12"):
+                with self.subTest(name=name, args=args):
+                    self.assertIs(MODULE.has_inline_interpreter_program(name, args), inline)
+
+    def test_other_inline_programs(self) -> None:
+        for name, args, inline in (
+            ("node", [], False),
+            ("node", ["-e", "x"], True),
+            ("node", ["-p"], True),
+            ("node", ["-x"], False),
+            ("node", ["-"], False),
+            ("node", ["-+e"], True),
+            ("node", ["-ex"], True),
+            ("node", ["-xe"], True),
+            ("node", ["-xye"], True),
+            ("node", ["-xy"], False),
+            ("node", ["--", "-e"], False),
+            ("node", ["x", "-e"], False),
+            ("node", ["--eval", "x"], True),
+            ("node", ["--eval=1"], True),
+            ("node", ["--evalx"], False),
+            ("node", ["--inspect"], False),
+            ("node", ["--inspect", "-e"], True),
+            ("nodejs", ["--eval"], True),
+            ("bun", ["--print"], True),
+            ("perl", ["--eval"], False),
+            ("perl", ["-E"], True),
+            ("ruby", ["-e"], True),
+            ("php", ["-r"], True),
+            ("php", ["-e"], False),
+            ("lua", ["-e"], True),
+            ("pwsh", ["-Command", "x"], True),
+            ("git", ["-c", "x"], False),
+            ("npm", ["-e"], False),
+            ("cat", [], False),
+            ("rm", [], False),
+            ("cd", [], False),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIs(MODULE.has_inline_interpreter_program(name, args), inline)
+
+    def test_trusted_and_read_only_requests_run_from_the_root(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            root = base / "root"
+            root.mkdir()
+            (root / "s.py").write_text("", encoding="utf-8")
+            (root / "b.py").write_text("", encoding="utf-8")
+            (root / "a.py").symlink_to(root / "b.py")
+            script = self.Entry(script="s.py", pattern=re.compile(r"python3 s\.py"))
+            linked = self.Entry(script="a.py", pattern=re.compile(r"python3 a\.py"))
+            for command, cwd, entries, trusted in (
+                ("python3 s.py", root, [script], True),
+                ("python3 s.py", base, [script], False),
+                ("python3 s.py", root / "sub", [script], False),
+                ("python3 a.py", root, [linked], False),
+                ("python3 s.py", root, [linked, script], True),
+                ("python3 s.py", root, [], False),
+            ):
+                with self.subTest(command=command, cwd=cwd):
+                    self.assertIs(MODULE.trusted_request(command, cwd, root, entries), trusted)
+            reader = self.Entry(pattern=re.compile("cat x"), env=())
+            for cwd, entries, admitted in (
+                (root, [reader], True),
+                (base, [reader], False),
+                (root / "sub", [reader], False),
+                (root, [], False),
+            ):
+                with self.subTest(cwd=cwd, entries=entries):
+                    self.assertIs(
+                        MODULE.read_only_request("cat x", cwd, root, entries, {}), admitted
+                    )
+
+    def test_reviewed_cli_words(self) -> None:
+        for command, words in (
+            ("", []),
+            ("  ", []),
+            ("a b", ["a", "b"]),
+            ("a\tb  c ", ["a", "b", "c"]),
+            ("x", ["x"]),
+            ("-x", ["-x"]),
+            ("%", ["%"]),
+            ("a=b", ["a=b"]),
+            ("=a", None),
+            ("a =b", None),
+            ("''=a", ["=a"]),
+            ("'=a'", ["=a"]),
+            ("a 'b c' d", ["a", "b c", "d"]),
+            ("'a b'", ["a b"]),
+            ("'a'", ["a"]),
+            ("'!'", ["!"]),
+            ("''", [""]),
+            ("x''y", ["xy"]),
+            ("'$x'", ["$x"]),
+            ("'a\"b'", ['a"b']),
+            ("'a", None),
+            ("'", None),
+            ("a 'b", None),
+            ('"a b"', ["a b"]),
+            ('"a"', ["a"]),
+            ('"!"', ["!"]),
+            ('""', [""]),
+            ('"a\'b"', ["a'b"]),
+            ('"a', None),
+            ('"$x"', None),
+            ('"a`b"', None),
+            ('"a\\b"', None),
+            ('"$', None),
+            ("'a'b\"c\"d", ["abcd"]),
+            ('!x"', None),
+            ("a;b", None),
+            ("a\nb", None),
+            ("a\\b", None),
+            ("*", None),
+            ("~", None),
+            ("#", None),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(MODULE.reviewed_cli_words(command), words)
+
+    def test_judged_here(self) -> None:
+        for name, judged in (
+            ("pwd", True),
+            ("printf", True),
+            ("npm", True),
+            ("bash", True),
+            ("env", True),
+            ("if", True),
+            ("cd", True),
+            ("rm", True),
+            ("git", True),
+            ("node", True),
+            ("python3", True),
+            ("mytool", False),
+        ):
+            with self.subTest(name=name):
+                self.assertIs(MODULE.judged_here(name), judged)
+
+    def test_declared_path_values(self) -> None:
+        options = self.Entry(words=(), path_options=("-o", "--out"), path_operands=False)
+        operands = self.Entry(words=(), path_options=("-o", "--out"), path_operands=True)
+        for subcommand, args, values in (
+            (options, [], []),
+            (options, ["-o", "p"], ["p"]),
+            (options, ["-o"], None),
+            (options, ["--out", "p", "x"], ["p"]),
+            (options, ["-o", "p", "-o", "q"], ["p", "q"]),
+            (operands, ["-o", "p", "a"], ["p", "a"]),
+            (options, ["--out=p"], ["p"]),
+            (options, ["-op"], ["p"]),
+            (options, ["-o=p"], ["p"]),
+            (options, ["--outx"], []),
+            (options, ["x", "-v"], []),
+            (options, ["--", "--out", "x"], []),
+            (options, ["+x", "-o", "p"], ["p"]),
+            (operands, ["a", "-v", "-"], ["a", "-v", "-"]),
+            (operands, ["--", "-o", "p"], ["-o", "p"]),
+            (operands, ["-", "-o", "p"], ["-", "p"]),
+            (operands, ["-ox", "a"], ["x", "a"]),
+            (operands, ["-o", "--"], ["--"]),
+        ):
+            with self.subTest(operands=subcommand.path_operands, args=args):
+                self.assertEqual(MODULE.declared_path_values(args, subcommand), values)
+
+    def test_reviewed_cli_paths_and_name(self) -> None:
+        other = self.Entry(
+            program="other",
+            subcommands=(self.Entry(words=("x",), path_options=(), path_operands=True),),
+        )
+        tool = self.Entry(
+            program="mytool",
+            subcommands=(
+                self.Entry(words=("x",), path_options=("-o",), path_operands=False),
+                self.Entry(words=("x",), path_options=(), path_operands=True),
+            ),
+        )
+        judged = self.Entry(program="cat", subcommands=tool.subcommands)
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            root = base / "root"
+            root.mkdir()
+            for command, cwd, entries, paths in (
+                ("mytool x -o", root, [other, tool], [root / "-o"]),
+                ("mytool x -o=", root, [other, tool], [root / "-o="]),
+                ("mytool x -o p", root, [other, tool], [root / "p"]),
+                ("mytool x a /abs", root, [tool], []),
+                ("mytool x -o", base, [tool], None),
+                ("mytool x -o", root / "sub", [tool], None),
+                ("mytool x -o", root, [], None),
+                ("mytool y -o", root, [tool], None),
+                ("cat x -o", root, [judged], None),
+                ("", root, [tool], None),
+                ("mytool x 'a", root, [tool], None),
+            ):
+                with self.subTest(command=command, cwd=cwd):
+                    self.assertEqual(
+                        MODULE.reviewed_cli_paths(command, cwd, root, entries), paths
+                    )
+        for command, named in (
+            ("mytool x", tool),
+            ("  mytool", tool),
+            ("other x y", other),
+            ("", None),
+            ("   ", None),
+            ("mytoolx", None),
+            ("x mytool", None),
+            ("cat x", None),
+        ):
+            with self.subTest(command=command):
+                self.assertIs(MODULE.reviewed_cli_named(command, [other, tool, judged]), named)
+
+    def test_install_options(self) -> None:
+        for args, directory in (
+            ([], False),
+            (["-d"], True),
+            (["--directory"], True),
+            (["--", "-d"], False),
+            (["+x", "-d"], True),
+            (["-", "-d"], True),
+            (["-"], False),
+            (["--backup"], False),
+            (["--dir"], False),
+            (["ad"], False),
+            (["x", "-d"], True),
+            (["-m", "d"], False),
+            (["-md"], False),
+            (["-vd"], True),
+            (["-a"], False),
+            (["-v"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.install_uses_directory_mode(args), directory)
+        for args, unambiguous in (
+            ([], True),
+            (["a"], True),
+            (["--", "--bogus"], True),
+            (["+x", "--bogus"], False),
+            (["-", "--bogus"], False),
+            (["-a", "--bogus"], False),
+            (["--bogus"], False),
+            (["--verb"], False),
+            (["--verbose"], True),
+            (["--verbose", "--bogus"], False),
+            (["--verbose=x"], False),
+            (["--backup"], True),
+            (["--backup=x"], True),
+            (["--backup="], False),
+            (["--context=x"], True),
+            (["--mode=1"], True),
+            (["--mode=1", "--bogus"], False),
+            (["--mode="], False),
+            (["--mode"], False),
+            (["--mode", "1"], True),
+            (["--mode", "--bogus"], True),
+            (["--mode", "1", "--bogus"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.install_long_options_are_unambiguous(args), unambiguous)
+
+
 if __name__ == "__main__":
     unittest.main()

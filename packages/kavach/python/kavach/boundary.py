@@ -5303,23 +5303,23 @@ def option_words(args: list[str], value_options: set[str]) -> tuple[set[str], li
 
     letters: set[str] = set()
     longs: list[str] = []
-    index = 0
-    while index < len(args):
-        item = args[index]
-        index += 1
+    words = iter(args)
+    for item in words:
         if item == "--":
             break
         if item.startswith("--"):
-            option = item.split("=", 1)[0]
+            option = item.partition("=")[0]
             longs.append(option)
             if option in value_options and "=" not in item:
-                index += 1
-        elif item.startswith("-") and len(item) > 1:
-            for position, letter in enumerate(item[1:]):
+                next(words, None)
+        elif item.startswith("-"):
+            flags = iter(item[1:])
+            for letter in flags:
                 letters.add(letter)
                 if f"-{letter}" in value_options:
-                    if position == len(item) - 2:
-                        index += 1
+                    # The rest of the word is the value, or the next word is.
+                    if next(flags, None) is None:
+                        next(words, None)
                     break
     return letters, longs
 
@@ -5342,7 +5342,7 @@ def link_location(raw: str, base: Path) -> Path | None:
     pure = PurePath(raw)
     if pure.name in {"", ".", ".."}:
         return NOT_AN_ENTRY
-    folder = resolve_shell_path(str(pure.parent), base, empty_is_current=True)
+    folder = resolve_shell_path(str(pure.parent), base)
     return None if folder is None else folder / pure.name
 
 
@@ -5361,16 +5361,17 @@ def link_modes(name: str, args: list[str]) -> set[str]:
         return set()
     letters, longs = option_words(args, LINK_VALUE_OPTIONS)
     modes: set[str] = set()
-    if name == "ln":
-        symbolic = "s" in letters or abbreviates(longs, "--symbolic")
-        modes.add("symbolic" if symbolic else "hard")
-        if "r" in letters or abbreviates(longs, "--relative"):
-            modes.add("relative")
-        return modes
-    if "s" in letters or abbreviates(longs, "--symbolic-link"):
-        modes.add("symbolic")
-    if "l" in letters or abbreviates(longs, "--link"):
-        modes.add("hard")
+    match name:
+        case "ln":
+            symbolic = "s" in letters or abbreviates(longs, "--symbolic")
+            modes.add("symbolic" if symbolic else "hard")
+            if "r" in letters or abbreviates(longs, "--relative"):
+                modes.add("relative")
+        case _:
+            if "s" in letters or abbreviates(longs, "--symbolic-link"):
+                modes.add("symbolic")
+            if "l" in letters or abbreviates(longs, "--link"):
+                modes.add("hard")
     return modes
 
 
@@ -5408,7 +5409,7 @@ def link_sources(
             if place is None or beside is None:
                 return None
             folders.append(place)
-            if beside != NOT_AN_ENTRY:
+            if beside not in {NOT_AN_ENTRY}:
                 folders.append(beside.parent)
     sources = positionals if target_directory is not None else positionals[:-1] or positionals
     targets: list[Path] = []
@@ -5454,20 +5455,24 @@ def relinked_locations(words: list[str], cwd: Path) -> list[Path] | None:
         sources = positionals
     if name != "ln":
         letters, longs = option_words(args, LINK_VALUE_OPTIONS)
-        keeps_links = name == "cp" and (
-            bool(link_modes(name, args))
-            or bool(letters & {"R", "r", "a", "P", "d"})
-            or any(
-                abbreviates(longs, full)
-                for full in ("--recursive", "--archive", "--no-dereference")
-            )
-        )
+        match name:
+            case "cp":
+                keeps_links = (
+                    bool(link_modes(name, args))
+                    or bool(letters & {"R", "r", "a", "P", "d"})
+                    or any(
+                        abbreviates(longs, full)
+                        for full in ("--recursive", "--archive", "--no-dereference")
+                    )
+                )
+            case _:
+                keeps_links = False
         if not keeps_links:
             for raw in sources:
                 place = link_location(raw, cwd)
                 if place is None:
                     return None
-                if place != NOT_AN_ENTRY and (place.is_symlink() or place.is_dir()):
+                if place not in {NOT_AN_ENTRY} and (place.is_symlink() or place.is_dir()):
                     break
             else:
                 return []
@@ -5484,7 +5489,7 @@ def relinked_locations(words: list[str], cwd: Path) -> list[Path] | None:
         place = link_location(raw, cwd)
         if place is None:
             return None
-        if place != NOT_AN_ENTRY:
+        if place not in {NOT_AN_ENTRY}:
             locations.append(place)
     return locations
 
@@ -5498,10 +5503,11 @@ def goes_through(words: list[str], cwd: Path, relinked: list[Path]) -> bool:
         if word.startswith("-") and "=" in word:
             candidates.append(word.split("=", 1)[1])
         for candidate in candidates:
-            parts = PurePath(candidate).parts
-            for end in range(1, len(parts) + 1):
-                place = link_location(str(PurePath(*parts[:end])), cwd)
-                if place is not None and place != NOT_AN_ENTRY and place in relinked:
+            prefix = PurePath()
+            for part in PurePath(candidate).parts:
+                prefix = prefix / part
+                place = link_location(str(prefix), cwd)
+                if place is not None and place not in {NOT_AN_ENTRY} and place in relinked:
                     return True
     return False
 

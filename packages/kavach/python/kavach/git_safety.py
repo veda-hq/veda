@@ -1607,14 +1607,13 @@ class Analyzer:
             if not operands:
                 return
             program = operands[0]
-            # The literal parts and substitutions are analysed first, for the
-            # most specific refusal; a program with any computed part is then
-            # refused anyway, since the computed part is code this guard never
-            # sees (`bash -c "$P # --force"` runs whatever P holds).
+            # The program's text is analysed first, for the most specific
+            # refusal (one_command has read its substitutions); a program with
+            # any computed part is then refused anyway, since the computed part
+            # is code this guard never sees (`bash -c "$P # --force"` runs
+            # whatever P holds).
             inner = depth + 1
             self.script(program.text, scope.cwd, inner)
-            for body in program.bodies:
-                self.script(body, scope.cwd, inner)
             if program.dynamic:
                 raise Blocked("a nested shell program built at run time cannot be verified")
             return

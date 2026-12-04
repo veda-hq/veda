@@ -73,6 +73,14 @@
       "env": { "AGNIPARIKSHA_SUITES": "{suites}" }
     },
     {
+      "name": "needs-you",
+      "cwd": "packages/needs-you",
+      "config": "stryker.config.mjs",
+      "reuse": false,
+      "include": ["^packages/needs-you/hooks/"],
+      "extensions": [".ts", ".tsx"]
+    },
+    {
       "name": "scripts",
       "cwd": "",
       "config": "stryker/scripts.config.mjs",

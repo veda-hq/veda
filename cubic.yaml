@@ -33,7 +33,7 @@ reviews:
       # gate, at pre-push and in the required Mutation check, runs the suite
       # that owns a changed source in a lane. A suite that owns none (a
       # qualified x.integration.test.ts, or one outside every lane, such as
-      # kavach's corpus/ or needs-you's tests/) is neither judged nor
+      # kavach's corpus/) is neither judged nor
       # reviewed: Alok chose skipping every test file over listing the gated
       # ones, since these globs have no documented negation. kavach's Python
       # tests (packages/kavach/python/tests/) stay reviewed.

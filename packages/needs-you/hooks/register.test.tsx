@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { NOT_SHOWN, afterFailure, age, isAskless, jsonOf, replies, waitingSessions } from '../hooks/register'
+import { NOT_SHOWN, afterFailure, age, isAskless, jsonOf, replies, waitingSessions } from './register'
 
 const BAND = {
   plugin: 'needs-you',

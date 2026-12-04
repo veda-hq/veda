@@ -1,6 +1,6 @@
 /**
  * The Auto-fix list: record from `gh pr create`, confirm from the desktop
- * app's replies, warn at turn end. Tool answers below are the app's, copied
+ * app's replies, warn at turn end, hold it. Tool answers below are the app's, copied
  * from session transcripts (`toolUseResult`). That a hook receives the same
  * value as `tool_response`, and an error as PostToolUseFailure's `error`, is
  * the working assumption, so the handler reads both fields on both events.
@@ -35,8 +35,11 @@ import {
   SET_MONITOR,
   start,
   textOf,
+  telling,
   warning,
-  BACKGROUND_NOTE,
+  BACKGROUND_REFUSAL,
+  HELD,
+  TOLD,
   WRAP_UP,
   type Deps,
   type Row,
@@ -62,6 +65,11 @@ function setup(): { deps: Deps; dir: string; session: string; file: string; tran
 
 const VEDA = 'https://github.com/veda-hq/veda/pull/90';
 const RULES = 'https://github.com/acme/rules/pull/50';
+
+/** PreToolUse on a Bash call, before it runs. */
+function before(session: string, transcript: string, input: Record<string, unknown>, tool = 'Bash'): string {
+  return JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session, transcript_path: transcript, tool_name: tool, tool_input: input });
+}
 
 function bash(session: string, command: string, stdout: string, extra: Record<string, unknown> = {}, transcript?: string): string {
   return JSON.stringify({
@@ -143,11 +151,11 @@ interface ToModel {
 }
 
 /** The context an answer gives the model, checking its shape. */
-function context(answer: string): string {
+function context(answer: string, event = 'PostToolUse'): string {
   const parsed = JSON.parse(answer) as ToModel;
   assert.deepEqual(Object.keys(parsed), ['hookSpecificOutput']);
   assert.deepEqual(Object.keys(parsed.hookSpecificOutput), ['hookEventName', 'additionalContext']);
-  assert.equal(parsed.hookSpecificOutput.hookEventName, 'PostToolUse');
+  assert.equal(parsed.hookSpecificOutput.hookEventName, event);
   return parsed.hookSpecificOutput.additionalContext;
 }
 
@@ -432,7 +440,6 @@ describe('warning the model', () => {
     assert.match(text, /before you end the turn/);
     assert.ok(text.includes(`- acme/rules#50: ${SET_MONITOR} {"url":"${RULES}","auto_fix":true,"address_comments":true}`));
     assert.doesNotMatch(text, /veda#90/);
-    assert.match(text, /Warn-only: nothing is blocked/);
     assert.deepEqual(warned(file), [['acme/rules#50', WRAP_UP]]);
     // Every wrap_up warns again while the PR waits; set_monitor's on reply stops it.
     context(respond(wrapUp(session, transcript), deps));
@@ -472,18 +479,18 @@ describe('warning the model', () => {
     assert.deepEqual(warned(file), [['acme/rules#50', WRAP_UP]]);
   });
 
-  it('gives a background gh pr create the way out in the foreground, and records nothing', () => {
-    const { deps, session, file, transcript } = setup();
-    const text = context(respond(bash(session, 'gh pr create --fill', '', { run_in_background: true }, transcript), deps));
-    assert.equal(text, BACKGROUND_NOTE);
-    assert.match(text, /not on this session’s Auto-fix list, and the app will not trust it/);
-    assert.match(text, /Next time, run `gh pr create` in the foreground/);
-    assert.match(text, /write `<pr-created>URL<\/pr-created>` with it in your reply, and do not run `gh pr create` again/);
-    assert.ok(text.includes(`Then call ${SET_MONITOR} {"url":"<the PR URL>","auto_fix":true,"address_comments":true}`));
-    assert.deepEqual(readRows(file), []);
-    // Background runs of other commands, and a run_in_background that is not true, say nothing.
-    assert.equal(respond(bash(session, 'pnpm check', '', { run_in_background: true }, transcript), deps), '');
-    assert.equal(respond(bash(session, 'gh pr create --fill', '', { run_in_background: 'yes' }, transcript), deps), '');
+  it('refuses a background gh pr create before it runs, and nothing else', () => {
+    const { deps, session, dir, transcript } = setup();
+    const background = { command: 'gh pr create --fill', run_in_background: true };
+    assert.deepEqual(JSON.parse(respond(before(session, transcript, background), deps)), {
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: BACKGROUND_REFUSAL },
+    });
+    assert.equal(respond(before(session, transcript, { command: 'gh pr create --fill' }), deps), '');
+    assert.equal(respond(before(session, transcript, { ...background, run_in_background: 'yes' }), deps), '');
+    assert.equal(respond(before(session, transcript, { ...background, command: 'pnpm check' }), deps), '');
+    assert.equal(respond(before(session, transcript, background, 'Task'), deps), '');
+    assert.equal(respond(before('../x', transcript, background), deps), '');
+    assert.equal(existsSync(dir), false);
   });
 
   it('counts several, and says which were switched off', () => {
@@ -508,12 +515,13 @@ describe('warning the model', () => {
     assert.equal(respond(wrapUp(session, transcript), deps), '');
   });
 
-  it('is silent with nothing listed, with no session, and at Stop, which no longer warns', () => {
+  it('is silent with nothing listed, and with no session', () => {
     const { deps, session, file, transcript } = setup();
     assert.equal(respond(wrapUp(session, transcript), deps), '');
-    respond(bash(session, 'gh pr create', `${VEDA}\n`), deps);
     assert.equal(respond(stop(session, transcript), deps), '');
+    respond(bash(session, 'gh pr create', `${VEDA}\n`), deps);
     assert.equal(respond(wrapUp('../x', transcript), deps), '');
+    assert.equal(respond(stop('../x', transcript), deps), '');
     assert.deepEqual(warned(file), []);
   });
 
@@ -523,11 +531,13 @@ describe('warning the model', () => {
     assert.equal(respond(bash(session, 'gh pr create', `${VEDA}\n`, {}, transcript), cloud), '');
     assert.deepEqual(states(file), [['veda-hq/veda#90', 'opened']]);
     assert.equal(respond(wrapUp(session, transcript), cloud), '');
-    assert.equal(respond(bash(session, 'gh pr create', '', { run_in_background: true }, transcript), cloud), '');
+    assert.equal(respond(stop(session, transcript), cloud), '');
+    assert.equal(respond(before(session, transcript, { command: 'gh pr create', run_in_background: true }), cloud), '');
     const bare = join(TMP, `bare-${session}.jsonl`);
     writeFileSync(bare, `${JSON.stringify({ message: { content: [{ type: 'text', text: `call ${SET_MONITOR}` }] } })}\n`);
     assert.equal(respond(wrapUp(session, bare), deps), '');
-    assert.equal(respond(bash(session, 'gh pr create', '', { run_in_background: true }, bare), deps), '');
+    assert.equal(respond(stop(session, bare), deps), '');
+    assert.equal(respond(before(session, bare, { command: 'gh pr create', run_in_background: true }), deps), '');
     assert.equal(respond(wrapUp(session, join(TMP, 'none.jsonl')), deps), '');
     assert.equal(respond(wrapUp(session, ''), deps), '');
     assert.deepEqual(warned(file), []);
@@ -557,6 +567,85 @@ describe('warning the model', () => {
     const deps: Deps = { env: { SARATHI_AUTOFIX_DIR: blocked }, now: () => new Date(0) };
     assert.equal(respond(bash(session, 'gh pr create', `${VEDA}\n`), deps), '');
     assert.equal(respond(monitor(session, VEDA, onReply('veda-hq/veda#90')), deps), '');
+  });
+});
+
+describe('holding the turn’s end', () => {
+  it('holds twice for a waiting PR, sends the model to tell the user once, then lets the turn end', () => {
+    const { deps, session, file, transcript } = setup();
+    respond(bash(session, 'gh pr create', `${VEDA}\n`), deps);
+    const call = `- veda-hq/veda#90: ${SET_MONITOR} {"url":"${VEDA}","auto_fix":true,"address_comments":true}`;
+    for (const _ of [1, 2]) {
+      const held = context(respond(stop(session, transcript), deps), 'Stop');
+      assert.match(held, /^sarathi: this turn cannot end yet\. Auto-fix is not on for a pull request this session opened/);
+      assert.ok(held.includes(call));
+      assert.doesNotMatch(held, /tell the user, in your closing message/);
+    }
+    assert.equal(
+      context(respond(stop(session, transcript), deps), 'Stop'),
+      [
+        'sarathi: tell the user, in your closing message, that Auto-fix is not on for:',
+        `- veda-hq/veda#90 (${VEDA}): still not on after 2 holds`,
+        'They can switch it on themselves from the PR bar. If your closing message already said so, end the turn again as it is. You will not be asked again for these.',
+      ].join('\n'),
+    );
+    assert.equal(respond(stop(session, transcript), deps), '');
+    assert.deepEqual(warned(file), [
+      ['veda-hq/veda#90', 'Stop: held'],
+      ['veda-hq/veda#90', 'Stop: held'],
+      ['veda-hq/veda#90', 'Stop: told the user'],
+    ]);
+  });
+
+  it('lets the turn end once the app says Auto-fix is on, and does not count wrap_up warnings as holds', () => {
+    const { deps, session, transcript } = setup();
+    respond(bash(session, 'gh pr create', `${VEDA}\n`, {}, transcript), deps);
+    respond(wrapUp(session, transcript), deps);
+    respond(wrapUp(session, transcript), deps);
+    assert.match(context(respond(stop(session, transcript), deps), 'Stop'), /cannot end yet/);
+    respond(monitor(session, VEDA, onReply('veda-hq/veda#90')), deps);
+    assert.equal(respond(stop(session, transcript), deps), '');
+  });
+
+  it('never holds for a PR the app refused: the user is told once, with the reason', () => {
+    const { deps, session, file, transcript } = setup();
+    respond(bash(session, 'gh pr create', `${VEDA}\n`), deps);
+    respond(refusal(session, VEDA, 'veda-hq/veda#90 is not bound to this session.'), deps);
+    const told = context(respond(stop(session, transcript), deps), 'Stop');
+    assert.match(told, /^sarathi: tell the user, in your closing message/);
+    assert.ok(told.includes(`- veda-hq/veda#90 (${VEDA}): the app refused it (is not bound to this session.)`));
+    assert.equal(respond(stop(session, transcript), deps), '');
+    assert.deepEqual(warned(file), [['veda-hq/veda#90', TOLD]]);
+  });
+
+  it('counts each PR alone, whatever its case, and holds for one while it tells of another', () => {
+    const { deps, session, file, transcript } = setup();
+    respond(bash(session, 'gh pr create', `${VEDA}\n`), deps);
+    respond(stop(session, transcript), deps);
+    appendRows(file, [{ at: 't', pr: 'Veda-HQ/veda#90', url: VEDA, event: 'warned', source: HELD }]);
+    respond(bash(session, 'gh pr create', `${RULES}\n`), deps);
+    const both = context(respond(stop(session, transcript), deps), 'Stop').split('\n\n');
+    assert.equal(both.length, 2);
+    assert.match(both[0] ?? '', /cannot end yet[^]*- acme\/rules#50: /);
+    assert.doesNotMatch(both[0] ?? '', /veda#90/);
+    assert.match(both[1] ?? '', /tell the user[^]*- veda-hq\/veda#90 /);
+    assert.doesNotMatch(both[1] ?? '', /rules#50/);
+  });
+
+  it('holds nothing when the hold cannot be counted', () => {
+    const { deps, dir, session, transcript } = setup();
+    respond(bash(session, 'gh pr create', `${VEDA}\n`), deps);
+    const now = (): Date => {
+      renameSync(dir, `${dir}-kept`);
+      writeFileSync(dir, 'a file, not a folder');
+      return deps.now();
+    };
+    assert.equal(respond(stop(session, transcript), { ...deps, now }), '');
+  });
+
+  it('says so when a refusal gave no reason, and nothing for no PRs', () => {
+    assert.equal(telling([]), '');
+    assert.match(telling([{ pr: 'a/b#1', url: 'u', state: 'refused' }]), /- a\/b#1 \(u\): the app refused it \(no reason given\)\n/);
   });
 });
 
@@ -914,7 +1003,7 @@ describe('the warning’s words', () => {
       [
         'sarathi: Auto-fix is not on for a pull request this session opened, so nothing wakes this session for its CI failures, merge conflicts or review comments. Make this call for each before you end the turn:',
         '- a/b#1: mcp__ccd_pr__set_monitor {"url":"https://github.com/a/b/pull/1","auto_fix":true,"address_comments":true}',
-        'If the app refuses one, tell the user its reason; they can switch it on themselves from the PR bar. One that has merged or closed leaves this list at the next mcp__ccd_pr__get_status that shows it so. (Warn-only: nothing is blocked.)',
+        'If the app refuses one, tell the user its reason; they can switch it on themselves from the PR bar. One that has merged or closed leaves this list at the next mcp__ccd_pr__get_status that shows it so: pass it the PR\'s url.',
       ].join('\n'),
     );
   });
@@ -932,20 +1021,19 @@ describe('the warning’s words', () => {
         'sarathi: you just opened 2 pull requests, and Auto-fix is not on for them, so nothing will wake this session for its CI failures, merge conflicts or review comments. Make this call now for each:',
         '- a/b#1: mcp__ccd_pr__set_monitor {"url":"https://github.com/a/b/pull/1","auto_fix":true,"address_comments":true}',
         '- a/b#2 (switched off): mcp__ccd_pr__set_monitor {"url":"https://github.com/a/b/pull/2","auto_fix":true,"address_comments":true}',
-        'If the app refuses one, tell the user its reason; they can switch it on themselves from the PR bar. One that has merged or closed leaves this list at the next mcp__ccd_pr__get_status that shows it so. (Warn-only: nothing is blocked.)',
+        'If the app refuses one, tell the user its reason; they can switch it on themselves from the PR bar. One that has merged or closed leaves this list at the next mcp__ccd_pr__get_status that shows it so: pass it the PR\'s url.',
       ].join('\n'),
     );
   });
 
-  it('words the background note, line by line', () => {
+  it('words the hold, and the refusal of a background create', () => {
     assert.equal(
-      BACKGROUND_NOTE,
-      [
-        'sarathi: this `gh pr create` runs in the background, so its output, the pull request URL, never reaches this hook: the PR is not on this session’s Auto-fix list, and the app will not trust it as this session’s PR, so Auto-fix cannot be switched on for it as it stands.',
-        'For this PR: once the background run ends, take the PR URL from its output (or from `gh pr view --json url`), write `<pr-created>URL</pr-created>` with it in your reply, and do not run `gh pr create` again: the PR exists.',
-        'Then call mcp__ccd_pr__set_monitor {"url":"<the PR URL>","auto_fix":true,"address_comments":true}.',
-        'Next time, run `gh pr create` in the foreground, so its URL reaches the list and the app. (Warn-only: nothing is blocked.)',
-      ].join('\n'),
+      warning([{ pr: 'a/b#1', url: 'https://github.com/a/b/pull/1', state: 'opened' }], 'stop').split('\n')[0],
+      'sarathi: this turn cannot end yet. Auto-fix is not on for a pull request this session opened, so nothing wakes this session for its CI failures, merge conflicts or review comments. Make this call for each before you end the turn:',
+    );
+    assert.equal(
+      BACKGROUND_REFUSAL,
+      'sarathi: run `gh pr create` in the foreground (no run_in_background). In the background its output, the pull request URL, reaches neither this session’s Auto-fix list nor the app, which then refuses to switch Auto-fix on for that pull request.',
     );
   });
 
@@ -966,7 +1054,7 @@ describe('the warning’s words', () => {
       [
         'sarathi: Auto-fix is not on for a pull request this session opened, so nothing wakes this session for its CI failures, merge conflicts or review comments. Make this call for each before you end the turn:',
         '- veda-hq/veda#90 (switched off): mcp__ccd_pr__set_monitor {"url":"https://github.com/veda-hq/veda/pull/90","auto_fix":true,"address_comments":true}',
-        'If the app refuses one, tell the user its reason; they can switch it on themselves from the PR bar. One that has merged or closed leaves this list at the next mcp__ccd_pr__get_status that shows it so. (Warn-only: nothing is blocked.)',
+        'If the app refuses one, tell the user its reason; they can switch it on themselves from the PR bar. One that has merged or closed leaves this list at the next mcp__ccd_pr__get_status that shows it so: pass it the PR\'s url.',
       ].join('\n'),
     );
     assert.deepEqual(
@@ -982,7 +1070,7 @@ describe('the warning’s words', () => {
 });
 
 describe('respond, closer', () => {
-  it('warns only on PostToolUse: a failed wrap_up, a failed background create, an off reply and a non-Bash tool say nothing', () => {
+  it('warns only on PostToolUse: a failed wrap_up, a failed create, an off reply and a non-Bash tool say nothing', () => {
     const { deps, session, file, transcript } = setup();
     const url = 'https://github.com/veda-hq/veda/pull/90';
     const event = (fields: Record<string, unknown>) => JSON.stringify({ session_id: session, transcript_path: transcript, ...fields });
@@ -997,13 +1085,6 @@ describe('respond, closer', () => {
       '',
     );
     assert.deepEqual(warned(file), []);
-  });
-
-  it('gives no background note for a session id that names no list', () => {
-    const { deps, transcript } = setup();
-    const event = { hook_event_name: 'PostToolUse', session_id: '../x', transcript_path: transcript, tool_name: 'Bash', tool_input: { command: 'gh pr create', run_in_background: true } };
-    assert.equal(respond(JSON.stringify(event), deps), '');
-    assert.notEqual(respond(JSON.stringify({ ...event, session_id: 'ok' }), deps), '');
   });
 
   it('keeps no copy of an app event outside PostToolUse and PostToolUseFailure', () => {

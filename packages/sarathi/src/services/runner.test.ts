@@ -75,7 +75,6 @@ fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({
   locked: process.env.SARATHI_WORKTREE_ROOT
     ? fs.existsSync(path.join(process.env.SARATHI_WORKTREE_ROOT, '.tmp', 'services', 'lock'))
     : undefined,
-  configured: process.env.STUB_CONFIG ? fs.existsSync(process.env.STUB_CONFIG) : undefined,
 }) + '\\n');
 // docker volume ls --quiet --filter <label>: the project's volumes, or a failure.
 if (bin === 'docker' && args.slice(0, 3).join(' ') === 'volume ls --quiet') {
@@ -117,8 +116,6 @@ interface Call {
   out?: number;
   /** Whether the setup lock existed while the stub ran (docker calls only). */
   locked?: boolean;
-  /** Whether STUB_CONFIG named a file that existed while the stub ran. */
-  configured?: boolean;
 }
 
 /**
@@ -736,8 +733,8 @@ describe('services', { timeout: BOUND_MS }, () => {
       ['port', 'postgres', '5432'],
       ['port', 'redis', '6379'],
     ]);
-    // First, before the config is written, a look for an earlier worktree's
-    // project at this path, which finds none.
+    // First, before the config is written, a look for data already there,
+    // which finds none.
     const [first, ...rest] = (await calls()).filter(call => call.args[0] !== 'compose');
     expect(first?.args).toEqual(['volume', 'ls', '--quiet', '--filter', `label=com.docker.compose.project=${projectName(PREFIX, root)}`]);
     // Then the sweep's three listings, side by side, so in any order.
@@ -749,32 +746,26 @@ describe('services', { timeout: BOUND_MS }, () => {
     await expect(stat(join(root, '.tmp', 'services', 'lock'))).rejects.toThrow(/ENOENT/);
   });
 
-  test('a first start removes the project an earlier worktree at this path left, before writing its config (veda#752)', async () => {
+  test('a start without its config refuses data that is already there, and deletes none of it (veda#752)', async () => {
     const name = projectName(PREFIX, root);
-    const label = `label=com.docker.compose.project=${name}`;
-    env.STUB_VOLUMES = `${name}_postgres\n`;
-    env.STUB_CONFIG = join(root, '.tmp', 'services', 'config.json');
+    const config = join(root, '.tmp', 'services', 'config.json');
     io = { ...io, sweep: async () => NO_SWEEP };
     expect(await run('up')).toBe(0);
-    const removal = (await calls()).filter(call => call.args[0] !== 'compose');
-    expect(removal.map(call => call.args.join(' '))).toEqual([
-      `volume ls --quiet --filter ${label}`,
-      `ps --all --quiet --filter ${label}`,
-      `volume ls --quiet --filter ${label}`,
-      `volume rm --force ${name}_postgres`,
-      `network ls --quiet --filter ${label}`,
-    ]);
-    expect(removal.map(call => call.configured)).toEqual([false, false, false, false, false]);
-    expect(output).toContain(`Removed ${name}, left by an earlier worktree at this path: its data kept a password this worktree never had\n`);
-    // A later start has its config, so it looks for nothing.
+    const kept = await readFile(config, 'utf8');
+    env.STUB_VOLUMES = `${name}_postgres\n`;
+    rmSync(config);
     await writeFile(log, '');
-    output = '';
+    await expect(run('up')).rejects.toThrow(`${name} already has data here, and the password for it went with a deleted ${config}.`);
+    expect((await calls()).map(call => call.args.join(' '))).toEqual([`volume ls --quiet --filter label=com.docker.compose.project=${name}`]);
+    await expect(stat(config)).rejects.toThrow(/ENOENT/);
+    // With the file back, the start looks for nothing and uses the data.
+    await writeFile(config, kept);
+    await writeFile(log, '');
     expect(await run('up')).toBe(0);
     expect((await calls()).filter(call => call.args[0] === 'volume')).toEqual([]);
-    expect(output).not.toContain('Removed');
   });
 
-  test('a first start that cannot look for an earlier project writes no config, so the next one looks again', async () => {
+  test('a first start that cannot look for earlier data writes no config, so the next one looks again', async () => {
     env.STUB_VOLUMES = 'fail';
     await expect(run('web')).rejects.toThrow(/docker volume ls --quiet/);
     await expect(stat(join(root, '.tmp', 'services', 'config.json'))).rejects.toThrow(/ENOENT/);

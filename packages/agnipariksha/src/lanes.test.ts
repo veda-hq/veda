@@ -215,6 +215,18 @@ test('an unreadable reuse file is removed; no key or no reuse means no --increme
   assert.equal(result.judgement.caught, 1);
 });
 
+test('a bracket in a file name is escaped for Stryker, which reads --mutate as globs, and nowhere else', async () => {
+  const { deps, runs, setPlan } = fakeDeps([report({ 'app/[id].ts': [strykerMutant('Timeout')] }), report({ 'app/[id].ts': [strykerMutant('Killed')] })], [], null);
+  const plan: Plan = { ...webPlan, targets: ['apps/web/app/[id].ts'] };
+  setPlan(plan);
+  const result = await judgeLane(plan, deps);
+  assert.deepEqual(runs.map((run) => run.args.slice(-2)), [['--mutate', 'app/[[]id].ts'], ['--mutate', 'app/[[]id].ts:3:4-3:8']]);
+  assert.equal(runs[1]?.env.AGNIPARIKSHA_RETRY_SPANS, 'app/[id].ts:3:4-3:8');
+  assert.deepEqual(result.refusals, []);
+  assert.deepEqual(result.noMutants, []);
+  assert.equal(result.judgement.caught, 1);
+});
+
 const EVENTS = '/repo/reports/agnipariksha/apps-web.retry-events.jsonl';
 const RETRY_REPORT = '/repo/reports/agnipariksha/apps-web.retry.json';
 const RETRY_WRAPPER = '/repo/reports/agnipariksha/apps-web.retry.stryker.config.mjs';

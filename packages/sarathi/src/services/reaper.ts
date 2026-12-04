@@ -148,17 +148,18 @@ export async function reapProject(docker: Docker, prefix: string, project: strin
 }
 
 /**
- * Removes `project` when a volume of it is already there as a worktree's
- * first config is written. A worktree path used again hashes to the same
- * project, and the volume keeps the database password of the earlier
- * worktree, whose config went with it, so the new password cannot log in.
- * Resolves whether it removed the project.
+ * Throws when `project` already has a volume as a worktree's first config is
+ * written. The volume keeps the database password of the config it was made
+ * with, so a new password could not log in. Nothing here tells an earlier
+ * worktree at this path from this one whose config was deleted, so the data
+ * stays, and the error names the command that removes it.
  */
-export async function reapEarlier(docker: Docker, prefix: string, project: string): Promise<boolean> {
+export async function refuseEarlierData(docker: Docker, project: string, configPath: string): Promise<void> {
   const volumes = await docker(['volume', 'ls', '--quiet', '--filter', `label=${PROJECT_LABEL}=${project}`]);
-  if (volumes === '') return false;
-  await reapProject(docker, prefix, project);
-  return true;
+  if (volumes === '') return;
+  throw new Error(
+    `${project} already has data here, and the password for it went with a deleted ${configPath}. Put that file back to keep the data, or delete the data with: docker compose --project-name ${project} down --volumes`,
+  );
 }
 
 export interface SweepResult {

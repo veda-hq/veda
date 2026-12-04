@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { changedFiles, commentOnly } from './changed-files.ts';
+import { changedFiles, commentOnly, staleBase } from './changed-files.ts';
 
 function fakeGit(outputs: Record<string, string>) {
   const calls: string[][] = [];
@@ -19,6 +19,7 @@ test('changed files: merge-base to working tree, deletions out, untracked in, de
   assert.deepEqual(changes.files, ['a.ts', 'b.ts', 'new.ts']);
   assert.deepEqual([...changes.alwaysJudged], ['b.ts', 'new.ts']);
   assert.deepEqual(calls, [
+    ['config', '-z', '--list'],
     ['merge-base', 'origin/main', 'HEAD'],
     ['diff', '--name-only', '-z', '--diff-filter=d', 'abc123'],
     ['ls-files', '-z', '--others', '--exclude-standard'],
@@ -38,7 +39,39 @@ test('a --base override is resolved to its merge-base with HEAD', () => {
   const changes = changedFiles(git, 'origin/main', 'some-ref');
   assert.equal(changes.base, 'feed');
   assert.deepEqual(changes.files, []);
+  // A base not on origin is not checked for a mirror's refspec.
   assert.deepEqual(calls[0], ['merge-base', 'some-ref', 'HEAD']);
+});
+
+/** `git config -z --list` output: `key\nvalue\0` per entry. */
+const configList = (...pairs: [string, string][]): string => pairs.map(([key, value]) => `${key}\n${value}\0`).join('');
+const REFUSAL = (base: string, refspec: string): string =>
+  `the base ${base} can be stale in a mirror clone: this one fetches origin with ${refspec}, which writes refs/heads/* directly, so no fetch moves refs/remotes/origin/*. Run \`git fetch origin main\`, then point the base at local main (--base main, or "upstream": "main" in agnipariksha.json); never repair it with \`git update-ref\``;
+
+test('a mirror clone refuses an origin/ base before any diff (veda#356)', () => {
+  for (const refspec of ['+refs/*:refs/*', '+refs/heads/*:refs/heads/*']) {
+    const config = configList(['core.bare', 'false'], ['remote.origin.url', 'https://example.com/r.git'], ['remote.origin.fetch', refspec]);
+    const { git, calls } = fakeGit({ config, 'merge-base': 'abc123\n' });
+    assert.throws(() => changedFiles(git, 'origin/main'), { message: REFUSAL('origin/main', refspec) });
+    assert.throws(() => changedFiles(git, 'main', 'origin/release'), { message: REFUSAL('origin/release', refspec) });
+    assert.equal(calls.some((args) => args[0] === 'merge-base'), false, refspec);
+    // A local base is what the refusal asks for: it runs.
+    assert.equal(changedFiles(git, 'origin/main', 'main').base, 'abc123');
+  }
+});
+
+test('an ordinary clone, or one with no origin, runs on an origin/ base', () => {
+  const ordinary = configList(['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'], ['remote.upstream.fetch', '+refs/*:refs/*'], ['x.remote.origin.fetch', '+refs/*:refs/*']);
+  for (const config of [ordinary, '']) {
+    const { git } = fakeGit({ config, 'merge-base': 'abc123\n' });
+    assert.equal(changedFiles(git, 'origin/main').base, 'abc123');
+  }
+});
+
+test('the refusal names the refspec that writes refs/heads/*, among several', () => {
+  const config = configList(['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'], ['remote.origin.fetch', '+refs/heads/main:refs/heads/main']);
+  assert.equal(staleBase(fakeGit({ config }).git, 'origin/main'), REFUSAL('origin/main', '+refs/heads/main:refs/heads/main'));
+  assert.equal(staleBase(fakeGit({ config }).git, 'upstream/main'), null);
 });
 
 const diff = (...body: string[]): string => ['diff --git a/x.ts b/x.ts', '--- a/x.ts', '+++ b/x.ts', ...body, ''].join('\n');

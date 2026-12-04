@@ -118,6 +118,8 @@ const WHEN = /^<!--\s*when:\s*(error|command|path|tool|content)\s+"(.*?)"(?:\s+(
 const MARKER_LINE = /^<!--\s*(when|held by):.*-->$/;
 const MARKER = '<!-- when:';
 const BULLET = /^- /;
+/** An ATX heading: one to six `#` and then a blank or the line's end, so a line opening `#123` is text. */
+const HEADING = /^#{1,6}(\s|$)/;
 const FENCE = /^\s*```/;
 const BOLD_LEAD = /^-\s+\*\*(.+?)\*\*/;
 const SESSION = /^[\w.-]{1,128}$/;
@@ -166,7 +168,7 @@ export function parseDoc(text: string, file: string): Doc {
       return;
     }
     if (fenced) return;
-    if (raw.startsWith('#')) {
+    if (HEADING.test(raw)) {
       closeAt(index);
       item = -1;
       section = raw.startsWith('### ') ? index : -1;

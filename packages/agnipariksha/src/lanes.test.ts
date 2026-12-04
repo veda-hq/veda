@@ -438,16 +438,23 @@ test('a target an ignore pattern hides from the sandbox refuses the lane, never 
   const judged = await judgeLane(twoTargets, plain.deps);
   assert.deepEqual(judged.refusals, []);
   assert.deepEqual(judged.noMutants, ['apps/web/scripts/android/b.ts']);
-  // In a timeout retry round the warning is that round's refusal, not a busy machine's.
-  const one = 'retry round 1 of 1 (apps/web/src/a.ts:3:5 StringLiteral ("\\"\\""))';
+  // In a timeout retry round the warning is that round's refusal, not a busy
+  // machine's: the next round still runs.
+  const one = 'retry round 1 of 2 (apps/web/src/a.ts:3:5 StringLiteral ("\\"\\""))';
   for (const [code, expected] of [
     [{ code: 1, seen: [NO_FILE] }, hidden('')],
     // A round names the span it ran.
     [{ code: 0, seen: [NO_FILE] }, hidden(' (apps/web/src/a.ts:3:4-3:8)')],
   ] as const) {
-    const retried = fakeDeps([report({ 'src/a.ts': [strykerMutant('Timeout')] }), report({})], [{ code: 0, seen: [] }, { ...code, seen: [...code.seen] }], null);
+    const retried = fakeDeps(
+      [report({ 'src/a.ts': [strykerMutant('Timeout'), wide] }), report({}), report({ 'src/a.ts': [{ ...wide, status: 'Killed' }] })],
+      [{ code: 0, seen: [] }, { ...code, seen: [...code.seen] }, { code: 0, seen: [] }],
+      null,
+    );
     retried.setPlan(webPlan);
-    assert.deepEqual((await judgeLane(webPlan, retried.deps)).refusals, [`${one}: ${expected}`]);
+    const result = await judgeLane(webPlan, retried.deps);
+    assert.deepEqual(result.refusals, [`${one}: ${expected}`]);
+    assert.equal(retried.runs.length, 3);
   }
 });
 

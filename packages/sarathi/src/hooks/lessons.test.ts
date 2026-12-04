@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -515,8 +515,10 @@ test('an unwritable log still shows the lesson', () => {
 });
 
 test('the package carries its lessons beside dist/: copied at build, listed in files', () => {
-  assert.ok(packagedLessons().endsWith(join('sarathi', 'lessons')));
-  const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../../package.json', import.meta.url)), 'utf8')) as {
+  // Beside package.json, whatever the package's folder is called: Stryker's sandbox copy is not `sarathi/`.
+  const packageJson = fileURLToPath(new URL('../../package.json', import.meta.url));
+  assert.equal(packagedLessons(), join(dirname(packageJson), 'lessons'));
+  const manifest = JSON.parse(readFileSync(packageJson, 'utf8')) as {
     files: string[];
     scripts: { build: string };
   };

@@ -2,8 +2,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { MockClock, TestBody } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { FRESH_MS, SECTION, filedKey, marked, rowOf, sectionOf, withMark, withoutMark } from '../hooks/filing'
-import { afterFilingFailure, unfilesOn, waitingSessions } from '../hooks/register'
+import { FRESH_MS, SECTION, filedKey, marked, rowOf, sectionOf, withMark, withoutMark } from './filing'
+import { afterFilingFailure, unfilesOn, waitingSessions } from './register'
 
 type Session = {
   sessionId: string

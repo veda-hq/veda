@@ -76,6 +76,23 @@ jobs:
           node-version-file: .nvmrc
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r build
+      # The needs-you lane runs its tests under Claude Code: the build ci.yml's
+      # Plugins job pins, checked the same way. Change the two together.
+      - name: Claude Code
+        if: ${{ matrix.lane == 'needs-you' }}
+        env:
+          CLAUDE_CODE_VERSION: 2.1.318
+          CLAUDE_CODE_SHA256: 2a4d5e3bd0f5bd2959bb1955bd99ea97f57af162681991dcae00fee82f9d554f
+        run: |
+          set -euo pipefail
+          DIR="$RUNNER_TEMP/claude-code"
+          mkdir -p "$DIR"
+          TGZ="claude-code-linux-x64-${CLAUDE_CODE_VERSION}.tgz"
+          curl -fsSL --retry 3 -o "$DIR/$TGZ" \
+            "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/${TGZ}"
+          echo "${CLAUDE_CODE_SHA256}  $DIR/$TGZ" | sha256sum -c -
+          tar -xzf "$DIR/$TGZ" -C "$DIR" package/claude
+          echo "$DIR/package" >> "$GITHUB_PATH"
       # Exit 1 is a blocking mutant and 2 a refusal: both fail the job.
       - name: agnipariksha
         env:

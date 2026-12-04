@@ -180,18 +180,14 @@ export async function serviceConfig(
 ): Promise<ServiceConfig> {
   const directory = join(root, '.tmp', 'services');
   const path = join(directory, 'config.json');
-  if ((await storedConfig(path)) === undefined) {
-    await mkdir(directory, { recursive: true });
-    const created = await withLock(join(directory, 'config-lock'), async () => {
-      if ((await storedConfig(path)) !== undefined) return undefined;
-      const project = projectName(file.project, root);
-      await clearEarlier?.(project);
-      const fresh: ServiceConfig = { project, password: randomBytes(24).toString('hex'), serverPort: await allocate(), webPort: file.webPort };
-      await writeFile(path, JSON.stringify(fresh), { flag: 'wx', mode: 0o600 });
-      return fresh;
-    }, lock);
-    if (created !== undefined) return created;
-  }
+  await mkdir(directory, { recursive: true });
+  await withLock(join(directory, 'config-lock'), async () => {
+    if ((await storedConfig(path)) !== undefined) return;
+    const project = projectName(file.project, root);
+    await clearEarlier?.(project);
+    const fresh: ServiceConfig = { project, password: randomBytes(24).toString('hex'), serverPort: await allocate(), webPort: file.webPort };
+    await writeFile(path, JSON.stringify(fresh), { mode: 0o600 });
+  }, lock);
   const current = async (): Promise<ServiceConfig> => {
     const stored = await storedConfig(path);
     if (!validConfig(stored, root, file.project)) throw new Error(`Invalid or copied service configuration at ${path}; keep it for diagnosis, then move it aside to regenerate`);

@@ -150,7 +150,7 @@ export const treeFor = (snapshot: RepoSnapshot): { dir: string; release: () => v
   try {
     const tar = join(dir, '.tree.tar');
     quietly('git', [...PINNED, 'archive', '-o', tar, snapshot.source.ref], snapshot.root);
-    quietly('tar', ['-xf', tar, '-C', dir], dir);
+    quietly('tar', ['-xf', tar], dir);
     rmSync(tar);
   } catch (e) {
     release();

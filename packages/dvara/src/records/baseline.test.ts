@@ -221,7 +221,9 @@ describe("baseline", () => {
   it("ratchets, finds stale entries and refuses raises but carries a rename", () => {
     const base: Baseline = { files: { a: { "EVIDENCE-01": 2 } } };
     const finding = at("a", "EVIDENCE-01", 1);
-    assert.equal(ratchet(["a"], [finding], base).under.length, 1);
+    assert.deepEqual(ratchet(["a"], [finding], base).under, [
+      { file: "a", rule: "EVIDENCE-01", allowed: 2, now: 1 },
+    ]);
     assert.equal(
       ratchet(["a"], [finding, finding, finding], base).over[0]?.now,
       3,

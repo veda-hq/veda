@@ -271,6 +271,13 @@ test('a round that cannot run refuses its mutants, says so in the log, and the p
   assert.equal(lines[3], '  retry 1 of 2: scripts/a.ts:3:5 StringLiteral ("\\"\\""): Killed', 'a status from the report alone has no time');
 });
 
+test('a refused round names each of its mutants', async () => {
+  const pass = await retryTimeouts([mutant('Timeout', 3), mutant('Timeout', 5)], async () => ({ refusal: 'Stryker exited 1', busy: false }), () => 0, () => {});
+  assert.deepEqual(pass.refusals, [
+    'retry round 1 of 1 (scripts/a.ts:3:5 StringLiteral ("\\"\\""), scripts/a.ts:5:5 StringLiteral ("\\"\\"")): Stryker exited 1',
+  ]);
+});
+
 test('a busy dry run stops the pass: later rounds never start, and one refusal names their mutants', async () => {
   const c = clock();
   let runs = 0;

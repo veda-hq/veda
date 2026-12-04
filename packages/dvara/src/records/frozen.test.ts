@@ -18,6 +18,7 @@ import {
   parseArgs,
   parseNameStatus,
   report,
+  USAGE,
   type Mode,
 } from "./frozen.ts";
 import { runner, type GitRun } from "./git.ts";
@@ -106,6 +107,15 @@ describe("parseArgs", () => {
       const parsed = parseArgs(args);
       assert.ok("error" in parsed && parsed.error !== "", args.join(" "));
     }
+  });
+});
+
+describe("USAGE", () => {
+  it("names each way to run the check", () => {
+    assert.equal(
+      USAGE,
+      "usage: dvara frozen --staged | --base REF [--head REF]",
+    );
   });
 });
 

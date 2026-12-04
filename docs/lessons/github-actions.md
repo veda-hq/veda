@@ -138,6 +138,7 @@ scanning. Each lesson names the symptom and the fix.
   `AlertSuppression.ql` runs with the suite; `security-and-quality` omits it, so add it via
   `packs:`. For `js/request-forgery`, a literal `https://host/` prefix does not clear a tainted
   path.
+  <!-- held by: pariksha repo-rules codeql-suppression-comment-form (a suppression comment while no YAML config or workflow names AlertSuppression.ql); the request-forgery note is not checked -->
 - **CodeQL upload without Code Security.** On a private repository without Code Security,
   `github/codeql-action/analyze` with upload fails 403 ("Code Security must be enabled"); use
   `upload: never` and gate on the SARIF.

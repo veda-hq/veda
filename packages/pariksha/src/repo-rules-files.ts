@@ -87,18 +87,38 @@ const CODEQL_SOURCES = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.
 /** The comment openers a suppression can follow. */
 const OPENER = /(\/\/|\/\*|#)\s*codeql\[/;
 
-/** What is wrong with a line's `codeql[...]` suppression comment, or undefined when it is well formed or not one. */
-export const suppressionProblem = (line: string): string | undefined => {
+/** A line's `codeql[...]` suppression comment: the code before it and the comment on; undefined when it holds none. */
+const suppressionOf = (line: string): { prefix: string; rest: string } | undefined => {
   const match = OPENER.exec(line);
   if (match === null) return undefined;
   const prefix = line.slice(0, match.index);
   // A quote before the comment opener means the text is likely inside a string, not a comment.
   if (/['"`]/.test(prefix)) return undefined;
-  const rest = line.slice(match.index);
-  if (/codeql\[[^\]]*,[^\]]*\]/.test(rest)) return 'names several queries in one codeql[...]; write codeql[a] codeql[b]';
-  if (prefix.trim() !== '') return 'shares its line with code, so CodeQL ignores it; put it alone on the line above the alert';
+  return { prefix, rest: line.slice(match.index) };
+};
+
+/** What is wrong with a line's `codeql[...]` suppression comment, or undefined when it is well formed or not one. */
+export const suppressionProblem = (line: string): string | undefined => {
+  const comment = suppressionOf(line);
+  if (comment === undefined) return undefined;
+  if (/codeql\[[^\]]*,[^\]]*\]/.test(comment.rest)) return 'names several queries in one codeql[...]; write codeql[a] codeql[b]';
+  if (comment.prefix.trim() !== '') return 'shares its line with code, so CodeQL ignores it; put it alone on the line above the alert';
   return undefined;
 };
+
+/** The query that turns suppression comments into suppressions. */
+const ALERT_SUPPRESSION = 'AlertSuppression.ql';
+
+/**
+ * Whether a CodeQL config or workflow names `AlertSuppression.ql`: a YAML
+ * line that holds it (a `packs:` or `queries:` entry, or a
+ * `codeql database analyze` argument), a YAML comment not counted.
+ */
+export const namesAlertSuppression = (repo: Repo): boolean =>
+  repo.grep([ALERT_SUPPRESSION], [':(glob)**/*.yml', ':(glob)**/*.yaml']).some((hit) => !hit.text.trimStart().startsWith('#'));
+
+/** Where to name the query, said in the finding. */
+const ADD_THE_QUERY = `no CodeQL config or workflow names ${ALERT_SUPPRESSION}, so no suppression comment takes effect; add codeql/<language>-queries:${ALERT_SUPPRESSION} to the config's packs: or queries:, or to codeql database analyze`;
 
 export const codeqlSuppressionCommentForm: Rule = {
   id: 'codeql-suppression-comment-form',
@@ -106,15 +126,18 @@ export const codeqlSuppressionCommentForm: Rule = {
     'A `// codeql[rule-id]` comment suppresses an alert only alone on its line, directly above the alert\'s start line (JSX `{/* */}` is ignored), one query per brackets: `codeql[a] codeql[b]`, not a comma list. It also does nothing unless `AlertSuppression.ql` runs with the suite; `security-and-quality` omits it, so add it through `packs:`.',
   run: (repo) => {
     const findings: Finding[] = [];
+    let first: { file: string; line: number } | undefined;
     for (const file of repo.files) {
       if (!CODEQL_SOURCES.includes(extensionOf(file))) continue;
       const text = repo.read(file);
       if (text === undefined) continue;
       text.split('\n').forEach((line, i) => {
+        if (suppressionOf(line) !== undefined) first ??= { file, line: i + 1 };
         const problem = suppressionProblem(line);
         if (problem !== undefined) findings.push({ file, line: i + 1, detail: `the suppression comment ${problem}` });
       });
     }
+    if (first !== undefined && !namesAlertSuppression(repo)) findings.unshift({ ...first, detail: `a suppression comment, but ${ADD_THE_QUERY}` });
     return findings;
   },
 };

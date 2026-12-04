@@ -138,6 +138,36 @@ describe('raw-nul-in-source', () => {
 });
 
 describe('codeql-suppression-comment-form', () => {
+  /** A workflow whose CodeQL run adds AlertSuppression.ql, so suppression comments take effect. */
+  const NAMED = { '.github/workflows/codeql.yml': 'jobs:\n  analyze:\n    steps:\n      - uses: github/codeql-action/init@v4\n        with:\n          packs: codeql/javascript-queries:AlertSuppression.ql\n' };
+  const NOT_NAMED =
+    'a suppression comment, but no CodeQL config or workflow names AlertSuppression.ql, so no suppression comment takes effect; add codeql/<language>-queries:AlertSuppression.ql to the config\'s packs: or queries:, or to codeql database analyze';
+
+  it('reports suppression comments no CodeQL config or workflow makes work, at the first comment (veda#359)', () => {
+    const sources = { 'src/a.ts': 'const s = "// codeql[js/x]";\nfetch(x);\n// codeql[js/request-forgery]\nfetch(y);\n', 'src/b.ts': '// codeql[js/c]\nfetch(z);\n' };
+    assert.deepEqual(codeqlSuppressionCommentForm.run(memoryRepo(sources), {}), [{ file: 'src/a.ts', line: 3, detail: NOT_NAMED }]);
+    // A comment that does nothing is still one: its form finding follows.
+    assert.deepEqual(codeqlSuppressionCommentForm.run(memoryRepo({ 'src/c.ts': 'fetch(x); // codeql[js/a]\n' }), {}), [
+      { file: 'src/c.ts', line: 1, detail: NOT_NAMED },
+      { file: 'src/c.ts', line: 1, detail: 'the suppression comment shares its line with code, so CodeQL ignores it; put it alone on the line above the alert' },
+    ]);
+    // A YAML comment naming the query, indented or not, adds it to nothing.
+    const commented = { '.github/workflows/codeql.yml': '# AlertSuppression.ql: not yet\njobs:\n  analyze:\n    # queries: AlertSuppression.ql\n' };
+    assert.deepEqual(codeqlSuppressionCommentForm.run(memoryRepo({ ...sources, ...commented }), {}), [{ file: 'src/a.ts', line: 3, detail: NOT_NAMED }]);
+    // A file that is not YAML is no CodeQL config or workflow.
+    assert.deepEqual(codeqlSuppressionCommentForm.run(memoryRepo({ ...sources, 'notes.txt': 'AlertSuppression.ql' }), {}), [{ file: 'src/a.ts', line: 3, detail: NOT_NAMED }]);
+  });
+
+  it('reports nothing when a workflow, a config or an analyze argument names the query, or there is no comment', () => {
+    const sources = { 'src/a.ts': '// codeql[js/request-forgery]\nfetch(y);\n' };
+    assert.deepEqual(codeqlSuppressionCommentForm.run(memoryRepo({ ...sources, ...NAMED }), {}), []);
+    const config = { '.github/codeql/codeql-config.yaml': 'queries:\n  - uses: codeql/javascript-queries:AlertSuppression.ql\n' };
+    assert.deepEqual(codeqlSuppressionCommentForm.run(memoryRepo({ ...sources, ...config }), {}), []);
+    const analyze = { 'ci.yml': 'run: codeql database analyze db codeql/javascript-queries:AlertSuppression.ql\n' };
+    assert.deepEqual(codeqlSuppressionCommentForm.run(memoryRepo({ ...sources, ...analyze }), {}), []);
+    assert.deepEqual(codeqlSuppressionCommentForm.run(memoryRepo({ 'src/a.ts': 'fetch(y);\nconst s = "// codeql[js/x]";\n' }), {}), []);
+  });
+
   it('reads what is wrong with one line', () => {
     assert.equal(suppressionProblem('// codeql[js/request-forgery]'), undefined);
     assert.equal(suppressionProblem('  # codeql[py/x] codeql[py/y]'), undefined);
@@ -158,7 +188,7 @@ describe('codeql-suppression-comment-form', () => {
 
   it('reads every source CodeQL reads suppressions in, and no other', () => {
     const files = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rb', '.go', '.java', '.kt', '.cs', '.swift', '.c', '.h', '.cc', '.cpp', '.vue', '.html', '.md', '.sh'].map((ext) => `src/a${ext}`);
-    const repo = memoryRepo(Object.fromEntries(files.map((file) => [file, 'x(); // codeql[a]'])));
+    const repo = memoryRepo({ ...Object.fromEntries(files.map((file) => [file, 'x(); // codeql[a]'])), ...NAMED });
     const detail = 'the suppression comment shares its line with code, so CodeQL ignores it; put it alone on the line above the alert';
     assert.deepEqual(codeqlSuppressionCommentForm.run(repo, {}), [
       { file: 'src/a.c', line: 1, detail },
@@ -190,6 +220,7 @@ describe('codeql-suppression-comment-form', () => {
       'src/a.ts': '// codeql[js/a, js/b]\nfetch(x); // codeql[js/request-forgery]\n// codeql[js/c]\nfetch(y);\n',
       'src/b.ts': 'no suppression here',
       'README.md': 'fetch(x); // codeql[js/a]',
+      ...NAMED,
     });
     assert.deepEqual(codeqlSuppressionCommentForm.run(repo, {}), [
       { file: 'src/a.ts', line: 1, detail: 'the suppression comment names several queries in one codeql[...]; write codeql[a] codeql[b]' },

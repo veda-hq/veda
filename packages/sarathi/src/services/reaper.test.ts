@@ -10,9 +10,9 @@ import {
   dockerCli,
   nodeSweepHost,
   projectName,
-  reapEarlier,
   reapOrphanedServices,
   reapProject,
+  refuseEarlierData,
   serviceProjects,
   serviceRootState,
   sweep,
@@ -266,29 +266,23 @@ describe('serviceProjects', () => {
   });
 });
 
-describe('reapEarlier', () => {
-  test('removes a project whose volume is already there, as reap does, and says so (veda#752)', async () => {
-    const project = name(GONE);
+describe('refuseEarlierData', () => {
+  const project = name(GONE);
+  const look = ['volume', 'ls', '--quiet', '--filter', `label=com.docker.compose.project=${project}`];
+
+  test('refuses a project whose volume is already there, removing nothing (veda#752)', async () => {
     const fake = fakeDocker([service('b1', GONE)], { volumes: { [project]: [`${project}_postgres_data`] } });
-    expect(await reapEarlier(fake.docker, PREFIX, project)).toBe(true);
-    const filter = ['--filter', `label=com.docker.compose.project=${project}`];
-    expect(fake.calls[0]).toEqual(['volume', 'ls', '--quiet', ...filter]);
-    expect(fake.calls.slice(1)).toEqual([
-      ['ps', '--all', '--quiet', ...filter],
-      ['rm', '--force', '--volumes', 'b1'],
-      ['volume', 'ls', '--quiet', ...filter],
-      ['volume', 'rm', '--force', `${project}_postgres_data`],
-      ['network', 'ls', '--quiet', ...filter],
-      ['network', 'rm', `${project}_default`],
-    ]);
+    await expect(refuseEarlierData(fake.docker, project, '/wt/config.json')).rejects.toThrow(
+      `${project} already has data here, and the password for it went with a deleted /wt/config.json. Put that file back to keep the data, or delete the data with: docker compose --project-name ${project} down --volumes`,
+    );
+    expect(fake.calls).toEqual([look]);
   });
 
-  test('leaves a project with no volume alone', async () => {
-    const project = name(GONE);
-    // Containers alone hold no password, so they stay for the start to reuse.
+  test('passes a project with no volume', async () => {
+    // Containers alone hold no password, so the start may reuse them.
     const fake = fakeDocker([service('b1', GONE)]);
-    expect(await reapEarlier(fake.docker, PREFIX, project)).toBe(false);
-    expect(fake.calls).toEqual([['volume', 'ls', '--quiet', '--filter', `label=com.docker.compose.project=${project}`]]);
+    await refuseEarlierData(fake.docker, project, '/wt/config.json');
+    expect(fake.calls).toEqual([look]);
   });
 });
 

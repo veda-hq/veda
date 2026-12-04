@@ -26,7 +26,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { expand, type ServicesFile, type Values } from './file.ts';
-import { dockerCli, projectName, reapEarlier, reapOrphanedServices, type ReapSettings, type SweepResult } from './reaper.ts';
+import { dockerCli, projectName, reapOrphanedServices, refuseEarlierData, type ReapSettings, type SweepResult } from './reaper.ts';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -169,14 +169,14 @@ async function storedConfig(path: string): Promise<unknown> {
 /**
  * This worktree's config, created on first use. Created under a lock, so two
  * first starts agree on one password: the second reads the first's file.
- * `clearEarlier` runs first, given the project, while no start here can be
- * using it yet: a path used again hashes to an earlier worktree's project.
+ * `beforeFirst` runs first, given the project; when it throws, no config is
+ * written.
  */
 export async function serviceConfig(
   root: string,
   file: ServicesFile,
   allocate: () => Promise<number> = () => applicationPort(() => apiPortCandidate(file.apiPorts)),
-  { upgrade = true, lock, clearEarlier }: { upgrade?: boolean; lock?: LockOptions | undefined; clearEarlier?: (project: string) => Promise<void> } = {},
+  { upgrade = true, lock, beforeFirst }: { upgrade?: boolean; lock?: LockOptions | undefined; beforeFirst?: (project: string) => Promise<void> } = {},
 ): Promise<ServiceConfig> {
   const directory = join(root, '.tmp', 'services');
   const path = join(directory, 'config.json');
@@ -184,7 +184,7 @@ export async function serviceConfig(
   await withLock(join(directory, 'config-lock'), async () => {
     if ((await storedConfig(path)) !== undefined) return;
     const project = projectName(file.project, root);
-    await clearEarlier?.(project);
+    await beforeFirst?.(project);
     const fresh: ServiceConfig = { project, password: randomBytes(24).toString('hex'), serverPort: await allocate(), webPort: file.webPort };
     await writeFile(path, JSON.stringify(fresh), { mode: 0o600 });
   }, lock);
@@ -497,13 +497,8 @@ export async function services(rootPath: string, action: string, command: readon
     return 0;
   }
   const prepared = preparedEnvironment(root, file, io.env);
-  // A worktree's first start removes what an earlier worktree at this path
-  // left: its volume keeps a password that went with that worktree.
-  const clearEarlier = async (name: string): Promise<void> => {
-    if (await reapEarlier(dockerCli(io.env), file.project, name)) io.out(`Removed ${name}, left by an earlier worktree at this path: its data kept a password this worktree never had\n`);
-  };
   // Both reads wait on a held lock alike.
-  const options = { lock: io.lock, clearEarlier };
+  const options = { lock: io.lock, beforeFirst: (name: string) => refuseEarlierData(dockerCli(io.env), name, join(root, '.tmp', 'services', 'config.json')) };
   let config = await serviceConfig(root, file, undefined, { ...options, upgrade: false });
   if (custom === undefined) {
     // A server port persisted on the web port is not silently moved: its consumers know that address.

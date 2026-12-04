@@ -856,11 +856,12 @@ Paths are relative, inside the checkout and outside `.git`. For example:
 one Compose project per worktree, named after the worktree root, so two
 worktrees never share a database. Docker picks the published ports; the
 server port is drawn once from a band below Docker's and kept, with a random
-password, in the worktree's `.tmp/services/config.json`. A path used again
-names the same project, so before it writes that file a worktree's first
-start removes a project whose volume is already there: an earlier worktree
-at the path left it, and its database keeps that worktree's password. So the
-first start needs Docker to answer, `web` included.
+password, in the worktree's `.tmp/services/config.json`. When that file
+is missing but the project already has data, from an earlier worktree at the
+same path or from this one, a start refuses: the data's password went with
+the file. The error names the command that deletes the data; put the file
+back to keep it. So a worktree's first start needs Docker to answer, `web`
+included.
 
 ```sh
 sarathi services up                 # start, read the published ports, write .tmp/services/environment.json

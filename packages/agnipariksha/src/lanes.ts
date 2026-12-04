@@ -195,6 +195,8 @@ export function retryConfig(configPath: string, reportPath: string, plugins: { i
     '',
   ].join('\n');
 }
+/** Files, or spans in them, as `--mutate` takes them: Stryker reads each as a glob, so a `[` in a name (`app/[id].tsx`) is escaped. */
+const mutateArg = (targets: readonly string[]): string => targets.join(',').replaceAll('[', '[[]');
 const BUSY = "Stryker's initial test run timed out: the machine is busy; push again when it is quieter";
 
 export async function judgeLane(plan: Plan, deps: LaneDeps): Promise<LaneResult> {
@@ -252,7 +254,7 @@ export async function judgeLane(plan: Plan, deps: LaneDeps): Promise<LaneResult>
   };
   const run = async (mutate: string[], extra: string[], env: Record<string, string>): Promise<Run> => {
     deps.removeFile(report);
-    return settle(await deps.runStryker(cwd, ['run', wrapper, ...extra, '--mutate', mutate.join(',')], env), mutate, report);
+    return settle(await deps.runStryker(cwd, ['run', wrapper, ...extra, '--mutate', mutateArg(mutate)], env), mutate, report);
   };
 
   const key = lane.reuse ? deps.reuseKey(lane) : null;
@@ -318,7 +320,7 @@ export async function judgeLane(plan: Plan, deps: LaneDeps): Promise<LaneResult>
       const spans = round.map((m) => `${local(m.file)}:${mutantSpan(m)}`);
       const result = await deps.runStryker(
         cwd,
-        ['run', retryWrapper, '--concurrency', String(RETRY_CONCURRENCY), '--timeoutMS', String(RETRY_TIMEOUT_MS), '--mutate', spans.join(',')],
+        ['run', retryWrapper, '--concurrency', String(RETRY_CONCURRENCY), '--timeoutMS', String(RETRY_TIMEOUT_MS), '--mutate', mutateArg(spans)],
         { ...env, [RETRY_SPANS_VAR]: spans.join('\n'), [RETRY_EVENTS_VAR]: events },
         deadline - deps.now(),
       );

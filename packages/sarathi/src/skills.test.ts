@@ -263,4 +263,11 @@ describe('skills/research-first/SKILL.md', () => {
   it('names the gate that enforces it', () => {
     assert.match(text, /`ask-gate\.sh`/);
   });
+
+  it('says an unchanged re-ask goes through, a relabel is held once more, and where a long kind goes (veda#378)', () => {
+    assert.match(flat, /a held question asked again unchanged in the same turn goes through/);
+    assert.match(flat, /A relabel, the held question with only a `Kind:` line added or changed, is held once more/);
+    assert.doesNotMatch(flat, /asking again in the same turn goes through/);
+    assert.match(flat, /a kind too long for it, such as `approval`, goes on its own line in the question text/);
+  });
 });

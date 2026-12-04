@@ -118,6 +118,8 @@ const WHEN = /^<!--\s*when:\s*(error|command|path|tool|content)\s+"(.*?)"(?:\s+(
 const MARKER_LINE = /^<!--\s*(when|held by):.*-->$/;
 const MARKER = '<!-- when:';
 const BULLET = /^- /;
+/** An ATX heading: one to six `#` and then a blank or the line's end, so a line opening `#123` is text. */
+const HEADING = /^#{1,6}(\s|$)/;
 const FENCE = /^\s*```/;
 const BOLD_LEAD = /^-\s+\*\*(.+?)\*\*/;
 const SESSION = /^[\w.-]{1,128}$/;
@@ -135,6 +137,10 @@ function plain(markdown: string): string {
   return markdown.replace(/[*_`]/g, '').replace(/[.:]\s*$/, '').trim();
 }
 
+function readText(file: string): string {
+  return readFileSync(file, 'utf8');
+}
+
 export interface Doc {
   readonly lessons: Lesson[];
   /** `when` lines outside any lesson: `<file>:<line>`. */
@@ -149,9 +155,9 @@ export function parseDoc(text: string, file: string): Doc {
   const strays: string[] = [];
   const markers = new Set<number>();
   let fenced = false;
-  let section = -1;
-  let item = -1;
-  let unit: { start: number; end: number; title: string } | undefined;
+  /** In a `### ` section, which only a heading ends; else `unit` is a column-0 bullet or none. */
+  let section = false;
+  let unit: { start: number; title: string } | undefined;
   const closeAt = (index: number): void => {
     if (unit !== undefined) {
       const found = units.get(unit.start);
@@ -166,30 +172,26 @@ export function parseDoc(text: string, file: string): Doc {
       return;
     }
     if (fenced) return;
-    if (raw.startsWith('#')) {
+    if (HEADING.test(raw)) {
       closeAt(index);
-      item = -1;
-      section = raw.startsWith('### ') ? index : -1;
-      if (section >= 0) unit = { start: index, end: lines.length, title: plain(raw.slice(4)) };
+      section = raw.startsWith('### ');
+      if (section) unit = { start: index, title: plain(raw.slice(4)) };
       return;
     }
-    if (section < 0 && BULLET.test(raw)) {
+    if (!section && BULLET.test(raw)) {
       closeAt(index);
-      item = index;
-      unit = { start: index, end: lines.length, title: plain(BOLD_LEAD.exec(raw)?.[1] ?? raw.slice(2, 62)) };
+      unit = { start: index, title: plain(BOLD_LEAD.exec(raw)?.[1] ?? raw.slice(2, 62)) };
       return;
     }
     // A column-0 paragraph ends a bullet; a column-0 marker line stays in it.
-    if (section < 0 && /^\S/.test(raw) && !raw.startsWith('<!--')) {
-      closeAt(index);
-      item = -1;
-    }
+    if (!section && /^\S/.test(raw) && !raw.startsWith('<!--')) closeAt(index);
     if (MARKER_LINE.test(line)) markers.add(index);
     const when = WHEN.exec(line);
     if (when === null) return;
-    const scope = when[3] === undefined ? {} : { scope: { qualifier: when[3] as Qualifier, pattern: when[4] ?? '' } };
-    const trigger: Trigger = { kind: when[1] as Kind, pattern: when[2] ?? '', line: index + 1, ...scope };
-    if (unit === undefined || (section < 0 && item < 0)) {
+    // WHEN's groups 1, 2 and 4 take part in every match it makes (4 whenever 3 does).
+    const scope = when[3] === undefined ? {} : { scope: { qualifier: when[3] as Qualifier, pattern: when[4] as string } };
+    const trigger: Trigger = { kind: when[1] as Kind, pattern: when[2] as string, line: index + 1, ...scope };
+    if (unit === undefined) {
       strays.push(`${file}:${index + 1}`);
       return;
     }
@@ -197,7 +199,7 @@ export function parseDoc(text: string, file: string): Doc {
     found.triggers.push(trigger);
     units.set(unit.start, found);
   });
-  closeAt(lines.length);
+  // A unit still open at the end keeps the `end` it was made with: the doc's end.
   const lessons = [...units.entries()].map(([start, found]) => {
     const body = lines
       .slice(start, found.end)
@@ -236,7 +238,7 @@ export function loadDocs(dirs: readonly string[]): Doc[] {
     }
     for (const name of names) {
       try {
-        docs.push(parseDoc(readFileSync(join(dir, name), 'utf8'), name));
+        docs.push(parseDoc(readText(join(dir, name)), name));
       } catch {
         // fail-open: an unreadable file holds no lesson this call can show
       }
@@ -264,20 +266,14 @@ export function docProblems(dirs: readonly string[]): string[] {
   ];
 }
 
+/** What each glob token stands for: `**` and a slash, whole segments or none; `**`, anything; `*` and `?`, within a segment. */
+const GLOB_TOKENS: Readonly<Record<string, string>> = { '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' };
+
 /** A glob as a regular expression over a `/`-separated relative path. */
 export function globToRegExp(glob: string): RegExp {
-  let out = '';
-  for (let index = 0; index < glob.length; index += 1) {
-    const char = glob[index] ?? '';
-    if (char === '*' && glob[index + 1] === '*') {
-      const slash = glob[index + 2] === '/';
-      out += slash ? '(?:.*/)?' : '.*';
-      index += slash ? 2 : 1;
-    } else if (char === '*') out += '[^/]*';
-    else if (char === '?') out += '[^/]';
-    else out += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-  }
-  return new RegExp(`^${out}$`);
+  // Read left to right, `**` and a slash before `**` before `*`; a character special in a regular expression is escaped.
+  const body = glob.replace(/\*\*\/|\*\*|[*?]|[.+^${}()|[\]\\]/g, token => GLOB_TOKENS[token] ?? `\\${token}`);
+  return new RegExp(`^${body}$`);
 }
 
 function squash(text: string): string {
@@ -285,18 +281,18 @@ function squash(text: string): string {
 }
 
 /** The qualifier a kind takes, and whether it must have it. */
-const QUALIFIERS: Readonly<Record<Kind, { qualifier?: Qualifier; required: boolean }>> = {
-  error: { required: false },
-  command: { required: false },
-  path: { required: false },
-  tool: { qualifier: 'input', required: false },
+const QUALIFIERS: Readonly<Record<Kind, { qualifier?: Qualifier; required?: true }>> = {
+  error: {},
+  command: {},
+  path: {},
+  tool: { qualifier: 'input' },
   content: { qualifier: 'path', required: true },
 };
 
 /** Is the trigger's scope the one its kind takes (present when required, absent when none)? */
 function scopeFits(trigger: Trigger): boolean {
   const rule = QUALIFIERS[trigger.kind];
-  if (trigger.scope === undefined) return !rule.required;
+  if (trigger.scope === undefined) return rule.required === undefined;
   return trigger.scope.qualifier === rule.qualifier && trigger.scope.pattern !== '';
 }
 
@@ -311,13 +307,15 @@ export function fires(trigger: Trigger, subject: string | Subject): boolean {
   if (trigger.pattern === '' || !scopeFits(trigger)) return false;
   try {
     if (trigger.kind === 'error') return squash(text).includes(squash(trigger.pattern));
-    if (trigger.kind === 'command') return new RegExp(trigger.pattern).test(text);
     if (trigger.kind === 'path') return globToRegExp(trigger.pattern).test(text);
-    if (trigger.kind === 'tool') {
-      if (!new RegExp(`^(?:${trigger.pattern})$`).test(text)) return false;
-      return trigger.scope === undefined || (scope !== undefined && new RegExp(trigger.scope.pattern).test(scope));
-    }
-    return scope !== undefined && globToRegExp(trigger.scope?.pattern ?? '').test(scope) && new RegExp(trigger.pattern).test(text);
+    // A command, a tool name and a content line's text are regular expressions, a tool's whole name. A tool's
+    // `input` is a regular expression too, a content line's `path` a glob; scopeFits has held each to its kind,
+    // so a command has no scope.
+    const scoped =
+      trigger.scope === undefined ||
+      (scope !== undefined && (trigger.scope.qualifier === 'input' ? new RegExp(trigger.scope.pattern) : globToRegExp(trigger.scope.pattern)).test(scope));
+    const pattern = trigger.kind === 'tool' ? `^(?:${trigger.pattern})$` : trigger.pattern;
+    return scoped && new RegExp(pattern).test(text);
   } catch {
     // fail-open: a pattern that does not compile never fires; triggerProblems reports it
     return false;
@@ -340,18 +338,17 @@ export function triggerProblems(lessons: readonly Lesson[]): string[] {
         problems.push(`${where}: a ${trigger.kind} line takes ${wanted}, so it never fires`);
         continue;
       }
-      const regexes = [
-        ...(trigger.kind === 'command' || trigger.kind === 'tool' || trigger.kind === 'content' ? [trigger.pattern] : []),
-        ...(trigger.scope?.qualifier === 'input' ? [trigger.scope.pattern] : []),
-      ];
-      for (const pattern of regexes) {
+      const compiles = (pattern: string): void => {
         try {
           new RegExp(pattern);
         } catch (error) {
           // fail-open: the problem is returned to the caller, not thrown
           problems.push(`${where}: "${pattern}" is not a regular expression (${(error as Error).message})`);
         }
-      }
+      };
+      // An error is plain text and a path a glob; every other pattern, and a tool's input, is a regular expression.
+      if (trigger.kind !== 'error' && trigger.kind !== 'path') compiles(trigger.pattern);
+      if (trigger.scope?.qualifier === 'input') compiles(trigger.scope.pattern);
     }
   }
   return problems;
@@ -359,24 +356,22 @@ export function triggerProblems(lessons: readonly Lesson[]): string[] {
 
 /** The checkout holding `start` and its git common dir, found on disk with no git call; `undefined` outside git. */
 export function gitPlaces(start: string): { root: string; common: string } | undefined {
-  let dir = resolve(start);
-  for (;;) {
-    const dotGit = join(dir, '.git');
-    try {
-      const stat = statSync(dotGit);
-      if (stat.isDirectory()) return { root: dir, common: dotGit };
-      const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'))?.[1]?.trim();
-      if (pointer === undefined) return undefined;
-      const gitDir = resolve(dir, pointer);
-      const commonFile = join(gitDir, 'commondir');
-      const common = existsSync(commonFile) ? resolve(gitDir, readFileSync(commonFile, 'utf8').trim()) : gitDir;
-      return { root: dir, common };
-    } catch {
-      // fail-open: no readable .git here, so look in the parent
-      const parent = dirname(dir);
-      if (parent === dir) return undefined;
-      dir = parent;
-    }
+  const dir = resolve(start);
+  const dotGit = join(dir, '.git');
+  try {
+    const stat = statSync(dotGit);
+    if (stat.isDirectory()) return { root: dir, common: dotGit };
+    // A `.git` file names its git dir, after any blanks; the trim takes those the path ends with.
+    const pointer = /^gitdir:\s*(.+)/m.exec(readText(dotGit))?.[1];
+    if (pointer === undefined) return undefined;
+    const gitDir = resolve(dir, pointer.trim());
+    const commonFile = join(gitDir, 'commondir');
+    const common = existsSync(commonFile) ? resolve(gitDir, readText(commonFile).trim()) : gitDir;
+    return { root: dir, common };
+  } catch {
+    // fail-open: no readable .git here, so look in the parent, up to the root
+    const parent = dirname(dir);
+    return parent === dir ? undefined : gitPlaces(parent);
   }
 }
 
@@ -400,45 +395,54 @@ function newText(input: Record<string, unknown>): string | undefined {
   if (typeof input.new_string === 'string') return input.new_string;
   if (typeof input.content === 'string') return input.content;
   if (!Array.isArray(input.edits)) return undefined;
-  const parts = input.edits.map((edit: unknown) => (typeof edit === 'object' && edit !== null ? (edit as Record<string, unknown>).new_string : undefined));
+  // An edit that is no object has no `new_string`; of JSON's values only null would throw on the read.
+  const parts = input.edits.map((edit: unknown) => (edit as Record<string, unknown> | null)?.new_string);
   return parts.every(part => typeof part === 'string') ? parts.join('\n') : undefined;
+}
+
+/** A call's input, or `{}` when it has none that is an object. */
+function inputOf(event: ToolEvent): Record<string, unknown> {
+  return typeof event.tool_input === 'object' && event.tool_input !== null ? (event.tool_input as Record<string, unknown>) : {};
+}
+
+/** The folder an event's relative paths start from: its `cwd`, else this process's (`''` resolves to that too). */
+function cwdOf(event: ToolEvent): string {
+  return typeof event.cwd === 'string' ? event.cwd : process.cwd();
+}
+
+/** An Edit or Write's file, relative to the session's checkout and `/`-separated; `undefined` for none or one outside. */
+function pathOf(event: ToolEvent, input: Record<string, unknown>): string | undefined {
+  const file = input.file_path;
+  if (typeof file !== 'string' || file === '') return undefined;
+  const cwd = cwdOf(event);
+  const root = gitPlaces(cwd)?.root ?? cwd;
+  const rel = relative(root, resolve(cwd, file));
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return undefined;
+  return rel.split(sep).join('/');
 }
 
 /** What an event offers a trigger of `kind`: its text and, for `tool` and `content`, the text a scope is tested on. */
 export function eventSubject(event: ToolEvent, kind: Kind): Subject | undefined {
-  const input = typeof event.tool_input === 'object' && event.tool_input !== null ? (event.tool_input as Record<string, unknown>) : {};
+  const input = inputOf(event);
+  if (kind === 'error') return typeof event.error === 'string' ? { text: event.error } : undefined;
+  if (kind === 'command') return typeof input.command === 'string' ? { text: input.command } : undefined;
   if (kind === 'tool') return typeof event.tool_name === 'string' ? { text: event.tool_name, scope: JSON.stringify(input) } : undefined;
-  if (kind !== 'content') {
-    const text = subjectOf(event, kind);
-    return text === undefined ? undefined : { text };
-  }
-  const path = subjectOf(event, 'path');
+  const path = pathOf(event, input);
+  if (kind === 'path') return path === undefined ? undefined : { text: path };
   const text = newText(input);
   return path === undefined || text === undefined ? undefined : { text, scope: path };
 }
 
 /** The text an event's triggers are tested against, for its kind; `undefined` when it has none. */
 export function subjectOf(event: ToolEvent, kind: Kind): string | undefined {
-  const input = typeof event.tool_input === 'object' && event.tool_input !== null ? (event.tool_input as Record<string, unknown>) : {};
-  if (kind === 'error') return typeof event.error === 'string' ? event.error : undefined;
-  if (kind === 'command') return typeof input.command === 'string' ? input.command : undefined;
-  if (kind === 'tool' || kind === 'content') return eventSubject(event, kind)?.text;
-  const file = input.file_path;
-  if (typeof file !== 'string' || file === '') return undefined;
-  const cwd = typeof event.cwd === 'string' && event.cwd !== '' ? event.cwd : process.cwd();
-  const absolute = isAbsolute(file) ? file : resolve(cwd, file);
-  const root = gitPlaces(cwd)?.root ?? cwd;
-  const rel = relative(root, absolute);
-  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return undefined;
-  return rel.split(sep).join('/');
+  return eventSubject(event, kind)?.text;
 }
 
 /** The folder the log lives in. */
 export function logDir(event: ToolEvent, env: Readonly<Record<string, string | undefined>>): string {
   const override = env.SARATHI_LESSONS_DIR;
   if (override !== undefined && override !== '') return override;
-  const cwd = typeof event.cwd === 'string' && event.cwd !== '' ? event.cwd : process.cwd();
-  const common = gitPlaces(cwd)?.common;
+  const common = gitPlaces(cwdOf(event))?.common;
   if (common !== undefined) return join(common, 'sarathi', 'lessons');
   const state = env.XDG_STATE_HOME;
   return join(state !== undefined && state !== '' ? state : join(homedir(), '.local', 'state'), 'sarathi', 'lessons');
@@ -465,7 +469,7 @@ export function shownIn(file: string): Set<string> {
   const shown = new Set<string>();
   let text: string;
   try {
-    text = readFileSync(file, 'utf8');
+    text = readText(file);
   } catch {
     // fail-open: no log yet means nothing was shown this session
     return shown;
@@ -501,15 +505,8 @@ function render(lesson: Lesson): string {
 export function respond(raw: string, deps: Deps): string {
   try {
     const event = JSON.parse(raw) as ToolEvent;
-    const kinds = kindsOf(event);
-    if (kinds.length === 0) return '';
-    const candidates = loadLessons(deps.dirs).filter(lesson => lesson.triggers.some(trigger => kinds.includes(trigger.kind)));
-    if (candidates.length === 0) return '';
-    const subjects = new Map<Kind, Subject>();
-    for (const kind of kinds) {
-      const subject = eventSubject(event, kind);
-      if (subject !== undefined) subjects.set(kind, subject);
-    }
+    // Only the kinds the event can fire have a subject; a trigger of any other kind finds none.
+    const subjects = new Map<Kind, Subject | undefined>(kindsOf(event).map(kind => [kind, eventSubject(event, kind)]));
     const matchOf = (lesson: Lesson): { kind: Kind; subject: Subject } | undefined => {
       for (const trigger of lesson.triggers) {
         const subject = subjects.get(trigger.kind);
@@ -517,7 +514,7 @@ export function respond(raw: string, deps: Deps): string {
       }
       return undefined;
     };
-    const matched = candidates.flatMap(lesson => {
+    const matched = loadLessons(deps.dirs).flatMap(lesson => {
       const match = matchOf(lesson);
       return match === undefined ? [] : [{ lesson, ...match }];
     });
@@ -537,8 +534,8 @@ export function respond(raw: string, deps: Deps): string {
       kind,
       lesson: lesson.id,
       outcome: seen.has(lesson.id) ? 'repeat' : 'shown',
-      // A tool or content match is cited by what it matched on: the call's input, or the file.
-      excerpt: clip(kind === 'tool' || kind === 'content' ? `${subject.text} ${subject.scope ?? ''}` : subject.text),
+      // A tool or content match is cited by what it matched on, its scope too: the call's input, or the file.
+      excerpt: clip(subject.scope === undefined ? subject.text : `${subject.text} ${subject.scope}`),
     }));
     try {
       mkdirSync(dir, { recursive: true });
@@ -557,13 +554,27 @@ export function respond(raw: string, deps: Deps): string {
   }
 }
 
-async function main(): Promise<void> {
-  let raw = '';
-  for await (const chunk of process.stdin) raw += String(chunk);
-  const extra = process.argv.slice(2).filter(arg => arg !== '');
-  process.stdout.write(respond(raw, { env: process.env, now: () => new Date(), dirs: [packagedLessons(), ...extra] }));
+/** What the hook reads and writes: the process it runs in, or a test's stand-in for one. */
+export interface Proc {
+  readonly argv: readonly string[];
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly stdin: AsyncIterable<unknown> | Iterable<unknown>;
+  readonly stdout: { write(text: string): unknown };
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  void main();
+/**
+ * The hook, when `argv[1]` (the path node was given) is this module at
+ * `moduleUrl`: answers the event read from stdin, each later argument a lesson
+ * folder (an empty one, like any folder that cannot be listed, holds none).
+ * Imported, it does nothing.
+ */
+export async function start(proc: Proc, moduleUrl: string): Promise<void> {
+  const [, script, ...extra] = proc.argv;
+  // An empty path is the working folder, never this file.
+  if (script === undefined || realpathSync(script) !== fileURLToPath(moduleUrl)) return;
+  let raw = '';
+  for await (const chunk of proc.stdin) raw += String(chunk);
+  proc.stdout.write(respond(raw, { env: proc.env, now: () => new Date(), dirs: [packagedLessons(), ...extra] }));
 }
+
+void start(process, import.meta.url);

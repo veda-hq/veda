@@ -10,6 +10,7 @@ import {
   dockerCli,
   nodeSweepHost,
   projectName,
+  reapEarlier,
   reapOrphanedServices,
   reapProject,
   serviceProjects,
@@ -262,6 +263,32 @@ describe('serviceProjects', () => {
     );
     // Without a listener, the narrowing is dropped silently.
     expect(await serviceProjects(flaky, SETTINGS)).toEqual([{ project: name(GONE), root: GONE }]);
+  });
+});
+
+describe('reapEarlier', () => {
+  test('removes a project whose volume is already there, as reap does, and says so (veda#752)', async () => {
+    const project = name(GONE);
+    const fake = fakeDocker([service('b1', GONE)], { volumes: { [project]: [`${project}_postgres_data`] } });
+    expect(await reapEarlier(fake.docker, PREFIX, project)).toBe(true);
+    const filter = ['--filter', `label=com.docker.compose.project=${project}`];
+    expect(fake.calls[0]).toEqual(['volume', 'ls', '--quiet', ...filter]);
+    expect(fake.calls.slice(1)).toEqual([
+      ['ps', '--all', '--quiet', ...filter],
+      ['rm', '--force', '--volumes', 'b1'],
+      ['volume', 'ls', '--quiet', ...filter],
+      ['volume', 'rm', '--force', `${project}_postgres_data`],
+      ['network', 'ls', '--quiet', ...filter],
+      ['network', 'rm', `${project}_default`],
+    ]);
+  });
+
+  test('leaves a project with no volume alone', async () => {
+    const project = name(GONE);
+    // Containers alone hold no password, so they stay for the start to reuse.
+    const fake = fakeDocker([service('b1', GONE)]);
+    expect(await reapEarlier(fake.docker, PREFIX, project)).toBe(false);
+    expect(fake.calls).toEqual([['volume', 'ls', '--quiet', '--filter', `label=com.docker.compose.project=${project}`]]);
   });
 });
 

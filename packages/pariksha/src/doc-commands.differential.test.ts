@@ -268,6 +268,13 @@ describe('doc-commands ends commands where bash does', () => {
     assert.ok(commands > RUNS * 2, `${commands} commands`);
   });
 
+  it('samples a `#` straight after an escaped blank and after an escaped `;` (veda#750)', () => {
+    const lines = fences.flat().join('\n');
+    // Only a glued part draws `#b`, so none of these opens a comment.
+    assert.match(lines, /\\ (?:\\\n)*#b/);
+    assert.match(lines, /\\;(?:\\\n)*#b/);
+  });
+
   for (const ending of LINE_ENDINGS) {
     it(`documentedCommands cuts sampled fences as bash does (${ending})`, () => {
       assert.deepEqual(disagreements(fences, ending), []);

@@ -502,7 +502,9 @@ export async function services(rootPath: string, action: string, command: readon
   const clearEarlier = async (name: string): Promise<void> => {
     if (await reapEarlier(dockerCli(io.env), file.project, name)) io.out(`Removed ${name}, left by an earlier worktree at this path: its data kept a password this worktree never had\n`);
   };
-  let config = await serviceConfig(root, file, undefined, { upgrade: false, lock: io.lock, clearEarlier });
+  // Both reads wait on a held lock alike.
+  const options = { lock: io.lock, clearEarlier };
+  let config = await serviceConfig(root, file, undefined, { ...options, upgrade: false });
   if (custom === undefined) {
     // A server port persisted on the web port is not silently moved: its consumers know that address.
     if (config.serverPort === file.webPort) {
@@ -510,7 +512,7 @@ export async function services(rootPath: string, action: string, command: readon
         `Persisted server port ${file.webPort} conflicts with the web port; stop this worktree's server and set serverPort in .tmp/services/config.json to an unused port other than ${file.webPort}, preserving all other settings`,
       );
     }
-    config = await serviceConfig(root, file, undefined, { lock: io.lock });
+    config = await serviceConfig(root, file, undefined, options);
   }
   const values = valuesFor(config, file, {});
   if (action === 'web') {

@@ -805,6 +805,16 @@ def unreadable_constructs(
             continue
         if not words or words[0].dynamic:
             continue
+        line = [word.text for word in each.words]
+        started, *_rest = boundary.effective_segment(line) or ([],)
+        if not boundary.runner_prefix_is_inert(line) and any(
+            name in boundary.GENERIC_SCOPED_COMMANDS for name in started[:1]
+        ):
+            add(
+                f"`{started[0]}` with `GIT_CONFIG_*`, `GIT_SSH_COMMAND` or `CURL_HOME` set, "
+                "which steers any git, ssh or curl it starts"
+            )
+            continue
         head = os.path.basename(words[0].text)
         texts = [word.text for word in words]
         curl_at = next((i for i, text in enumerate(texts) if os.path.basename(text) == "curl"), None)

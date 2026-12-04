@@ -13,6 +13,8 @@ import {
   flakyRetry,
   judgeLane,
   MARKERS,
+  NO_FILE,
+  noFileRefusal,
   overCutoff,
   planLane,
   RETRY_PLUGIN,
@@ -407,7 +409,34 @@ test('the trigger strings', () => {
     'No tests were executed',
     'There were failed tests in the initial test run',
   ]);
-  assert.deepEqual(MARKERS, [DRY_RUN_TIMEOUT, ...FALLBACK_TRIGGERS]);
+  assert.equal(NO_FILE, 'did not result in any files');
+  assert.deepEqual(MARKERS, [DRY_RUN_TIMEOUT, ...FALLBACK_TRIGGERS, NO_FILE]);
+});
+
+test('a target an ignore pattern hides from the sandbox refuses the lane, never reads as no mutants (veda#751)', async () => {
+  const hidden = (which: string) =>
+    `a target matched no file in Stryker's sandbox${which}, so it was never judged: an ignorePatterns entry in the lane's Stryker config likely hides it (a bare name such as \`ios\` or \`android\` matches a folder at any depth); re-include its folder there, after the shared list`;
+  const twoTargets: Plan = { ...webPlan, targets: ['apps/web/src/a.ts', 'apps/web/scripts/android/b.ts'] };
+  // Beside another target the run passes, and the hidden one is absent from the report: it is named.
+  const beside = fakeDeps([report({ 'src/a.ts': [strykerMutant('Killed')] })], [{ code: 0, seen: [NO_FILE] }], null);
+  beside.setPlan(twoTargets);
+  const passed = await judgeLane(twoTargets, beside.deps);
+  assert.deepEqual(passed.refusals, [hidden(' (apps/web/scripts/android/b.ts)')]);
+  assert.deepEqual(passed.noMutants, []);
+  assert.equal(noFileRefusal([]), hidden(''));
+  // Alone, Stryker instruments nothing and its dry run fails; a lane with a fallback does not rerun.
+  const alone = fakeDeps([undefined, report({ 'scripts/a.ts': [strykerMutant('Killed')] })], [{ code: 1, seen: [NO_FILE, 'No tests were executed'] }]);
+  alone.setPlan(toolingPlan);
+  const refused = await judgeLane(toolingPlan, alone.deps);
+  assert.deepEqual(refused.refusals, [hidden('')]);
+  assert.equal(refused.fellBack, null);
+  assert.equal(alone.runs.length, 1);
+  // Without the warning a target absent from the report has no mutants, as before.
+  const plain = fakeDeps([report({ 'src/a.ts': [strykerMutant('Killed')] })], [{ code: 0, seen: [] }], null);
+  plain.setPlan(twoTargets);
+  const judged = await judgeLane(twoTargets, plain.deps);
+  assert.deepEqual(judged.refusals, []);
+  assert.deepEqual(judged.noMutants, ['apps/web/scripts/android/b.ts']);
 });
 
 test('a dry run failing on a trigger reruns once in the fallback mode, and only that run counts', async () => {

@@ -61,17 +61,21 @@ test('a mirror clone refuses an origin/ base before any diff (veda#356)', () => 
 });
 
 test('an ordinary clone, or one with no origin, runs on an origin/ base', () => {
-  const ordinary = configList(['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'], ['remote.upstream.fetch', '+refs/*:refs/*'], ['x.remote.origin.fetch', '+refs/*:refs/*']);
-  for (const config of [ordinary, '']) {
+  const ordinary = configList(['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*']);
+  // A mirror refspec of another remote, or under another key, is not origin's.
+  const others = configList(['remote.upstream.fetch', '+refs/*:refs/*'], ['x.remote.origin.fetch', '+refs/*:refs/*'], ['remote.origin.url', 'x:refs/heads/a']);
+  for (const config of [ordinary, others, '']) {
     const { git } = fakeGit({ config, 'merge-base': 'abc123\n' });
     assert.equal(changedFiles(git, 'origin/main').base, 'abc123');
   }
 });
 
-test('the refusal names the refspec that writes refs/heads/*, among several', () => {
-  const config = configList(['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'], ['remote.origin.fetch', '+refs/heads/main:refs/heads/main']);
-  assert.equal(staleBase(fakeGit({ config }).git, 'origin/main'), REFUSAL('origin/main', '+refs/heads/main:refs/heads/main'));
-  assert.equal(staleBase(fakeGit({ config }).git, 'upstream/main'), null);
+test('the refusal names the refspec that writes refs/heads/*; one that also writes refs/remotes/origin/ keeps the base fresh', () => {
+  const mirror = configList(['remote.origin.fetch', '+refs/tags/*:refs/tags/*'], ['remote.origin.fetch', '+refs/heads/main:refs/heads/main']);
+  assert.equal(staleBase(fakeGit({ config: mirror }).git, 'origin/main'), REFUSAL('origin/main', '+refs/heads/main:refs/heads/main'));
+  assert.equal(staleBase(fakeGit({ config: mirror }).git, 'upstream/main'), null);
+  const both = configList(['remote.origin.fetch', '+refs/heads/main:refs/heads/main'], ['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*']);
+  assert.equal(staleBase(fakeGit({ config: both }).git, 'origin/main'), null);
 });
 
 const diff = (...body: string[]): string => ['diff --git a/x.ts b/x.ts', '--- a/x.ts', '+++ b/x.ts', ...body, ''].join('\n');

@@ -97,6 +97,16 @@ class UnresolvedNamesTheConstruct(BoundaryFixture):
             ("mise exec -- xargs touch", "uses `mise` starting a program the guard reads as it would without `mise`"),
             ("mise exec npm:cowsay -- touch .tmp/x", "a package or tool it would download or put first"),
             ("yarn dlx cowsay", "uses `yarn` starting a program"),
+            (
+                "GIT_SSH_COMMAND=x pnpm check",
+                "uses `pnpm` with `GIT_CONFIG_*`, `GIT_SSH_COMMAND` or `CURL_HOME` set, "
+                "which steers any git, ssh or curl it starts, so the guard",
+            ),
+            ("env CURL_HOME=.tmp pnpm check", "uses `pnpm` with `GIT_CONFIG_*`, `GIT_SSH_COMMAND` or"),
+            ("pnpm exec env GIT_SSH_COMMAND=x node x.js", "uses `pnpm` with `GIT_CONFIG_*`, `GIT_SSH_COMMAND` or"),
+            # The rest of the chain is read too.
+            ("GIT_SSH_COMMAND=x pnpm check && frobnicate y", "it starts, `frobnicate`, a program whose writes"),
+            ("GIT_SSH_COMMAND=x frobnicate pnpm", "uses `frobnicate`, a program whose writes"),
             ("git send-pack ../other main", "uses `git send-pack` to a repository the guard cannot place"),
             (
                 "git push $REPO HEAD:x",

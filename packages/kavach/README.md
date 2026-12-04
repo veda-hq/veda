@@ -67,7 +67,8 @@ commits or how they show: log's search ones (`-i`, `-E`, `--all-match`,
 `--committer`) among them. Never `--ext-diff`, `--textconv` or
 `--show-signature`, which run programs, nor `--remerge-diff` or
 `--diff-merges`, whose `remerge` writes objects. Their `--output` is read as
-a write. `claude --version` (`-v`, `-V`,
+a write. `git merge-base` takes its own options too (`--is-ancestor`,
+`--fork-point`, `--octopus`, `--independent`). `claude --version` (`-v`, `-V`,
 either one alone or followed by `--verbose`) passes where no `BUN_` variable
 and no `NODE_OPTIONS` is set in the environment or on its line: Claude Code
 prints its version before it loads anything, but `BUN_OPTIONS=--preload`
@@ -76,6 +77,9 @@ program first. Any other `claude` starts the full CLI. When it
 cannot prove a command, it treats it as writing, and from outside an owned
 worktree that refuses. An expansion that could become an option (`git log
 $X`, where `X=--output=/elsewhere`) leaves the command unproven.
+
+From its own worktree, a session may `kill` the processes it names by pid or
+job (`kill -TERM 12345`, `kill %1`). A process group, pid 0 or `-1` is refused.
 
 A proven read also passes from a folder no git repository holds, where the
 guard finds no checkout at all, such as `pwd`, `cat *.md` or a bare
@@ -257,9 +261,10 @@ the package's code (`npx -y cowsay`, `pnpm dlx prettier`,
 `npx -p <pkg> touch`, `pnpm create vite`; npm 11 did not fall back to `PATH`
 for a name it did not find), a program named by its path
 (`pnpm exec ./node_modules/.bin/x`, as `./node_modules/.bin/x` is), a
-wrapper before an interpreter (`pnpm exec env CI=1 node x.js`, read as
-`env CI=1 node x.js` is; `CI=1 pnpm exec node x.js` runs), a setting every
-later run reads (`pnpm config set`, `pnpm set`, `npm config set`), npm's
+wrapper other than `env` before an interpreter (`pnpm exec nice node x.js`;
+`pnpm exec env CI=1 node x.js` runs), an absolute path under `npx`,
+`npm exec` or `pnpm dlx` (`npx /bin/bash x.sh`, a package that is not
+installed), a setting every later run reads (`pnpm config set`, `pnpm set`, `npm config set`), npm's
 `init <x>`, `create <x>` and `explore`, a `--dir` the guard cannot place or
 two selectors, and a runner option the guard does not list, since it may
 take the next word. A listed interpreter on a script file that a runner
@@ -277,9 +282,17 @@ printed mise's node), so the program's name proves nothing, as under
 `npx -p <pkg>`. It is refused, as is an `exec` option the guard does not
 list. `mise exec -- go test ./...` runs, with the tools `mise.toml` names.
 
-yarn's and bun's own forms are not read this way (neither is installed here
-to probe). Their `exec` is refused, and so is `yarn dlx`, which fetches the
-package it runs (yarn's documentation).
+`yarn <bin>` is read as pnpm's implicit form is, from yarn's source: a word
+that is neither a yarn command nor a script of the package is a bin, and one
+that is not installed is refused, as is a word after an option the guard does
+not list. `yarn dlx` is refused, since it fetches the package it runs. bun's
+own forms are not read this way (it is not installed here to probe). yarn's
+and bun's `exec` are refused.
+
+`GIT_CONFIG_*`, `GIT_SSH_COMMAND` and `CURL_HOME` set before a runner, or
+given to what it starts (`pnpm exec env GIT_SSH_COMMAND=… node x.js`), are
+refused, as before `git` and `curl`: they steer any git, ssh or curl the
+runner's scripts start.
 
 A script file a runner runs (`pnpm exec bash .tmp/x.sh`,
 `pnpm exec tsx .tmp/x.ts`, `pnpm exec node .tmp/x.js`) still runs, as does

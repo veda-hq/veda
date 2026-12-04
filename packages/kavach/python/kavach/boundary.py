@@ -96,6 +96,12 @@ READ_GIT = {
 # a value git takes attached (`-Sneedle`). Elsewhere -S is not that: blame's
 # names a file, and the others have none.
 GIT_PICKAXE_VERBS = frozenset({"diff", "diff-tree", "log", "rev-list", "show"})
+# A READ_GIT verb's own flags, read for that verb alone. `merge-base`'s each
+# print commits or set the exit status; `--fork-point` reads the reflog
+# (veda#749).
+GIT_VERB_FLAGS: dict[str, frozenset[str]] = {
+    "merge-base": frozenset({"--is-ancestor", "--fork-point", "--octopus", "--independent"}),
+}
 SHELL_OPERATORS ={";", "&&", "||", "|", "|&", "&", "(", ")"}
 SHELL_COMMAND_WRAPPERS = {
     "builtin",
@@ -196,7 +202,7 @@ ALL_OPERAND_MUTATORS = {
 # The other mutators with a parser of their own here (`mutation_path_operands`).
 PARSED_MUTATORS = {
     "adb", "chgrp", "chmod", "chown", "cp", "dd", "find", "git", "install",
-    "ln", "sed", "tee", "truncate",
+    "kill", "ln", "sed", "tee", "truncate",
 }
 
 
@@ -1828,6 +1834,7 @@ def git_inspection_outputs(words: list[str], command_index: int) -> list[str] | 
     }
     outputs: list[str] = []
     verb, *rest = words[command_index:]
+    flags |= GIT_VERB_FLAGS.get(verb, frozenset())
     options = iter(rest)
     for option in options:
         if option == "--":
@@ -3296,6 +3303,18 @@ def git_prefix_is_inert(prefix: list[str]) -> bool:
             continue
         return False
     return True
+
+
+# Variables that steer the git, ssh or curl a runner's own scripts start
+# (`GIT_CONFIG_COUNT=1 … pnpm check`, #264), refused before any of
+# GENERIC_SCOPED_COMMANDS as before `git` and `curl` themselves.
+RUNNER_STEERING = re.compile(r"(?:GIT_CONFIG(?:_[A-Z0-9_]*)?|GIT_SSH_COMMAND|CURL_HOME)=")
+
+
+def runner_prefix_is_inert(prefix: list[str]) -> bool:
+    """Whether no word before a runner, bare or through `env`, assigns a
+    variable of `RUNNER_STEERING`."""
+    return not any(RUNNER_STEERING.match(word) for word in prefix)
 
 
 def git_runner_programs(words: list[str], command_index: int) -> list[str] | None:
@@ -5549,18 +5568,24 @@ def bun_run_is_package_script(words: list[str], cwd: Path) -> bool:
     return isinstance(scripts, dict) and isinstance(scripts.get(script), str)
 
 
-def pnpm_exec_program_index(name: str, args: list[str]) -> int | None:
-    """Where ``pnpm exec`` names the program it runs, or None.
+EXEC_PROGRAM_AT = {
+    ("pnpm", "exec"): 1, ("pnpm", "exec", "--"): 2, ("mise", "exec", "--"): 2, ("mise", "x", "--"): 2,
+}
 
-    Only the two plain shapes, ``pnpm exec <program>`` and
-    ``pnpm exec -- <program>``. Options before ``exec`` (``-C``, ``--filter``,
-    ``-r``) or after it (``-c``, ``--shell-mode``) change what the next words
-    mean, so any of them leaves every word confined, as before.
+
+def exec_program_index(name: str, args: list[str]) -> int | None:
+    """Where ``pnpm exec`` or ``mise exec`` names the program it runs, or None.
+
+    Only the plain shapes, ``pnpm exec <program>``, ``pnpm exec -- <program>``
+    and ``mise exec -- <program>`` (or ``mise x``; without the ``--``, mise
+    reads a tool). Options before ``exec`` (``-C``, ``--filter``, ``-r``) or
+    after it (``-c``, ``--shell-mode``) change what the next words mean, so
+    any of them leaves every word confined, as before.
     """
 
-    if name != "pnpm" or args[:1] != ["exec"]:
+    index = EXEC_PROGRAM_AT.get((name, *args[:2])) or EXEC_PROGRAM_AT.get((name, *args[:1]))
+    if index is None:
         return None
-    index = 2 if args[1:2] == ["--"] else 1
     # No program reads as an option: nothing to run.
     program = next(iter(args[index:]), "-")
     if program.startswith("-") or "=" in program:
@@ -5925,7 +5950,7 @@ def generic_mutation_paths(
     turbo_run = (name == "turbo" and args[:1] == ["run"]) or (
         name == "pnpm" and args[:2] == ["turbo", "run"]
     )
-    program_index = pnpm_exec_program_index(name, args)
+    program_index = exec_program_index(name, args)
     # A reading pariksha check's `--root`, `--config` and `--deny` name what
     # it reads, not what it writes (veda#404): `pnpm exec pariksha boundary
     # --root .` and `pnpm --dir packages/pariksha exec node src/cli.ts
@@ -6373,6 +6398,32 @@ MISE_EXEC_FLAGS = frozenset({
 })
 
 
+# yarn's commands, classic's (`src/cli/commands/index.js`) and the current
+# one's (each plugin's `sources/commands/`), read 2026-12-04: any other word
+# is a script or a bin. Then its options before that word, classic's from
+# `src/cli/index.js`: those that take nothing, and those that take the next
+# word.
+YARN_COMMANDS = frozenset({
+    "access", "add", "audit", "autoclean", "bin", "cache", "check", "config", "constraints", "create",
+    "dedupe", "dlx", "exec", "explain", "generate-lock-entry", "generateLockEntry",
+    "global", "help", "import", "info", "init", "install", "licenses", "link", "list", "lockfile", "login",
+    "logout", "node", "npm", "outdated", "owner", "pack", "patch", "patch-commit", "plugin", "policies",
+    "prune", "publish", "rebuild", "remove", "run", "search", "set", "stage", "tag", "team", "unlink",
+    "unplug", "up", "upgrade", "upgrade-interactive", "upgradeInteractive", "version", "versions", "why",
+    "workspace", "workspaces",
+})
+YARN_GLOBAL_FLAGS = frozenset({
+    "--check-files", "--force", "--frozen-lockfile", "--ignore-engines", "--ignore-optional",
+    "--ignore-platform", "--ignore-scripts", "--immutable", "--json", "--no-lockfile", "--no-progress",
+    "--non-interactive", "--offline", "--prefer-offline", "--pure-lockfile", "-s", "--silent", "--verbose",
+    "-v", "--version", "-h", "--help",
+})
+YARN_GLOBAL_VALUES = frozenset({
+    "--cache-folder", "--cwd", "--mutex", "--network-concurrency", "--network-timeout", "--prod",
+    "--production", "--registry",
+})
+
+
 class RunnerProgram(NamedTuple):
     """The program a runner's line starts (`runner_program`)."""
 
@@ -6447,10 +6498,10 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
     is neither a pnpm command nor a script of the package), after its global
     options, and through `recursive` and `-r`. `pnpm with <version>` and
     `pnpm create` fail closed. npm: `exec` and `x`; npx. mise: `exec` and
-    `x`, the program after `--`; a tool argument fails closed. yarn's and
-    bun's are not read here (unprobed: neither is installed); their `exec`
-    already fails closed, and so does `yarn dlx`, which fetches the package
-    it runs (yarn's documentation).
+    `x`, the program after `--`; a tool argument fails closed. yarn: its
+    implicit form (`yarn <bin>`), from its source; `yarn dlx` fetches the
+    package it runs and fails closed. bun's are not read here (unprobed: not
+    installed). yarn's and bun's `exec` already fail closed.
     """
     if name == "yarn":
         # `dlx` anywhere before a `--` fails closed, since yarn takes a
@@ -6461,7 +6512,31 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
         words = args[: args.index("--")] if "--" in args else args
         if "dlx" in (words[2:] if words[:1] == ["run"] else words):
             return None
-        return False
+        folder = cwd
+        slot = enumerate(words)
+        for index, word in slot:
+            if not word.startswith("-"):
+                break
+            option, attached, value = word.partition("=")
+            if option in YARN_GLOBAL_VALUES:
+                if not attached:
+                    _at, value = next(slot, (None, ""))
+                if option in {"--cwd"}:
+                    place = resolve_shell_path(value, folder)
+                    if place is None:
+                        return None
+                    folder = place
+            elif option not in YARN_GLOBAL_FLAGS:
+                return None
+        else:
+            return False
+        if word in YARN_COMMANDS or word in package_scripts(folder):
+            return False
+        # yarn runs only a script or a bin, in its package's or the
+        # workspace root's folder, never a program on `PATH` (`run.js`): a
+        # bin not found here is a package's code, as one `npx` fetches is.
+        bins = tuple(place / "node_modules" / ".bin" for place in (folder, *folder.parents))
+        return RunnerProgram(index, folder, bins, fetched=True)
     if name == "pnpm":
         _subcommands, _modes, flags, values = RUNNER_SHELL_MODES["pnpm"]
         recursive = False
@@ -6719,6 +6794,21 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
     return False
 
 
+def env_starts_interpreter(words: list[str]) -> bool:
+    """Whether ``words`` are `env` setting variables before a listed
+    interpreter (`env CI=1 node x.js`), which a runner starts as it would
+    the interpreter alone (#264). `runner_runs_inline_program` has read the
+    interpreter's own words. An `env` that moves `PATH`, or sets a variable
+    a runner may not be given, is no such line."""
+    if words[0] not in {"env"} or not runner_prefix_is_inert(words):
+        return False
+    parsed = effective_segment(words)
+    if parsed is None:
+        return False
+    started, _wrapped, lookup_modified = parsed
+    return not lookup_modified and any(runner_interpreter(word) is not None for word in started[:1])
+
+
 def runner_program_targets(
     name: str,
     args: list[str],
@@ -6749,9 +6839,11 @@ def runner_program_targets(
         return []
     word = args[found.index]
     base = os.path.basename(word)
-    if found.packaged:
+    if found.packaged or found.fetched and word.startswith("/"):
         # `npx -p cowsay sh run.sh` runs cowsay's `sh`: the name proves
-        # nothing, so no shell or interpreter is read from it.
+        # nothing, so no shell or interpreter is read from it. And `npx
+        # /bin/bash run.sh` names a package by its path, not the machine's
+        # bash (#116).
         return None
     if base in SHELL_INTERPRETERS or runner_interpreter(word) is not None:
         return []
@@ -6761,6 +6853,8 @@ def runner_program_targets(
         # A bin the runner fetches is the package's code, named as it
         # likes: unproven, whatever command its name matches.
         return None
+    if env_starts_interpreter(args[found.index :]):
+        return []
     program = word[0] + word[1:].partition("@")[0] if "/" not in word else word
     command = shlex.join([program, *args[found.index + 1 :]])
     nested: list[Path] = []
@@ -6855,19 +6949,7 @@ def has_inline_interpreter_program(name: str, args: list[str]) -> bool:
     short_options = NON_SHELL_INLINE_INTERPRETERS.get(name)
     if short_options is None:
         parsed_commands = {
-            "adb",
-            "chmod",
-            "chown",
-            "chgrp",
-            "cp",
-            "dd",
-            "find",
-            "git",
-            "install",
-            "ln",
-            "sed",
-            "tee",
-            "truncate",
+            *PARSED_MUTATORS,
             *ALL_OPERAND_MUTATORS,
             *NAVIGATION_COMMANDS,
             *READ_ONLY_COMMANDS,
@@ -7440,6 +7522,23 @@ def find_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
     return resolve_mutation_paths(destinations, cwd)
 
 
+# `kill`'s words, joined by spaces: a signal (`-9`, `-TERM`, `-s TERM`,
+# `-n 9`), then each process, a pid above 0 or a job.
+KILL_LINE = re.compile(r"(?:-(?:[sn] )?[A-Z0-9]+ )?(?:-- )?(?:(?:[1-9][0-9]*|%(?:[0-9]+|[%+-])?)(?: (?!$)|$))+")
+
+
+def kill_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
+    """No path, for a ``kill`` that names each process it signals.
+
+    ``kill`` writes no file, so in an owned worktree a session may stop a
+    program it started (veda#745). A process is a pid or a job (``%1``).
+    Anything else fails closed: pid 0 and negative pids signal whole groups,
+    ``-1`` every process of the user, and an expansion hides what it names.
+    """
+
+    return [] if KILL_LINE.fullmatch(" ".join(args)) else None
+
+
 def truncate_mutation_paths(args: list[str], cwd: Path) -> list[Path] | None:
     """Resolve files truncated by a supported GNU ``truncate`` invocation."""
 
@@ -7788,6 +7887,7 @@ def mutation_path_operands(
         "sed": sed_mutation_paths,
         "adb": adb_mutation_paths,
         "find": find_mutation_paths,
+        "kill": kill_mutation_paths,
         "truncate": truncate_mutation_paths,
         "tee": tee_mutation_paths,
         "dd": dd_mutation_paths,
@@ -8047,6 +8147,9 @@ def mutation_directories(
             # on its own, because `shell_is_read_only` needs EVERY segment to
             # be read-only and the whole command therefore arrives here.
             continue
+        if name in {*GENERIC_SCOPED_COMMANDS, *SHELL_INTERPRETERS} and not runner_prefix_is_inert(prefix):
+            # A shell hands the variable on to the runner it starts.
+            return None
         if name in SHELL_INTERPRETERS:
             program = nested_shell_program(words[1:])
             if program is None or has_dynamic_markers(program):

@@ -214,6 +214,85 @@ class BoundaryFixture(GuardFixture):
         )
 
 
+class HarmlessCommandsTest(BoundaryFixture):
+    """veda#917: commands a session was refused though they write nothing
+    outside it, and runner lines that passed though they steer what runs."""
+
+    def test_they_run_in_an_owned_worktree(self) -> None:
+        bins = self.claude / "node_modules" / ".bin"
+        bins.mkdir(parents=True)
+        (bins / "fixturetool").write_text("")
+        for command in (
+            "kill 12345",
+            "kill -TERM 12345 %1",
+            "mise exec -- /bin/bash x.sh",
+            "mise x -- /bin/bash x.sh",
+            "pnpm exec env CI=1 node x.js",
+            "pnpm exec env CI=1",
+            "mise exec -- env -u CI CI=1 node x.js",
+            "yarn build",
+            "yarn fixturetool --any",
+            "CI=1 pnpm check",
+            "GIT_AUTHOR_NAME=x pnpm check",
+        ):
+            with self.subTest(command=command):
+                result = self.claude_bash(self.claude, command)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_git_question_runs_anywhere_and_kill_only_there(self) -> None:
+        for flag in ("--is-ancestor", "--fork-point", "--octopus", "--independent", "--all"):
+            with self.subTest(flag=flag):
+                result = self.claude_bash(self.main, f"git merge-base {flag} main HEAD")
+                self.assertEqual(result.returncode, 0, result.stderr)
+        for command in ("git merge-base --bogus main HEAD", "git log --is-ancestor", "kill 12345"):
+            with self.subTest(command=command):
+                self.assertEqual(self.claude_bash(self.main, command).returncode, 2)
+
+    def test_these_are_refused_there_too(self) -> None:
+        for command in (
+            "kill -9 -1",
+            "kill $!",
+            "/bin/kill 12345",
+            "mise exec -- /bin/cp a b",
+            "mise exec -- $HOME/bash x.sh",
+            "yarn cowsay hi",
+            "yarn --silent cowsay hi",
+            "yarn touch .tmp/x",
+            "GIT_SSH_COMMAND=.tmp/x bash -c 'pnpm check'",
+            "env GIT_CONFIG_COUNT=1 sh -c 'pnpm check'",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor pnpm check",
+            "GIT_CONFIG_GLOBAL=.tmp/rc make",
+            "GIT_SSH_COMMAND=.tmp/x pnpm check",
+            "env CURL_HOME=.tmp pnpm check",
+            # The same variables, and `PATH`, given to what a runner starts.
+            "pnpm exec env GIT_SSH_COMMAND=.tmp/x node x.js",
+            "pnpm exec env GIT_CONFIG_COUNT=1 vitest run",
+            "pnpm exec env PATH=.tmp node x.js",
+            "pnpm exec env -i node x.js",
+            "pnpm exec env -S 'node x.js'",
+            "pnpm exec env -C / node x.js",
+            "pnpm exec env CI=1 node -e 1",
+            "pnpm exec env CI=1 deno eval 1",
+            "pnpm exec env CI=1 deno node x.js",
+            "pnpm exec nice node x.js",
+            "npx env CI=1 node x.js",
+        ):
+            with self.subTest(command=command):
+                result = self.claude_bash(self.claude, command)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("mutation targets could not be resolved", result.stderr)
+        # An absolute program is a package these would fetch, not a write.
+        for runner in ("npx", "npm exec --", "pnpm dlx"):
+            with self.subTest(runner=runner):
+                result = self.claude_bash(self.claude, f"{runner} /bin/bash x.sh")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("a bin that is not installed", result.stderr)
+        # What the program is given is still confined.
+        result = self.claude_bash(self.claude, f"mise exec -- /bin/bash {self.external / 'x.sh'}")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(f"mutation target {(self.external / 'x.sh').resolve()} is outside", result.stderr)
+
+
 class WorktreeBoundaryTest(BoundaryFixture):
     def test_classifies_all_checkout_types(self) -> None:
         main_state = MODULE.checkout_state(self.main)
@@ -3467,7 +3546,7 @@ class WorktreeBoundaryTest(BoundaryFixture):
     def test_pnpm_exec_program_path_is_not_a_mutation_target(self) -> None:
         # `pnpm exec /bin/bash x` runs the same program as `pnpm exec bash x`:
         # the word after `exec` is what pnpm runs, not a path it writes.
-        # Negative control, with `pnpm_exec_program_index` returning None:
+        # Negative control, with `exec_program_index` returning None:
         # AssertionError: 2 != 0 : BLOCKED: mutation target /bin/bash is
         # outside this session's Claude worktree ...
         (self.claude / "run.sh").write_text("true\n")
@@ -5471,6 +5550,8 @@ class GitReadersTest(CompilesCleanly):
             (["git", "log", "-Sfoo"], 1, []),
             (["git", "log", "-Gx"], 1, []),
             (["git", "log", "-S", "foo"], 1, []),
+            (["git", "merge-base", "--is-ancestor", "a", "b"], 1, []),
+            (["git", "log", "--is-ancestor"], 1, None),
             (["git", "ls-files", "-Sfoo"], 1, None),
             (["git", "log", "-p", "x"], 1, []),
             (["git", "-C", "d", "log", "--output", "o"], 3, ["o"]),
@@ -6569,6 +6650,34 @@ class FileCommandMutationPathsTest(CompilesCleanly):
             return None
         return [os.path.relpath(path, base) for path in paths]
 
+    def test_kill_operands(self) -> None:
+        for line, writes_nothing in (
+            ("1", True),
+            ("12 34 %1 %12 % %% %+ %-", True),
+            ("-9 12", True),
+            ("-TERM 12", True),
+            ("-s TERM 12", True),
+            ("-n 9 12", True),
+            ("-1 12", True),
+            ("-9 -- 12", True),
+            ("", False),
+            ("-9", False),
+            ("-s TERM", False),
+            ("0", False),
+            ("12 0", False),
+            ("-- -12", False),
+            ("-9 -1", False),
+            ("12 -1", False),
+            ("-x TERM 12", False),
+            ("-l", False),
+            ("12 name", False),
+            ("%name", False),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    MODULE.kill_mutation_paths(line.split(), Path("/")), [] if writes_nothing else None
+                )
+
     def test_truncate_files(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             cwd = Path(folder).resolve()
@@ -7059,7 +7168,9 @@ class MiseProgramsAndShellProgramTextTest(CompilesCleanly):
                 ("npx", ["./tool", "a"], None),
                 ("npx", ["other", "a"], None),
                 ("npx", ["-p", "pkg", "sh", "run.sh"], None),
-                ("yarn", ["x"], []),
+                ("yarn", ["x"], None),
+                ("yarn", ["tool"], []),
+                ("yarn", ["add"], []),
                 ("mise", ["exec"], []),
                 ("npx", ["--bogus", "x"], None),
                 ("mise", ["exec", "node@24", "--", "touch", "a"], None),
@@ -7593,10 +7704,42 @@ class RunnerProgramSlotsTest(CompilesCleanly):
             ("yarn", "-- dlx", False),
             ("yarn", "", False),
             ("yarn", "add x", False),
-            ("yarn", "x run", False),
+            # Options only: an install.
+            ("yarn", "--frozen-lockfile", False),
+            ("yarn", "--registry", False),
+            ("yarn", "--cwd", None),
+            ("yarn", "--bogus", None),
+            ("yarn", "--bogus x", None),
+            ("yarn", "--cwd $x y", None),
+            ("yarn", "--registry x add", False),
         ):
             with self.subTest(name=name, words=words):
                 self.assertEqual(self.program(name, "bare", words), found)
+
+    def test_yarn_implicit_form(self) -> None:
+        """yarn runs a word that is none of its commands as a script of its
+        package, or as a bin in its folder or one above (its `run.js`)."""
+
+        for words, index, where in (
+            ("uname", 0, "plain"),
+            ("uname run", 0, "plain"),
+            ("-s uname", 1, "plain"),
+            ("--registry x uname", 2, "plain"),
+            ("--registry=x uname", 1, "plain"),
+            ("--cwd inner uname", 2, "plain/inner"),
+            ("--cwd=inner uname", 1, "plain/inner"),
+        ):
+            with self.subTest(words=words):
+                found = MODULE.runner_program("yarn", words.split(), self.base / "plain")
+                folder = (self.base / where).resolve()
+                self.assertEqual((found.index, found.folder.resolve()), (index, folder))
+                self.assertEqual(
+                    [place.resolve() for place in found.bins],
+                    [place / "node_modules" / ".bin" for place in (folder, *folder.parents)],
+                )
+                self.assertEqual((found.also, found.fetched, found.packaged), (None, True, False))
+        # A script of the package is the repository's code.
+        self.assertIs(MODULE.runner_program("yarn", ["pscript"], self.base / "plain"), False)
 
     def test_pnpm_global_options(self) -> None:
         for where, words, found in (
@@ -8067,7 +8210,7 @@ class RunnersAndPnpmSelectorsTest(CompilesCleanly):
     def package(self, folder: Path, name: object) -> None:
         self.write(folder / "package.json", json.dumps({"name": name}))
 
-    def test_pnpm_exec_program_index(self) -> None:
+    def test_exec_program_index(self) -> None:
         for name, args, index in (
             ("pnpm", ["exec", "x"], 1),
             ("pnpm", ["exec", "--", "x"], 2),
@@ -8082,9 +8225,14 @@ class RunnersAndPnpmSelectorsTest(CompilesCleanly):
             ("pnpm", ["exec", "-x"], None),
             ("pnpm", ["exec", "--", "-x"], None),
             ("pnpm", ["exec", "a=b"], None),
+            ("mise", ["exec", "--", "x"], 2),
+            ("mise", ["x", "--", "x"], 2),
+            # Without the `--`, mise reads a tool.
+            ("mise", ["exec", "x"], None),
+            ("mise", ["run", "--", "x"], None),
         ):
             with self.subTest(name=name, args=args):
-                self.assertEqual(MODULE.pnpm_exec_program_index(name, args), index)
+                self.assertEqual(MODULE.exec_program_index(name, args), index)
 
     def test_pnpm_slot_is_unplaced(self) -> None:
         for verb, words, unplaced in (

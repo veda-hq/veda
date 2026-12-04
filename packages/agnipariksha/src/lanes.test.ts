@@ -417,11 +417,12 @@ test('a target an ignore pattern hides from the sandbox refuses the lane, never 
   const hidden = (which: string) =>
     `a target matched no file in Stryker's sandbox${which}, so it was never judged: an ignorePatterns entry in the lane's Stryker config likely hides it (a bare name such as \`ios\` or \`android\` matches a folder at any depth); re-include its folder there, after the shared list`;
   const twoTargets: Plan = { ...webPlan, targets: ['apps/web/src/a.ts', 'apps/web/scripts/android/b.ts'] };
-  // Beside another target the run passes, and the hidden one is absent from the report: it is named.
-  const beside = fakeDeps([report({ 'src/a.ts': [strykerMutant('Killed')] })], [{ code: 0, seen: [NO_FILE] }], null);
-  beside.setPlan(twoTargets);
-  const passed = await judgeLane(twoTargets, beside.deps);
-  assert.deepEqual(passed.refusals, [hidden(' (apps/web/scripts/android/b.ts)')]);
+  // Beside other targets the run passes, and the hidden ones are absent from the report: they are named.
+  const four: Plan = { ...webPlan, targets: ['apps/web/src/a.ts', 'apps/web/scripts/android/b.ts', 'apps/web/src/c.ts', 'apps/web/ios/d.ts'] };
+  const beside = fakeDeps([report({ 'src/a.ts': [strykerMutant('Killed')], 'src/c.ts': [strykerMutant('Killed')] })], [{ code: 0, seen: [NO_FILE] }], null);
+  beside.setPlan(four);
+  const passed = await judgeLane(four, beside.deps);
+  assert.deepEqual(passed.refusals, [hidden(' (apps/web/scripts/android/b.ts, apps/web/ios/d.ts)')]);
   assert.deepEqual(passed.noMutants, []);
   assert.equal(noFileRefusal([]), hidden(''));
   // Alone, Stryker instruments nothing and its dry run fails; a lane with a fallback does not rerun.
@@ -437,6 +438,17 @@ test('a target an ignore pattern hides from the sandbox refuses the lane, never 
   const judged = await judgeLane(twoTargets, plain.deps);
   assert.deepEqual(judged.refusals, []);
   assert.deepEqual(judged.noMutants, ['apps/web/scripts/android/b.ts']);
+  // In a timeout retry round the warning is that round's refusal, not a busy machine's.
+  const one = 'retry round 1 of 1 (apps/web/src/a.ts:3:5 StringLiteral ("\\"\\""))';
+  for (const [code, expected] of [
+    [{ code: 1, seen: [NO_FILE] }, hidden('')],
+    // A round names the span it ran.
+    [{ code: 0, seen: [NO_FILE] }, hidden(' (apps/web/src/a.ts:3:4-3:8)')],
+  ] as const) {
+    const retried = fakeDeps([report({ 'src/a.ts': [strykerMutant('Timeout')] }), report({})], [{ code: 0, seen: [] }, { ...code, seen: [...code.seen] }], null);
+    retried.setPlan(webPlan);
+    assert.deepEqual((await judgeLane(webPlan, retried.deps)).refusals, [`${one}: ${expected}`]);
+  }
 });
 
 test('a dry run failing on a trigger reruns once in the fallback mode, and only that run counts', async () => {

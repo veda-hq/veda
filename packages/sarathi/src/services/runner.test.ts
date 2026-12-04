@@ -75,7 +75,17 @@ fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({
   locked: process.env.SARATHI_WORKTREE_ROOT
     ? fs.existsSync(path.join(process.env.SARATHI_WORKTREE_ROOT, '.tmp', 'services', 'lock'))
     : undefined,
+  configured: process.env.STUB_CONFIG ? fs.existsSync(process.env.STUB_CONFIG) : undefined,
 }) + '\\n');
+// docker volume ls --quiet --filter <label>: the project's volumes, or a failure.
+if (bin === 'docker' && args.slice(0, 3).join(' ') === 'volume ls --quiet') {
+  if (process.env.STUB_VOLUMES === 'fail') {
+    process.stderr.write('Cannot connect to the Docker daemon\\n');
+    process.exit(1);
+  }
+  process.stdout.write(process.env.STUB_VOLUMES || '');
+  process.exit(0);
+}
 if (bin === 'pnpm') process.exit(process.env.STUB_FAIL && process.env.STUB_FAIL === args[0] ? 4: Number(process.env.STUB_EXIT || 0));
 // docker compose -f <file> <verb>
 switch (args[3]) {
@@ -107,6 +117,8 @@ interface Call {
   out?: number;
   /** Whether the setup lock existed while the stub ran (docker calls only). */
   locked?: boolean;
+  /** Whether STUB_CONFIG named a file that existed while the stub ran. */
+  configured?: boolean;
 }
 
 /**
@@ -724,18 +736,50 @@ describe('services', { timeout: BOUND_MS }, () => {
       ['port', 'postgres', '5432'],
       ['port', 'redis', '6379'],
     ]);
-    // Its three listings run side by side, so in any order.
-    expect(
-      (await calls())
-        .filter(call => call.args[0] !== 'compose')
-        .map(call => call.args.slice(0, 2).join(' '))
-        .sort(),
-    ).toEqual(['network ls', 'ps --all', 'volume ls']);
+    // First, before the config is written, a look for an earlier worktree's
+    // project at this path, which finds none.
+    const [first, ...rest] = (await calls()).filter(call => call.args[0] !== 'compose');
+    expect(first?.args).toEqual(['volume', 'ls', '--quiet', '--filter', `label=com.docker.compose.project=${projectName(PREFIX, root)}`]);
+    // Then the sweep's three listings, side by side, so in any order.
+    expect(rest.map(call => call.args.slice(0, 2).join(' ')).sort()).toEqual(['network ls', 'ps --all', 'volume ls']);
     const stored = JSON.parse(await readFile(join(root, '.tmp', 'services', 'config.json'), 'utf8')) as ServiceConfig;
     const environment = environmentFor(file, stored, { postgres: 41001, redis: 41002 });
     expect(JSON.parse(await readFile(join(root, '.tmp', 'services', 'environment.json'), 'utf8'))).toEqual(environment);
     expect(output).toContain(`${projectName(PREFIX, root)}: server http://localhost:${stored.serverPort}, web http://localhost:${file.webPort}\n`);
     await expect(stat(join(root, '.tmp', 'services', 'lock'))).rejects.toThrow(/ENOENT/);
+  });
+
+  test('a first start removes the project an earlier worktree at this path left, before writing its config (veda#752)', async () => {
+    const name = projectName(PREFIX, root);
+    const label = `label=com.docker.compose.project=${name}`;
+    env.STUB_VOLUMES = `${name}_postgres\n`;
+    env.STUB_CONFIG = join(root, '.tmp', 'services', 'config.json');
+    io = { ...io, sweep: async () => NO_SWEEP };
+    expect(await run('up')).toBe(0);
+    const removal = (await calls()).filter(call => call.args[0] !== 'compose');
+    expect(removal.map(call => call.args.join(' '))).toEqual([
+      `volume ls --quiet --filter ${label}`,
+      `ps --all --quiet --filter ${label}`,
+      `volume ls --quiet --filter ${label}`,
+      `volume rm --force ${name}_postgres`,
+      `network ls --quiet --filter ${label}`,
+    ]);
+    expect(removal.map(call => call.configured)).toEqual([false, false, false, false, false]);
+    expect(output).toContain(`Removed ${name}, left by an earlier worktree at this path: its data kept a password this worktree never had\n`);
+    // A later start has its config, so it looks for nothing.
+    await writeFile(log, '');
+    output = '';
+    expect(await run('up')).toBe(0);
+    expect((await calls()).filter(call => call.args[0] === 'volume')).toEqual([]);
+    expect(output).not.toContain('Removed');
+  });
+
+  test('a first start that cannot look for an earlier project writes no config, so the next one looks again', async () => {
+    env.STUB_VOLUMES = 'fail';
+    await expect(run('web')).rejects.toThrow(/docker volume ls --quiet/);
+    await expect(stat(join(root, '.tmp', 'services', 'config.json'))).rejects.toThrow(/ENOENT/);
+    await expect(stat(join(root, '.tmp', 'services', 'config-lock'))).rejects.toThrow(/ENOENT/);
+    expect(output).toBe('');
   });
 
   test('without a web command, up names only the server', async () => {

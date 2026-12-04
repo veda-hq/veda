@@ -29,7 +29,21 @@ describe('stripComment', () => {
   }
 
   it('keeps an escaped blank before a comment: it is no continuation', () => {
-    assert.equal(stripComment('echo ok \\ # note'), 'echo ok \\ ');
+    assert.equal(stripComment('echo ok \\  # note'), 'echo ok \\ ');
+  });
+
+  it('reads a # straight after an escaped blank or ; as part of the word, as bash does (veda#750)', () => {
+    // bash: printf '[%s]' a\ #b prints [a #b], and a\;#b prints [a;#b].
+    for (const line of ['echo a\\ #b', 'echo a\\;#b', 'echo ok \\ # note', 'echo a\\\t#b']) {
+      assert.equal(stripComment(line), line, line);
+    }
+    // An escaped backslash, then a blank: the # starts a word.
+    assert.equal(stripComment('echo a\\\\ #b'), 'echo a\\\\');
+    // Only the index the escape ended at: a later blank opens a comment again.
+    assert.equal(stripComment('echo a\\  #b'), 'echo a\\ ');
+    assert.equal(stripComment('echo a\\;x #b'), 'echo a\\;x');
+    // With no escape before it, a # at index 1 opens a comment.
+    assert.equal(stripComment(';# c'), ';');
   });
 
   it('reads an escaped quote as text, not an opening quote', () => {

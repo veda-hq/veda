@@ -18,7 +18,7 @@ import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { posix, relative, sep } from 'node:path';
 import type * as TS from 'typescript';
-import { gitEnv, PINNED, topOf } from './git.ts';
+import { gitAt, gitEnv, PINNED, topOf } from './git.ts';
 import { dict, formatOutcome, isRepoPath, list, object, onlyKeys, parseJson, path, readText, records, regexes, required, text } from './registry-ratchet.ts';
 import type { Ts } from './typescript.ts';
 
@@ -162,6 +162,12 @@ export const indexReader = (root: string, env: NodeJS.ProcessEnv = process.env):
   read.prefetch = prefetch;
   return read;
 };
+
+/**
+ * Whether HEAD of the repository holding `root` has `path`, read relative to
+ * `root`: false for an unborn HEAD, a path HEAD lacks, or no repository.
+ */
+export const headTracks = (root: string, path: string): boolean => gitAt(root).run(['cat-file', '-e', `HEAD:./${path}`]) !== undefined;
 
 /** The production file a guard description names: `<what> in <path>`. */
 export const guardedPath = (guard: string): string | null => guard.match(/ in (\S+)$/)?.[1] ?? null;

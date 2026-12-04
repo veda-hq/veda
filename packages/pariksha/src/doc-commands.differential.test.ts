@@ -23,10 +23,9 @@
  *
  * Out of model: expansions ($VAR, $(…), backticks, globs, ~, braces), `&`,
  * redirections, heredocs, `cd` and assignments (documentedCommands reads
- * those itself), a quote or a comment spanning lines, `$ ` prompts, and a
- * `#` straight after an escaped blank or `;` (`a\ #b`, `a\;#b`):
- * shell-text.ts `stripComment` reads that `#` as a comment, bash as text.
- * Every fence runs with LF and CRLF line endings; bash reads the LF one. The
+ * those itself), a quote or a comment spanning lines, and `$ ` prompts. A
+ * `#` glued straight after an escaped blank or `;` (`a\ #b`, `a\;#b`) is in
+ * the model: bash reads it as text (veda#750). Every fence runs with LF and CRLF line endings; bash reads the LF one. The
  * seed is fixed so a failure names a reproducible fence.
  */
 import assert from 'node:assert/strict';
@@ -106,10 +105,9 @@ const sample = (): { fences: string[][]; drawn: Set<string> } => {
   const word = (): string => {
     for (;;) {
       const parts = [part(PARTS), ...Array.from({ length: between(0, 3, next) }, () => part([...PARTS, ['glued', () => constant('glued', GLUED)]]))];
-      // `\ #b` and `\;#b` are out of model (see above), a continuation between
-      // them included; a `\` + newline part never ends a word, where it would
-      // join the next word or end the line.
-      if (parts.at(-1) !== '\\\n' && !/\\[ ;](?:\\\n)*#/.test(parts.join(''))) return parts.join('');
+      // A `\` + newline part never ends a word, where it would join the next
+      // word or end the line.
+      if (parts.at(-1) !== '\\\n') return parts.join('');
     }
   };
   const tail = (): string => {
@@ -270,6 +268,13 @@ describe('doc-commands ends commands where bash does', () => {
     assert.ok(commands > RUNS * 2, `${commands} commands`);
   });
 
+  it('samples a `#` straight after an escaped blank and after an escaped `;` (veda#750)', () => {
+    const lines = fences.flat().join('\n');
+    // Only a glued part draws `#b`, so none of these opens a comment.
+    assert.match(lines, /\\ (?:\\\n)*#b/);
+    assert.match(lines, /\\;(?:\\\n)*#b/);
+  });
+
   for (const ending of LINE_ENDINGS) {
     it(`documentedCommands cuts sampled fences as bash does (${ending})`, () => {
       assert.deepEqual(disagreements(fences, ending), []);
@@ -286,6 +291,9 @@ describe('doc-commands ends commands where bash does', () => {
     ['an escaped backslash ends the line', ['pnpm a\\\\', 'tsx b']],
     ['a continuation joins a glued `#` to its word', ['pnpm a\\\n#b c']],
     ['a continuation before a comment', ['pnpm a \\\n  # c', 'tsx b']],
+    ['a `#` after an escaped blank is text', ['pnpm a\\ #b c # d']],
+    ['a `#` after an escaped `;` is text', ['pnpm a\\;#b && tsx c']],
+    ['a continuation between an escaped blank and a `#` keeps it text', ['pnpm a\\ \\\n#b c', 'tsx d']],
   ];
   for (const [label, lines] of fixed) {
     it(label, () => {

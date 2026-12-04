@@ -2063,6 +2063,34 @@ describe('run regression-controls', () => {
     assert.deepEqual(r, { code: 0, out: STAGED, err: [] });
   });
 
+  /**
+   * A repository with a commit that tracks whole registries, at the top and
+   * below `sub/`, both then removed from the index and kept on disk, one
+   * removed from the disk too, and a whole registry HEAD never had.
+   */
+  const deleted = w2Once(() => {
+    const top = repo({ ...GUARDED, 'cfg/rc.json': registry(), 'cfg/gone.json': registry(), 'sub/reg.json': registry() });
+    w2Commit(top, 'registries');
+    git(top, 'rm', '-q', '--cached', '--', 'cfg/rc.json', 'sub/reg.json');
+    git(top, 'rm', '-q', '--', 'cfg/gone.json');
+    w2Put(top, { 'cfg/new.json': registry() });
+    return top;
+  });
+
+  it('with --staged exits 1 on a registry HEAD tracks and the index lacks, kept on disk or not (veda#204)', () => {
+    const missing = (shown: string): string =>
+      `${P} ${shown} is tracked at HEAD but missing from the index, so this commit deletes the registry; stage it again (git add) or drop the check with it`;
+    for (const shown of ['cfg/rc.json', 'cfg/gone.json']) {
+      assert.deepEqual(cli(['regression-controls', '--config', shown, '--staged', '--root', deleted()], w2Ts), { code: 1, out: [], err: [missing(shown)] });
+    }
+    // Below the root too: HEAD is read relative to it.
+    assert.deepEqual(cli(['regression-controls', '--config', 'reg.json', '--staged', '--root', join(deleted(), 'sub')], w2Ts), { code: 1, out: [], err: [missing('reg.json')] });
+    // Without --staged the working tree's copy is judged, as before.
+    assert.deepEqual(cli(['regression-controls', '--config', 'cfg/rc.json', '--root', deleted()], w2Ts), { code: 0, out: WHOLE, err: [] });
+    // A registry HEAD never had is read from the disk.
+    assert.deepEqual(cli(['regression-controls', '--config', 'cfg/new.json', '--staged', '--root', deleted()], w2Ts), { code: 0, out: STAGED, err: [] });
+  });
+
   it('with --staged refuses a registry that is nowhere, naming the file it looked for', () => {
     const r = cli(['regression-controls', '--config', 'absent.json', '--staged', '--root', staged()], w2Ts);
     assert.equal(r.code, 2);

@@ -147,6 +147,20 @@ export async function reapProject(docker: Docker, prefix: string, project: strin
   if (networks.length > 0) await docker(['network', 'rm', ...networks]);
 }
 
+/**
+ * Removes `project` when a volume of it is already there as a worktree's
+ * first config is written. A worktree path used again hashes to the same
+ * project, and the volume keeps the database password of the earlier
+ * worktree, whose config went with it, so the new password cannot log in.
+ * Resolves whether it removed the project.
+ */
+export async function reapEarlier(docker: Docker, prefix: string, project: string): Promise<boolean> {
+  const volumes = await docker(['volume', 'ls', '--quiet', '--filter', `label=${PROJECT_LABEL}=${project}`]);
+  if (volumes === '') return false;
+  await reapProject(docker, prefix, project);
+  return true;
+}
+
 export interface SweepResult {
   reaped: string[];
   skipped: Array<{ project: string; reason: string }>;

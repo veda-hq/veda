@@ -28,7 +28,7 @@ import { BASE_CANDIDATES, gitAt, gitAtTop, must, PLAIN_DIFF, resolveBase, topOf,
 import { discover as discoverCodecs, fileOf as codecFileOf, findings as codecFindings, formatFindings as formatCodecFindings, parseBaseline as parseCodecBaseline, parseConfig as parseCodecConfig, type Config as CodecConfig, type Discovery, type Format } from './codec-registry.ts';
 import { discoverGroup, findings as faultFindings, formatFindings as formatFaultFindings, parseBaseline as parseFaultBaseline, parseConfig as parseFaultConfig, type Config as FaultConfig } from './fault-injection-registry.ts';
 import { emptyRoots, growthSince, isRepoPath, readBaseline, wholeId, type Baseline } from './registry-ratchet.ts';
-import { checkRegressionControls, formatControls, indexReader, parseRegistry, worktreeReader, type Reader } from './regression-controls.ts';
+import { checkRegressionControls, formatControls, headTracks, indexReader, parseRegistry, worktreeReader, type Reader } from './regression-controls.ts';
 import { checkClaims, formatOutcome, loadEslint, parseConfig as parseClaimsConfig, type LinterClass } from './enforcement-claims.ts';
 import { parseConfig as parseDuplicateConfig, runDuplicateTests } from './duplicate-tests.ts';
 import { DEFAULT_RUNS, npxVitest, parseConfig as parseFlakyConfig, parseRuns, runFlakyTests, type VitestRunner } from './flaky-tests.ts';
@@ -1047,14 +1047,19 @@ const codeqlBaseline = (f: Map<string, string>, io: Io): number => {
  * The registry text: with `--staged`, as the index holds it when it lies
  * under the root and the index has it, so a commit is judged on the registry
  * it records; otherwise as `--config`, or the inline entry, gives it.
+ * Undefined when HEAD tracks it and the index lacks it: the commit deletes
+ * the registry, so the working tree's copy is not what it records.
  */
-const registryText = (f: Map<string, string>, root: string, read: Reader, staged: boolean): string => {
+const registryText = (f: Map<string, string>, root: string, read: Reader, staged: boolean): string | undefined => {
   if (staged && !inlineText.has(f)) {
     const under = relative(real(root), real(resolve(root, f.get('--config') as string)))
       .split(sep)
       .join('/');
-    const indexed = isRepoPath(under) ? read(under) : null;
-    if (indexed !== null) return indexed;
+    if (isRepoPath(under)) {
+      const indexed = read(under);
+      if (indexed !== null) return indexed;
+      if (headTracks(root, under)) return undefined;
+    }
   }
   return configText(f, root);
 };
@@ -1062,7 +1067,8 @@ const registryText = (f: Map<string, string>, root: string, read: Reader, staged
 /**
  * regression-controls: the registry `--config` names, each control's files
  * read under `--root` from the working tree, or from the index with
- * `--staged`. Exit 1 on a control that is not whole; 2 on a bad registry, a
+ * `--staged`. Exit 1 on a control that is not whole, or with `--staged` on a
+ * registry HEAD tracks and the index lacks; 2 on a bad registry, a
  * failed git call or no `typescript`.
  */
 const regressionControls = (f: Map<string, string>, io: Io): number => {
@@ -1082,6 +1088,9 @@ const regressionControls = (f: Map<string, string>, io: Io): number => {
   const result = unchecked(P, io, () => {
     const read = staged ? indexReader(root) : worktreeReader(root);
     const source = registryText(f, root, read, staged);
+    if (source === undefined) {
+      return { ok: false, out: [], err: [`${P} ${configPath} is tracked at HEAD but missing from the index, so this commit deletes the registry; stage it again (git add) or drop the check with it`] };
+    }
     let registry: ReturnType<typeof parseRegistry>;
     try {
       registry = parseRegistry(source);

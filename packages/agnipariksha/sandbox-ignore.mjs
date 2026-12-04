@@ -30,6 +30,12 @@
 
 /**
  * Build output, coverage, installed dependencies and native mobile trees.
+ * Each is a bare name, and Stryker matches a bare name at any depth: `ios`
+ * and `android` keep out `scripts/android/` as well as the app's native
+ * trees. A consumer whose sources sit under such a folder re-includes it
+ * after this list (`'!scripts/android'`). The gate refuses a run that
+ * leaves a target out of the sandbox, rather than read it as having no
+ * mutants.
  * @type {readonly string[]}
  */
 export const RECOVERED_IGNORE_PATTERNS = Object.freeze([

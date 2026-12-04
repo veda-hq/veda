@@ -89,7 +89,9 @@ question already answered.
   Declare it on a line of its own, `Kind: <word>`, with the word from the
   Declare column (`Kind: preference`): in each `AskUserQuestion` question,
   in the `wrap_up` ask, or in the closing paragraphs. A header counts too,
-  but holds 12 characters (`Kind: money` fits, `Kind: approval` does not).
+  but holds 12 characters (`Kind: money` fits, `Kind: approval` does not),
+  so a kind too long for it, such as `approval`, goes on its own line in
+  the question text.
 - Check which options actually work before offering them; never offer an
   option a source already rules out.
 - Put the recommended option first.
@@ -114,8 +116,10 @@ or release notes). No repository read settles those: they need a web search,
 a fetched page, a browser read or a research subagent. The gate knows only
 the services it lists by name; a question about any other outside service
 needs that research all the same. The handler checks that a look
-happened, not what it found: asking again in the same turn goes through, so
-an owner-only question is asked again unchanged.
+happened, not what it found: a held question asked again unchanged in the
+same turn goes through, so ask an owner-only question again as it was. A
+relabel, the held question with only a `Kind:` line added or changed, is
+held once more (below), and any ask after that goes through.
 
 A question that declares `approval`, `money` or `irreversible` (from the
 Declare column) goes through the first time, and the turn's one hold stays

@@ -4,7 +4,8 @@
  *
  * Model: a script of `set -- <words>; printf '%s\n' "$#"` command lines,
  * here-documents fed to `cat`, comment-only lines and blank lines. Words mix
- * bare characters (a `#` glued inside one included), single-quoted runs and
+ * bare characters (a `#` glued inside one, or straight after an escape such
+ * as `\ ` or `\;`, included), single-quoted runs and
  * double-quoted runs that may span lines and hold `#`, `;` and the other
  * quote, escapes inside and outside double quotes, and words are separated by
  * spaces, tabs and line continuations; a command line may end in a comment.
@@ -57,7 +58,10 @@ const single: Draw<string> = (next) => `'${array(constant('a', ' ', '"', '\\', '
 const double: Draw<string> = (next) => `"${array(constant('a', ' ', "'", '#', ';', '\\\\', '\\"', '\\a', '\n'), 0, 4)(next).join('')}"`;
 const escaped = constant("\\'", '\\"', '\\#', '\\\\', '\\a', '\\ ', '\\;');
 const piece: Draw<string> = (next) => pick([bare, single, double, escaped], next)(next);
-const word: Draw<string> = (next) => array(piece, 1, 4)(next).join('');
+/** An escape with a `#` glued straight after it (`\ #b`, `\;#b`): never a word's start, where the `#` would open a comment. */
+const escapedHash: Draw<string> = (next) => `${escaped(next)}#b`;
+const later: Draw<string> = (next) => pick([bare, single, double, escaped, escapedHash], next)(next);
+const word: Draw<string> = (next) => [piece(next), ...array(later, 0, 3)(next)].join('');
 const gap = constant(' ', '  ', '\t', ' \\\n ');
 const comment: Draw<string> = (next) => `${constant(' # ', '\t#', ' #')(next)}${array(constant('a', ' ', "'", '"', '#', ';'), 0, 4)(next).join('')}`;
 
@@ -144,6 +148,7 @@ describe('shell-text lexes commands as bash runs them', () => {
 
   for (const [label, line, tail] of [
     ['a glued `#` is part of the word', 'set -- a#b c', ''],
+    ['a `#` straight after an escaped blank or `;` is part of the word', 'set -- a\\ #b c\\;#d e', ' # f'],
     ['a comment after a blank is dropped', 'set -- a', ' # b; c'],
     ['a quoted `;` and `#` stay in the word', `set -- 'a;#b' "c # d"`, ''],
     ['a continuation joins the line', 'set -- a \\\n b', ''],

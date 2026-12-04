@@ -72,8 +72,21 @@ export function flakyRetry(failedTests: readonly string[]): string {
   const on = failedTests.length > 0 ? ` on ${nameTests(failedTests)}` : '';
   return `the initial test run was flaky: it passed in the lane's run and failed in this retry${on}; ${FIX_THE_FLAKE}, and apply each hung mutant by hand to see that it dies fast`;
 }
+/**
+ * Stryker's warning when a `--mutate` target matched no file in its sandbox:
+ * `Glob pattern "<target>" did not result in any files.` An ignore pattern
+ * (a bare `ios` or `android` matches a folder of that name at any depth)
+ * keeps the file out of the sandbox, and the target is never judged.
+ */
+export const NO_FILE = 'did not result in any files';
 /** Every console line `runStryker` reports seeing. */
-export const MARKERS: readonly string[] = [DRY_RUN_TIMEOUT, ...FALLBACK_TRIGGERS];
+export const MARKERS: readonly string[] = [DRY_RUN_TIMEOUT, ...FALLBACK_TRIGGERS, NO_FILE];
+
+/** The refusal for a run whose `--mutate` matched no file for some targets (`unjudged`, when the report names them). */
+export function noFileRefusal(unjudged: readonly string[]): string {
+  const which = unjudged.length > 0 ? ` (${unjudged.join(', ')})` : '';
+  return `a target matched no file in Stryker's sandbox${which}, so it was never judged: an ignorePatterns entry in the lane's Stryker config likely hides it (a bare name such as \`ios\` or \`android\` matches a folder at any depth); re-include its folder there, after the shared list`;
+}
 
 export interface Plan {
   lane: Lane;
@@ -210,6 +223,9 @@ export async function judgeLane(plan: Plan, deps: LaneDeps): Promise<LaneResult>
   /** What a finished Stryker run says: a refusal, or the targets' mutants from the report at `reportPath`. */
   const settle = (result: Awaited<ReturnType<LaneDeps['runStryker']>>, mutate: string[], reportPath: string): Run => {
     if (result.refusal !== undefined) return { refusal: result.refusal, busy: false };
+    // Before the fallback lines: with every target hidden Stryker also prints
+    // "No tests were executed", and no fallback brings a hidden file back.
+    if (result.seen.includes(NO_FILE) && result.code !== 0) return { refusal: noFileRefusal([]), busy: false };
     if (result.code !== 0) {
       if (result.seen.includes(DRY_RUN_TIMEOUT)) return { refusal: BUSY, busy: true };
       const line = FALLBACK_TRIGGERS.find((marker) => result.seen.includes(marker));
@@ -227,7 +243,12 @@ export async function judgeLane(plan: Plan, deps: LaneDeps): Promise<LaneResult>
       return { refusal: `Stryker's report ${reportPath} is not JSON`, busy: false };
     }
     const mutants = readMutants(pruneToTargets(raw, lane.cwd, mutate), lane.cwd);
-    return typeof mutants === 'string' ? { refusal: mutants, busy: false } : { mutants };
+    if (typeof mutants === 'string') return { refusal: mutants, busy: false };
+    if (result.seen.includes(NO_FILE)) {
+      const unjudged = mutate.filter((file) => !mutants.some((m) => local(m.file) === file)).map((file) => join(lane.cwd, file));
+      return { refusal: noFileRefusal(unjudged), busy: false };
+    }
+    return { mutants };
   };
   const run = async (mutate: string[], extra: string[], env: Record<string, string>): Promise<Run> => {
     deps.removeFile(report);

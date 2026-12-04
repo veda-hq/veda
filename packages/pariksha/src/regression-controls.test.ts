@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { run } from './cli.ts';
-import { caseTitles, checkRegressionControls, disablingSyntax, formatControls, guardedPath, indexReader, parseBatch, parseRegistry, worktreeReader, type Reader } from './regression-controls.ts';
+import { caseTitles, checkRegressionControls, disablingSyntax, formatControls, guardedPath, headTracks, indexReader, parseBatch, parseRegistry, worktreeReader, type Reader } from './regression-controls.ts';
 import { loadTypescript, type Ts } from './typescript.ts';
 
 const loaded = loadTypescript();
@@ -518,6 +518,20 @@ describe('parseBatch', () => {
     assert.deepEqual([...parseBatch(Buffer.from('abc blob 1 more\nx\n'), ['a'])], [['a', null]]);
     assert.deepEqual([...parseBatch(Buffer.from(':ab blob 1\nx\n'), ['a'])], [['a', null]]);
   });
+});
+
+it('headTracks says whether HEAD has a path, read relative to the root (veda#204)', () => {
+  const root = repo({ 'cfg/rc.json': '{}', 'sub/reg.json': '{}' });
+  // An unborn HEAD tracks nothing, staged or not.
+  assert.equal(headTracks(root, 'cfg/rc.json'), false);
+  git(root, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'registries');
+  git(root, 'rm', '-q', '--cached', '--', 'cfg/rc.json');
+  put(root, { 'cfg/new.json': '{}' });
+  assert.equal(headTracks(root, 'cfg/rc.json'), true, 'a path the index lacks is still at HEAD');
+  assert.equal(headTracks(root, 'cfg/new.json'), false);
+  assert.equal(headTracks(join(root, 'sub'), 'reg.json'), true);
+  assert.equal(headTracks(join(root, 'sub'), 'cfg/rc.json'), false);
+  assert.equal(headTracks(folder(), 'cfg/rc.json'), false, 'no repository');
 });
 
 it('indexReader throws when git fails, naming the command', () => {

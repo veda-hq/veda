@@ -14,9 +14,12 @@ import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { pathWithPython } from '../test/python.test.ts';
+
 const GATE = fileURLToPath(new URL('../../hooks/ask-gate.sh', import.meta.url));
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'sarathi-ask-gate-')));
 after(() => rmSync(TMP, { recursive: true, force: true }));
+const PATH = pathWithPython(TMP);
 
 const ASK = 'AskUserQuestion';
 const WRAP_UP = 'mcp__ccd_turn__wrap_up';
@@ -83,7 +86,7 @@ function gate(input: string | Entry, env: NodeJS.ProcessEnv = {}, state = join(T
   const result = spawnSync('bash', [GATE], {
     input: typeof input === 'string' ? input : JSON.stringify(input),
     encoding: 'utf8',
-    env: { PATH: process.env['PATH'] ?? '', HOME: TMP, SARATHI_ASK_GATE_DIR: state, ...env },
+    env: { PATH, HOME: TMP, SARATHI_ASK_GATE_DIR: state, ...env },
   });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
@@ -412,7 +415,7 @@ test('ask-gate on Stop: through sarathi hook Stop, alone and beside a handler th
     writeFileSync(join(dir, '.claude', 'sarathi.json'), JSON.stringify({ hooks: { Stop: handlers } }));
     const result = spawnSync(process.execPath, [bin, 'hook', 'Stop'], {
       input: JSON.stringify({ ...stopEvent(transcript(owner()), CLOSING), cwd: dir }),
-      env: { PATH: process.env['PATH'] ?? '', HOME: TMP, CLAUDE_PROJECT_DIR: dir, SARATHI_ASK_GATE_DIR: join(TMP, 'state-through') },
+      env: { PATH, HOME: TMP, CLAUDE_PROJECT_DIR: dir, SARATHI_ASK_GATE_DIR: join(TMP, 'state-through') },
       cwd: dir,
       encoding: 'utf8',
       timeout: 60_000,
@@ -790,7 +793,7 @@ test('ask-gate log: hooks running at once over a full log lose no line', async (
     Array.from({ length: writers }, (_, n) =>
       new Promise<number | null>((done) => {
         const child = spawn('bash', [GATE], {
-          env: { PATH: process.env['PATH'] ?? '', HOME: TMP, SARATHI_ASK_GATE_DIR: join(TMP, `state-race-${n}`), SARATHI_ASK_LOG: file },
+          env: { PATH, HOME: TMP, SARATHI_ASK_GATE_DIR: join(TMP, `state-race-${n}`), SARATHI_ASK_LOG: file },
           stdio: ['pipe', 'ignore', 'ignore'],
         });
         const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);

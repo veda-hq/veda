@@ -48,6 +48,9 @@ import {
 const HOOK = fileURLToPath(new URL('./autofix.ts', import.meta.url));
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'sarathi-autofix-')));
 after(() => rmSync(TMP, { recursive: true, force: true }));
+// The list falls back to the home folder, and a mutant of listDir always does: this one, not the real one.
+process.env['HOME'] = TMP;
+delete process.env['XDG_STATE_HOME'];
 
 let counter = 0;
 function setup(): { deps: Deps; dir: string; session: string; file: string; transcript: string } {

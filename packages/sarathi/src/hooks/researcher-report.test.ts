@@ -11,9 +11,12 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { pathWithPython } from '../test/python.test.ts';
+
 const HOOK = fileURLToPath(new URL('../../hooks/researcher-report.sh', import.meta.url));
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'sarathi-researcher-report-')));
 after(() => rmSync(TMP, { recursive: true, force: true }));
+const PATH = pathWithPython(TMP);
 
 type Entry = Record<string, unknown>;
 interface Run {
@@ -26,7 +29,7 @@ function hook(input: string | Entry, env: NodeJS.ProcessEnv = {}, state = join(T
   const result = spawnSync('bash', [HOOK], {
     input: typeof input === 'string' ? input : JSON.stringify(input),
     encoding: 'utf8',
-    env: { PATH: process.env['PATH'] ?? '', HOME: TMP, SARATHI_REPORT_CHECK_DIR: state, ...env },
+    env: { PATH, HOME: TMP, SARATHI_REPORT_CHECK_DIR: state, ...env },
     timeout: 30_000,
     killSignal: 'SIGKILL',
   });
@@ -209,7 +212,7 @@ test('researcher-report: through sarathi hook, matched on the agent type', () =>
   const through = (event: string, input: Entry): Run => {
     const result = spawnSync(process.execPath, [bin, 'hook', event], {
       input: JSON.stringify({ ...input, cwd: dir }),
-      env: { PATH: process.env['PATH'] ?? '', HOME: TMP, CLAUDE_PROJECT_DIR: dir, SARATHI_REPORT_CHECK_DIR: join(TMP, 'state-through') },
+      env: { PATH, HOME: TMP, CLAUDE_PROJECT_DIR: dir, SARATHI_REPORT_CHECK_DIR: join(TMP, 'state-through') },
       cwd: dir,
       encoding: 'utf8',
       timeout: 60_000,

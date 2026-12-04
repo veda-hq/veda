@@ -19,7 +19,8 @@ const CONTINUATION = /(?:^|[^\\])(?:\\\\)*\\$/;
 
 /**
  * Whether `#` at `at` starts a word (a comment), not `$#`, `a#b`, `${#x}` or
- * `{#a,b}`: the line starts there, or a blank, `;` or `(` precedes it.
+ * `{#a,b}`: the line starts there, or a blank, `;` or `(` precedes it. The
+ * caller rules out one that an escape precedes (`a\ #b`).
  */
 const startsWord = (line: string, at: number): boolean => /(?:^|[\s;(])$/.test(line.slice(0, at));
 
@@ -43,6 +44,9 @@ const OUTSIDE_QUOTES: QuoteStack = [];
 const scanQuotes = (line: string, open: QuoteStack, stopWhenClosed: boolean): { close: number; stack: QuoteStack; comment: number } => {
   const stack = [...open];
   let resume = 0;
+  // Where the last backslash escape ended: a `#` there follows an escaped
+  // blank or `;` (`a\ #b`), which is part of the word, so it starts none.
+  let escaped = -1;
   for (const [at, char] of charsFrom(line, 0)) {
     if (at < resume) continue;
     const top = stack.at(-1);
@@ -50,13 +54,14 @@ const scanQuotes = (line: string, open: QuoteStack, stopWhenClosed: boolean): { 
       if (char === "'") stack.pop();
     } else if (char === '\\') {
       resume = at + 2;
+      escaped = resume;
     } else if (top === '"') {
       if (char === '"') stack.pop();
       if (line.startsWith('$(', at)) {
         stack.push(')');
         resume = at + 2;
       }
-    } else if (char === '#' && startsWord(line, at)) {
+    } else if (char === '#' && at !== escaped && startsWord(line, at)) {
       // The rest is a comment, at top level or inside a quoted `$(…)` body,
       // which stays open for the next line.
       return { close: -1, stack, comment: at };
@@ -77,7 +82,7 @@ const scanQuotes = (line: string, open: QuoteStack, stopWhenClosed: boolean): { 
 
 /**
  * The code before a comment at `at`, trailing blanks trimmed, except an
- * escaped one: `echo ok \ # note` keeps `\ `, which is no continuation.
+ * escaped one: `echo ok \  # note` keeps `\ `, which is no continuation.
  */
 const beforeComment = (line: string, at: number): string => {
   const trimmed = line.slice(0, at).trimEnd();
@@ -86,9 +91,11 @@ const beforeComment = (line: string, at: number): string => {
 
 /**
  * `line` without a `#` comment that starts a word outside quotes, trailing
- * blanks trimmed, except an escaped one: `echo ok \ # note` keeps `\ `,
- * which is no continuation. A `$(…)` inside double quotes has its own
- * quotes, so `"$(printf "%s" " #")"` holds no comment.
+ * blanks trimmed, except an escaped one: `echo ok \  # note` keeps `\ `,
+ * which is no continuation. A `#` straight after an escaped blank or `;`
+ * is part of the word, as in bash: `echo a\ #b` holds no comment. A `$(…)`
+ * inside double quotes has its own quotes, so `"$(printf "%s" " #")"` holds
+ * no comment.
  */
 export const stripComment = (line: string): string => {
   const at = scanQuotes(line, OUTSIDE_QUOTES, false).comment;

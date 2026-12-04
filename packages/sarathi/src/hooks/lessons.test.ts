@@ -19,9 +19,11 @@ import {
   packagedLessons,
   parseDoc,
   parseLessons,
+  type Proc,
   respond,
   shownIn,
   slug,
+  start,
   subjectOf,
   triggerProblems,
   type Deps,
@@ -37,7 +39,17 @@ const REPO_LESSONS = ((): string => {
   throw new Error('no docs/lessons above this suite');
 })();
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'sarathi-lessons-')));
-after(() => rmSync(TMP, { recursive: true, force: true }));
+after(() => {
+  rmSync(TMP, { recursive: true, force: true });
+  // A mutant that makes an import start the hook leaves it reading this
+  // process's stdin, which never ends: once every test has ended, a process
+  // still alive 5 s later fails, so the mutant is killed rather than timed
+  // out. The timer is unref'd, so a healthy run ends as before.
+  setTimeout(() => {
+    process.stderr.write('lessons.test.ts: still running 5 s after the last test; a handle was left open\n');
+    process.exit(1);
+  }, 5_000).unref();
+});
 
 let counter = 0;
 function scratch(): string {
@@ -134,6 +146,79 @@ test('a when line outside a lesson is a stray; the unit is the one the counter r
   assert.equal(ended3[0]?.text, '### Three\n\ntext');
 });
 
+test('a heading is one to six # and then a blank or the line end: a line opening #123 is text (veda#358)', () => {
+  const kept = (line: string): string[] =>
+    parseLessons(`### Three\n\ntext\n${line}\n<!-- when: error "x" -->\n`, 'h.md').map(lesson => `${lesson.text}|${lesson.triggers.length}`);
+  for (const line of ['#123 has merged, comment on it', '####### seven', '#x', 'text # mid-line']) {
+    assert.deepEqual(kept(line), [`### Three\n\ntext\n${line}|1`], `${JSON.stringify(line)} is text`);
+  }
+  for (const line of ['#', '# One', '#\tTab', '###### Six']) {
+    assert.deepEqual(parseDoc(`### Three\n\ntext\n${line}\n<!-- when: error "x" -->\n`, 'h.md'), { lessons: [], strays: ['h.md:5'] }, `${JSON.stringify(line)} is a heading`);
+  }
+});
+
+test('a when or held-by line is a whole line, its spacing free', () => {
+  const doc = [
+    '- **Spacing.** text',
+    '  <!-- when: error "spaced" -->',
+    '  <!--when:error  "tight"-->',
+    '  <!--   when:   tool   "Agent"   input   "x"   -->',
+    '  see <!-- when: error "mid-line" -->',
+    '  <!-- when: error "followed" --> by text',
+    '  <!--held by:tight-->',
+    '  see <!-- held by: mid-line -->',
+    '  <!-- held by: followed --> by text',
+  ].join('\n');
+  const [lesson, ...rest] = parseLessons(doc, 's.md');
+  assert.deepEqual(rest, []);
+  assert.deepEqual(lesson?.triggers, [
+    { kind: 'error', pattern: 'spaced', line: 2 },
+    { kind: 'error', pattern: 'tight', line: 3 },
+    { kind: 'tool', pattern: 'Agent', line: 4, scope: { qualifier: 'input', pattern: 'x' } },
+  ]);
+  assert.equal(
+    lesson?.text,
+    [
+      '- **Spacing.** text',
+      '  see <!-- when: error "mid-line" -->',
+      '  <!-- when: error "followed" --> by text',
+      '  see <!-- held by: mid-line -->',
+      '  <!-- held by: followed --> by text',
+    ].join('\n'),
+  );
+  // A doc is read for when lines only when it holds the marker as the docs write it.
+  assert.deepEqual(parseDoc('- **A.** a\n  <!--when:error "x"-->\n', 'p.md'), { lessons: [], strays: [] });
+});
+
+test('a fence opens on a line that starts with ```, indented or not', () => {
+  const [lesson] = parseLessons(
+    [
+      '- **Fenced.** text',
+      '  ```sh',
+      '  <!-- when: error "in a fence" -->',
+      '  ```',
+      '  a line with ``` in its middle',
+      '  <!-- when: error "after" -->',
+    ].join('\n'),
+    'f.md',
+  );
+  assert.deepEqual(lesson?.triggers.map(trigger => trigger.pattern), ['after']);
+});
+
+test("a lesson's title: its bold lead, its heading, or its file", () => {
+  const titles = (doc: string): string[] => parseLessons(`${doc}\n  <!-- when: error "x" -->\n`, 't.md').map(lesson => `${lesson.id}|${lesson.title}`);
+  assert.deepEqual(titles('-  **Two spaces.** text'), ['t.md#two-spaces|Two spaces']);
+  assert.deepEqual(titles('- see a - **bold** word'), ['t.md#see-a---bold-word|see a - bold word']);
+  assert.deepEqual(titles('###  Padded title.  '), ['t.md#padded-title|Padded title']);
+  assert.deepEqual(titles('### '), ['t.md#tmd|t.md']);
+});
+
+test('a lesson of exactly TEXT_MAX characters is shown whole', () => {
+  const body = `- **Exact.** ${'x'.repeat(2000 - 13)}`;
+  assert.equal(body.length, 2000);
+  assert.equal(parseLessons(`${body}\n  <!-- when: error "x" -->\n`, 'x.md')[0]?.text, body);
+});
+
 test('docProblems names strays, shared ids and broken patterns; README.md is not a lesson file', () => {
   const dir = scratch();
   writeFileSync(join(dir, 'a.md'), '<!-- when: error "stray" -->\n### S\n<!-- when: command "(bad" -->\n### S\n<!-- when: error "y" -->\n');
@@ -149,6 +234,7 @@ test('docProblems names strays, shared ids and broken patterns; README.md is not
 test('slug follows GitHub anchors', () => {
   assert.equal(slug('Search peer work by file'), 'search-peer-work-by-file');
   assert.equal(slug('`git push`: by refspec!'), 'git-push-by-refspec');
+  assert.equal(slug('Really, truly !'), 'really-truly');
 });
 
 test('lessons load from every folder that exists, .md files only', () => {
@@ -161,6 +247,14 @@ test('lessons load from every folder that exists, .md files only', () => {
     loadLessons([join(dir, 'missing'), dir]).map(lesson => lesson.id),
     ['a.md#a', 'b.md#b'],
   );
+  // Name order is JavaScript's, by UTF-16 unit: a listing by UTF-8 byte puts U+FF41 before an emoji.
+  const named = scratch();
+  writeFileSync(join(named, '\u{FF41}.md'), '- **Wide.** w\n  <!-- when: error "w" -->\n');
+  writeFileSync(join(named, '\u{1F600}.md'), '- **Emoji.** e\n  <!-- when: error "e" -->\n');
+  assert.deepEqual(
+    loadLessons([named]).map(lesson => lesson.title),
+    ['Emoji', 'Wide'],
+  );
 });
 
 test('globs match within a segment, across segments with **', () => {
@@ -172,6 +266,9 @@ test('globs match within a segment, across segments with **', () => {
   assert.ok(globToRegExp('a?.md').test('ab.md'));
   assert.ok(!globToRegExp('a?.md').test('a/.md'));
   assert.ok(!globToRegExp('a.md').test('abmd'));
+  assert.ok(!globToRegExp('**/schema.prisma').test('aschema.prisma'), '** and a slash take whole segments');
+  assert.ok(globToRegExp('a+(b)[c]{d}|$^\\.md').test('a+(b)[c]{d}|$^\\.md'));
+  assert.ok(!globToRegExp('a+.md').test('aa.md'));
 });
 
 test('each kind fires on its own subject; a broken pattern never fires', () => {
@@ -180,9 +277,16 @@ test('each kind fires on its own subject; a broken pattern never fires', () => {
   assert.ok(!fires(t('error', 'other text'), 'Exit code 1'));
   assert.ok(fires(t('command', 'git push \\S+ \\S+:refs/heads/'), 'git push origin abc123:refs/heads/x'));
   assert.ok(!fires(t('command', 'git push \\S+ \\S+:refs/heads/'), 'git push origin HEAD'));
-  assert.ok(!fires(t('command', '(unclosed'), 'anything (unclosed'));
+  assert.equal(fires(t('command', '(unclosed'), 'anything (unclosed'), false);
   assert.ok(fires(t('path', 'docs/*.md'), 'docs/a.md'));
   assert.ok(!fires(t('error', ''), 'anything'));
+});
+
+test('an error pattern ignores case, its own ends and runs of whitespace, but not a missing space', () => {
+  const t = (pattern: string): Trigger => ({ kind: 'error', pattern, line: 1 });
+  assert.ok(fires(t('  pools  '), 'pools'));
+  assert.ok(!fires(t('address pools'), 'addresspools'));
+  assert.ok(!fires(t('ß'), 'SS'), 'lower case, not a folding that turns ß into ss');
 });
 
 test('a tool line fires on the whole tool name and, given one, its input; a content line needs its path', () => {
@@ -213,6 +317,12 @@ test('a tool line fires on the whole tool name and, given one, its input; a cont
   assert.ok(!fires(drop, { text: 'DROP DATABASE x', scope: 'apps/server/src/migrate.ts' }), 'outside its path');
   assert.ok(!fires(drop, { text: 'select 1', scope: 'a.test.ts' }));
   assert.ok(!fires(drop, 'DROP DATABASE x'), 'no path, no match');
+  const anyInput: Trigger = { kind: 'tool', pattern: 'Agent', line: 1, scope: { qualifier: 'input', pattern: '.' } };
+  assert.equal(fires(anyInput, { text: 'Agent', scope: '{}' }), true);
+  assert.equal(fires(anyInput, 'Agent'), false, 'an input clause needs the input, even one any input matches');
+  const anyPath: Trigger = { kind: 'content', pattern: 'x', line: 1, scope: { qualifier: 'path', pattern: '**' } };
+  assert.equal(fires(anyPath, { text: 'x', scope: 'a.ts' }), true);
+  assert.equal(fires(anyPath, 'x'), false, 'a path clause needs the path, even one any path matches');
   assert.ok(!fires({ kind: 'content', pattern: 'x', line: 1 }, { text: 'x', scope: 'a' }), 'content needs a path clause');
   assert.ok(!fires({ kind: 'command', pattern: 'x', line: 1, scope: { qualifier: 'input', pattern: 'y' } }, 'x'));
   assert.ok(!fires({ kind: 'tool', pattern: '(bad', line: 1 }, 'x'));
@@ -228,6 +338,12 @@ test('trigger problems name a missing or wrong second clause, and a bad input pa
       '  <!-- when: tool "Agent" input "(bad" -->',
       '  <!-- when: content "ok" path "a/**" -->',
       '  <!-- when: tool "Agent" -->',
+      '  <!-- when: tool "Agent" input "" -->',
+      '  <!-- when: error "  " -->',
+      '  <!-- when: error "unclosed (" -->',
+      '  <!-- when: path "**/*.ts" -->',
+      '  <!-- when: tool "(bad" -->',
+      '  <!-- when: content "(bad" path "a/**" -->',
     ].join('\n'),
     'x.md',
   );
@@ -236,7 +352,14 @@ test('trigger problems name a missing or wrong second clause, and a bad input pa
     'x.md:3: a command line takes no second clause, so it never fires',
     'x.md:4: a tool line takes an optional input "…", so it never fires',
     'x.md:5: "(bad" is not a regular expression (Invalid regular expression: /(bad/: Unterminated group)',
+    'x.md:8: a tool line takes an optional input "…", so it never fires',
+    'x.md:9: an empty error pattern never fires',
+    'x.md:12: "(bad" is not a regular expression (Invalid regular expression: /(bad/: Unterminated group)',
+    'x.md:13: "(bad" is not a regular expression (Invalid regular expression: /(bad/: Unterminated group)',
   ]);
+  const emptyInput = lessons[0]?.triggers.find(trigger => trigger.line === 8);
+  assert.ok(emptyInput);
+  assert.equal(fires(emptyInput, { text: 'Agent', scope: '{}' }), false, 'an empty input clause never fires');
 });
 
 test('trigger problems name empty and uncompilable patterns', () => {
@@ -273,6 +396,21 @@ test('the git checkout and common dir come from disk: a repository, a worktree, 
   writeFileSync(join(broken, '.git'), 'not a pointer\n');
   assert.equal(gitPlaces(broken), undefined);
   assert.equal(gitPlaces('/'), undefined);
+
+  const brokenInRepo = join(repo, 'broken');
+  mkdirSync(brokenInRepo);
+  writeFileSync(join(brokenInRepo, '.git'), 'not a pointer\n');
+  assert.equal(gitPlaces(brokenInRepo), undefined, 'a .git file that names no git dir ends the search');
+
+  const midLine = scratch();
+  mkdirSync(join(midLine, 'gitdir'));
+  writeFileSync(join(midLine, '.git'), 'see gitdir: gitdir\n');
+  assert.equal(gitPlaces(midLine), undefined, 'gitdir: opens its line');
+
+  const padded = scratch();
+  mkdirSync(join(padded, 'gitdir'));
+  writeFileSync(join(padded, '.git'), 'gitdir:gitdir \r\n');
+  assert.deepEqual(gitPlaces(padded), { root: padded, common: join(padded, 'gitdir') }, 'the path, its blanks trimmed');
 });
 
 test('an event offers its kind and subject', () => {
@@ -288,9 +426,16 @@ test('an event offers its kind and subject', () => {
   assert.equal(subjectOf({}, 'error'), undefined);
   assert.equal(subjectOf({ tool_input: { command: 'ls' } }, 'command'), 'ls');
   assert.equal(subjectOf({ tool_input: 'odd' }, 'command'), undefined);
+  assert.equal(subjectOf({ error: { message: 'boom' } }, 'error'), undefined, 'an error that is not text');
+  assert.equal(subjectOf({ tool_input: { command: ['ls'] } }, 'command'), undefined, 'a command that is not text');
+  assert.equal(subjectOf({}, 'command'), undefined);
+  assert.equal(subjectOf({ tool_input: null }, 'command'), undefined);
 
   const repo = scratch();
   mkdirSync(join(repo, '.git'));
+  assert.equal(subjectOf({ cwd: join(repo, 'a'), tool_input: { file_path: '' } }, 'path'), undefined, 'no file, even below the checkout root');
+  assert.equal(subjectOf({ cwd: repo, tool_input: { file_path: 42 } }, 'path'), undefined);
+  assert.equal(eventSubject({ cwd: repo, tool_input: { file_path: '/elsewhere/x.ts' } }, 'path'), undefined, 'no subject, not one with no text');
   assert.equal(subjectOf({ cwd: repo, tool_input: { file_path: join(repo, 'a', 'b.ts') } }, 'path'), 'a/b.ts');
   assert.equal(subjectOf({ cwd: join(repo, 'a'), tool_input: { file_path: 'c.ts' } }, 'path'), 'a/c.ts');
   assert.equal(subjectOf({ cwd: repo, tool_input: { file_path: '/elsewhere/x.ts' } }, 'path'), undefined);
@@ -306,6 +451,7 @@ test('an event offers every kind it can fire: tool before any call, content befo
   assert.deepEqual(kindsOf({ hook_event_name: 'PreToolUse', tool_name: 'Edit' }), ['path', 'content', 'tool']);
   assert.deepEqual(kindsOf({ hook_event_name: 'PreToolUse', tool_name: 'Agent' }), ['tool']);
   assert.deepEqual(kindsOf({ hook_event_name: 'PreToolUse' }), []);
+  assert.deepEqual(kindsOf({ hook_event_name: 'PreToolUse', tool_name: '' }), []);
   assert.deepEqual(kindsOf({ hook_event_name: 'PostToolUseFailure', tool_name: 'Bash' }), ['error']);
   assert.deepEqual(kindsOf({ hook_event_name: 'PostToolUse', tool_name: 'Bash' }), []);
 
@@ -317,6 +463,8 @@ test('an event offers every kind it can fire: tool before any call, content befo
     scope: '{"subagent_type":"Explore"}',
   });
   assert.deepEqual(eventSubject({ tool_name: 'Agent' }, 'tool'), { text: 'Agent', scope: '{}' });
+  assert.deepEqual(eventSubject({ tool_name: 'Agent', tool_input: null }, 'tool'), { text: 'Agent', scope: '{}' });
+  assert.deepEqual(eventSubject({ tool_name: 'Agent', tool_input: 'odd' }, 'tool'), { text: 'Agent', scope: '{}' });
   assert.equal(eventSubject({}, 'tool'), undefined);
   assert.equal(subjectOf({ tool_name: 'Agent' }, 'tool'), 'Agent');
   assert.deepEqual(eventSubject({ cwd: repo, tool_input: { file_path: file, new_string: 'x' } }, 'content'), { text: 'x', scope: 'a.test.ts' });
@@ -326,6 +474,8 @@ test('an event offers every kind it can fire: tool before any call, content befo
     { text: 'a\nb', scope: 'a.test.ts' },
   );
   assert.equal(eventSubject({ cwd: repo, tool_input: { file_path: file, edits: [{ old_string: 'a' }, 'odd'] } }, 'content'), undefined);
+  assert.equal(eventSubject({ cwd: repo, tool_input: { file_path: file, edits: [{ new_string: 'a' }, { old_string: 'b' }] } }, 'content'), undefined, 'every edit has its text');
+  assert.equal(eventSubject({ cwd: repo, tool_input: { file_path: file, edits: [{ new_string: 'a' }, null] } }, 'content'), undefined);
   assert.equal(eventSubject({ cwd: repo, tool_input: { file_path: file } }, 'content'), undefined);
   assert.equal(eventSubject({ cwd: repo, tool_input: { file_path: '/elsewhere/a.ts', new_string: 'x' } }, 'content'), undefined);
   assert.equal(subjectOf({ cwd: repo, tool_input: { file_path: file, new_string: 'x' } }, 'content'), 'x');
@@ -376,9 +526,11 @@ test('the log folder: the override, the git common dir, then the state folder', 
   mkdirSync(join(repo, '.git'));
   assert.equal(logDir({ cwd: repo }, { SARATHI_LESSONS_DIR: '/x' }), '/x');
   assert.equal(logDir({ cwd: repo }, {}), join(repo, '.git', 'sarathi', 'lessons'));
+  assert.equal(logDir({ cwd: repo }, { SARATHI_LESSONS_DIR: '' }), join(repo, '.git', 'sarathi', 'lessons'), 'an empty override is none');
   const outside = scratch();
   assert.equal(logDir({ cwd: outside }, { XDG_STATE_HOME: '/state' }), join('/state', 'sarathi', 'lessons'));
   assert.equal(logDir({ cwd: outside }, {}), join(homedir(), '.local', 'state', 'sarathi', 'lessons'));
+  assert.equal(logDir({ cwd: outside }, { XDG_STATE_HOME: '' }), join(homedir(), '.local', 'state', 'sarathi', 'lessons'), 'an empty state folder is none');
   assert.equal(typeof logDir({}, {}), 'string');
 });
 
@@ -388,7 +540,7 @@ test('shownIn reads shown rows and skips partial lines', () => {
   assert.deepEqual(shownIn(file), new Set());
   writeFileSync(
     file,
-    `${JSON.stringify({ lesson: 'a.md#a', outcome: 'shown' })}\n{"lesson":"b.md#b","outc\n\n${JSON.stringify({ lesson: 'c.md#c', outcome: 'repeat' })}\n`,
+    `${JSON.stringify({ lesson: 'a.md#a', outcome: 'shown' })}\n{"lesson":"b.md#b","outc\n\n${JSON.stringify({ lesson: 'c.md#c', outcome: 'repeat' })}\n{"outcome":"shown"}\n`,
   );
   assert.deepEqual(shownIn(file), new Set(['a.md#a']));
 });
@@ -495,6 +647,40 @@ test('nothing matches, nothing written: other events, other text, no lessons of 
   const none = { ...deps, dirs: [join(log, 'nowhere')] };
   assert.equal(respond(FAILURE('q'), none), '');
   assert.throws(() => readFileSync(join(log, 'q.jsonl')));
+});
+
+test('lessons one call fires show together; each logged row is whole, its excerpt one clipped line', () => {
+  const dir = scratch();
+  writeFileSync(join(dir, 'x.md'), ['- **One.** first', '  <!-- when: error "boom" -->', '- **Two.** second', '  <!-- when: error "boom" -->', ''].join('\n'));
+  const log = join(dir, 'log');
+  const deps: Deps = { env: { SARATHI_LESSONS_DIR: log }, now: () => new Date(0), dirs: [dir] };
+  const failure = (error: string, session: unknown): string => JSON.stringify({ hook_event_name: 'PostToolUseFailure', session_id: session, error });
+
+  const both = JSON.parse(respond(failure('  boom  \n\n  here  ', 42), deps)) as { hookSpecificOutput: { additionalContext: string } };
+  assert.equal(
+    both.hookSpecificOutput.additionalContext,
+    'Lesson for this moment (x.md, "One"; shown once per session):\n- **One.** first\n\nLesson for this moment (x.md, "Two"; shown once per session):\n- **Two.** second',
+  );
+  assert.deepEqual(
+    rows(join(log, 'no-session.jsonl')).map(row => [row.session, row.tool, row.lesson, row.excerpt]),
+    [
+      ['', '', 'x.md#one', 'boom here'],
+      ['', '', 'x.md#two', 'boom here'],
+    ],
+    'a session id that is not text is none',
+  );
+
+  respond(failure(`boom ${'x'.repeat(200)}`, 'clip'), deps);
+  respond(failure(`boom ${'y'.repeat(115)}`, 'clip'), deps);
+  assert.deepEqual(
+    rows(join(log, 'clip.jsonl')).map(row => row.excerpt),
+    [`boom ${'x'.repeat(114)}…`, `boom ${'x'.repeat(114)}…`, `boom ${'y'.repeat(115)}`, `boom ${'y'.repeat(115)}`],
+    'clipped to 120 characters, the last an ellipsis; 120 is kept whole',
+  );
+
+  writeFileSync(join(log, 'partial.jsonl'), '{"lesson":"x.md#one","outc');
+  assert.notEqual(respond(failure('boom', 'partial'), deps), '');
+  assert.equal(respond(failure('boom', 'partial'), deps), '', 'the rows written after a partial one still count');
 });
 
 test('an unwritable log still shows the lesson', () => {
@@ -635,4 +821,35 @@ test('the hook runs as a script: lesson folders as arguments, the answer on stdo
   assert.equal(run.status, 0);
   assert.match(run.stdout, /Address pools exhausted/);
   assert.equal(run.stderr, '');
+});
+
+test('start answers only when this module is the script, reading lesson folders from the later arguments', async () => {
+  // Its own lesson and error, so the package's lessons/ folder, there once built, adds none.
+  const dir = scratch();
+  writeFileSync(join(dir, 'start.md'), '- **Started.** s\n  <!-- when: error "a failure only this test makes" -->\n');
+  const log = join(dir, 'log');
+  const hookUrl = new URL('./lessons.ts', import.meta.url).href;
+  const event = JSON.stringify({ hook_event_name: 'PostToolUseFailure', session_id: 'start', error: 'a failure only this test makes' });
+  const run = async (argv: string[]): Promise<string[]> => {
+    const out: string[] = [];
+    const proc: Proc = {
+      argv,
+      env: { SARATHI_LESSONS_DIR: log },
+      stdin: [event.slice(0, 20), Buffer.from(event.slice(20))],
+      stdout: { write: text => out.push(text) },
+    };
+    await start(proc, hookUrl);
+    return out;
+  };
+  assert.deepEqual(await run(['node']), [], 'no script');
+  assert.deepEqual(await run(['node', '']), [], 'an empty script path');
+  assert.deepEqual(await run(['node', fileURLToPath(import.meta.url), dir]), [], 'another script');
+  assert.deepEqual(await run(['node', HOOK, '', dir]), [
+    JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: 'PostToolUseFailure',
+        additionalContext: 'Lesson for this moment (start.md, "Started"; shown once per session):\n- **Started.** s',
+      },
+    }),
+  ]);
 });

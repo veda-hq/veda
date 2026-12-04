@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -29,7 +29,13 @@ import {
 } from './lessons.ts';
 
 const HOOK = fileURLToPath(new URL('./lessons.ts', import.meta.url));
-const REPO_LESSONS = fileURLToPath(new URL('../../../../docs/lessons', import.meta.url));
+/** veda's docs/lessons, the nearest above this suite: Stryker's sandbox copy sits two folders below the package. */
+const REPO_LESSONS = ((): string => {
+  for (let dir = dirname(fileURLToPath(import.meta.url)); dir !== dirname(dir); dir = dirname(dir)) {
+    if (existsSync(join(dir, 'docs', 'lessons'))) return join(dir, 'docs', 'lessons');
+  }
+  throw new Error('no docs/lessons above this suite');
+})();
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'sarathi-lessons-')));
 after(() => rmSync(TMP, { recursive: true, force: true }));
 

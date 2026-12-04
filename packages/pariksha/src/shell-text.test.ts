@@ -42,6 +42,8 @@ describe('stripComment', () => {
     // Only the index the escape ended at: a later blank opens a comment again.
     assert.equal(stripComment('echo a\\  #b'), 'echo a\\ ');
     assert.equal(stripComment('echo a\\;x #b'), 'echo a\\;x');
+    // With no escape before it, a # at index 1 opens a comment.
+    assert.equal(stripComment(';# c'), ';');
   });
 
   it('reads an escaped quote as text, not an opening quote', () => {

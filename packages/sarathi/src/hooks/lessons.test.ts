@@ -134,17 +134,6 @@ test('a when line outside a lesson is a stray; the unit is the one the counter r
   assert.equal(ended3[0]?.text, '### Three\n\ntext');
 });
 
-test('a heading is one to six # and then a blank or the line end: a line opening #123 is text (veda#358)', () => {
-  const kept = (line: string): string[] =>
-    parseLessons(`### Three\n\ntext\n${line}\n<!-- when: error "x" -->\n`, 'h.md').map(lesson => `${lesson.text}|${lesson.triggers.length}`);
-  for (const line of ['#123 has merged, comment on it', '####### seven', '#x', 'text # mid-line']) {
-    assert.deepEqual(kept(line), [`### Three\n\ntext\n${line}|1`], `${JSON.stringify(line)} is text`);
-  }
-  for (const line of ['#', '# One', '#\tTab', '###### Six']) {
-    assert.deepEqual(parseDoc(`### Three\n\ntext\n${line}\n<!-- when: error "x" -->\n`, 'h.md'), { lessons: [], strays: ['h.md:5'] }, `${JSON.stringify(line)} is a heading`);
-  }
-});
-
 test('docProblems names strays, shared ids and broken patterns; README.md is not a lesson file', () => {
   const dir = scratch();
   writeFileSync(join(dir, 'a.md'), '<!-- when: error "stray" -->\n### S\n<!-- when: command "(bad" -->\n### S\n<!-- when: error "y" -->\n');

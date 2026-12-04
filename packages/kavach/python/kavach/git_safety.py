@@ -204,10 +204,9 @@ def skip_heredoc_bodies(text: str, index: int, pending: list[tuple[str, bool]]) 
     cursor = index
     for delimiter, strip in pending:
         while cursor < len(text):
-            end = text.find("\n", cursor)
-            end = len(text) if end < 0 else end
-            line = text[cursor:end]
-            cursor = end + 1
+            line = re.compile("[^\n]*").match(text, cursor).group()
+            # Past the line and its newline, counted so no mutant leaves the cursor in place.
+            cursor += len(f"{line}\n")
             if (line.lstrip("\t") if strip else line) == delimiter:
                 break
     pending.clear()

@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { DEFAULTS, type RecordsConfig } from "../config.ts";
 import { repo, template, type Repo } from "./fixture.test.ts";
-import { parseArgs, records, type Options } from "./gate.ts";
+import { parseArgs, records, USAGE, type Options } from "./gate.ts";
 import { durablePaths } from "./paths.ts";
 import type { Finding, Rule } from "./types.ts";
 
@@ -394,6 +394,12 @@ describe("pre-commit: what is staged", () => {
       code: 2,
       out: "dvara records: docs/notes/l.md is in the index but its object cannot be read",
     });
+  });
+
+  it("throws git's own failure, instead of answering for it", () => {
+    const r = init();
+    rmSync(join(r.root, ".git"), { recursive: true });
+    assert.throws(() => staged(r), /not a git repository/);
   });
 
   it("stops when an unchanged file a baseline edit re-reads is unreadable", () => {
@@ -1138,6 +1144,13 @@ describe("EVIDENCE-01 through the gate: cited commits on pushed history", () => 
 });
 
 describe("arguments", () => {
+  it("has a usage line that names each mode", () => {
+    assert.equal(
+      USAGE,
+      "usage: dvara records --staged | --all [--base REF] [--write-baseline | --survey] | --base REF",
+    );
+  });
+
   it("reads each mode", () => {
     for (const [args, expected] of [
       [["--staged"], { mode: "staged", base: null }],

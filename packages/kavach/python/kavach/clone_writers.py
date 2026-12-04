@@ -234,7 +234,7 @@ def judge_segment(segment: Segment, context: Context) -> None:
         return
     if any(not context.literal(word) for word in words):
         raise Refused(f"a `{name}` line with an expansion in it cannot be read here, and {WAY_OUT}")
-    judge_package_manager(name, words, segment)
+    judge_package_manager(name, words, segment, context.boundary)
 
 
 def judge_git(words: list[str], segment: Segment, context: Context) -> None:
@@ -763,7 +763,11 @@ def judge_named_segment(segment: Segment, context: Context) -> None:
     handler(args, cwd, segment, context)
 
 
-def judge_package_manager(name: str, words: list[str], segment: Segment) -> None:
+# What yarn answers without installing, where it is given no command.
+YARN_QUESTIONS = frozenset({"-v", "--version", "-h", "--help"})
+
+
+def judge_package_manager(name: str, words: list[str], segment: Segment, boundary: Any) -> None:
     if name == "pnpm":
         judge_pnpm(words, segment)
         return
@@ -771,7 +775,7 @@ def judge_package_manager(name: str, words: list[str], segment: Segment) -> None
     if installs is None:
         raise Refused(f"`{name}` installs and runs packages, and {WAY_OUT}: use `{FROZEN}`")
     _program, *args = words
-    if (name, args) == ("yarn", []):
+    if name in {"yarn"} and not args[boundary.yarn_command(args) :] and YARN_QUESTIONS.isdisjoint(args):
         raise Refused(f"`yarn` installs packages into node_modules, and {WAY_OUT}: use `{FROZEN}`")
     found = next((word for word in args if word in installs), None)
     if found is not None:

@@ -289,10 +289,21 @@ not list. `yarn dlx` is refused, since it fetches the package it runs. bun's
 own forms are not read this way (it is not installed here to probe). yarn's
 and bun's `exec` are refused.
 
-`GIT_CONFIG_*`, `GIT_SSH_COMMAND` and `CURL_HOME` set before a runner, or
-given to what it starts (`pnpm exec env GIT_SSH_COMMAND=… node x.js`), are
-refused, as before `git` and `curl`: they steer any git, ssh or curl the
-runner's scripts start.
+A variable set before a runner, bare or through `env`, is read as one set
+after `pnpm exec env`: a value that is `.`, `..` or `~`, or holds a `/`, is a
+path, so `TMPDIR=<outside folder> pnpm check` is refused, and so is a value
+the shell fills in (`TMPDIR=$X make`). `bash -c` reads its own the same way.
+`CI=1 pnpm test`, `DEBUG=* pnpm test` and a URL run. `curl`, `gh`, `rsync`
+and `tar` only take a setting or a token from theirs, which are not read.
+
+Variables that steer any git, ssh or curl the runner's scripts start are
+refused whatever their value, before a runner or given to what it starts
+(`pnpm exec env GIT_SSH_COMMAND=… node x.js`), as before `git` and `curl`:
+`GIT_CONFIG_*`, `CURL_HOME`, and git's own that choose a program, a
+repository, its index or objects, or a template folder (`GIT_SSH`,
+`GIT_EXTERNAL_DIFF`, `GIT_EXEC_PATH`, `GIT_DIR`, `GIT_INDEX_FILE`).
+`GIT_EDITOR=true` and `GIT_PAGER=cat` run, and so does a name git does not
+read (`GIT_SHA=abc123 make`).
 
 A script file a runner runs (`pnpm exec bash .tmp/x.sh`,
 `pnpm exec tsx .tmp/x.ts`, `pnpm exec node .tmp/x.js`) still runs, as does

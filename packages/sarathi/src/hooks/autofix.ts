@@ -1,13 +1,15 @@
 /**
- * PostToolUse and PostToolUseFailure handler: keeps the list of pull requests
- * a session opened, marks each one when the desktop app says Auto-fix is on
- * for it, and tells the model, in its context, about every open one that is
- * neither on nor refused. Warn-only: it never blocks.
+ * PreToolUse, PostToolUse, PostToolUseFailure and Stop handler: keeps the list
+ * of pull requests a session opened, marks each one when the desktop app says
+ * Auto-fix is on for it, tells the model, in its context, about every open one
+ * that is neither on nor refused, and holds the turn's end for it.
  *
+ * - Refuse (PreToolUse, Bash): a `gh … pr create` with `run_in_background:
+ *   true`. Its output, the pull request URL, would reach neither the list nor
+ *   the app, which then refuses Auto-fix for that PR.
  * - Record (PostToolUse, Bash): a command that runs `gh … pr create` adds
  *   every pull request URL its output names, whatever the repository, `-R`,
- *   `--repo` or folder. A background run (`run_in_background`) prints
- *   nothing to read, so it adds nothing.
+ *   `--repo` or folder.
  * - Confirm (`mcp__ccd_pr__set_monitor`): the app's reply "Auto-fix is on for
  *   owner/repo#N" marks that PR on; "Auto-fix is off for owner/repo#N" marks
  *   it off again. `mcp__ccd_pr__get_status` for this session marks its
@@ -28,15 +30,16 @@
  *   exact call that switches it on, and a `warned` row per PR:
  *   - on `mcp__ccd_turn__wrap_up`, every waiting PR on the list, so one
  *     another hook added (`sarathi autofix add`) is warned at the next one;
- *   - on the Bash call that records a PR, that PR at once;
- *   - on a Bash call with `run_in_background: true` that runs `gh pr create`,
- *     that the PR is not on the list and the way out in the foreground (no
- *     row: there is no PR to name).
- *   Silent in any session whose transcript does not show
- *   `mcp__ccd_pr__set_monitor` (a cloud session, a terminal), where the call
- *   cannot be made. Stop says nothing: a Stop `systemMessage` reached neither
- *   the model nor the user (veda#92), and a config that still wires Stop
- *   gets ''.
+ *   - on the Bash call that records a PR, that PR at once.
+ * - Hold (Stop): the turn goes on, with the same calls in
+ *   `hookSpecificOutput.additionalContext`, while a PR waits, at most HOLDS
+ *   times for each PR. After that, and for a PR the app refused, the turn
+ *   goes on once more for the model to name the PR to the user in its closing
+ *   message. A hook has no other way to the user: a Stop `systemMessage`
+ *   reached neither the model nor the user (veda#92).
+ * - Silent, refusing and holding nothing, in any session whose transcript does
+ *   not show `mcp__ccd_pr__set_monitor` (a cloud session, a terminal), where
+ *   the call cannot be made.
  *
  * The list, the shared state: `<dir>/<session id>.jsonl`, one JSON row per
  * fact, where <dir> is `SARATHI_AUTOFIX_DIR`, else
@@ -50,7 +53,11 @@
  *   `sarathi autofix add <url> --session <id>` (`addOpened`).
  * - Ordering: a PR's state is its latest `on`, `off`, `refused` or `closed`
  *   row; `opened` only puts it on the list, so a second `opened` never undoes
- *   an `on`. `warned` rows are a log for the warn-only period.
+ *   an `on`. `warned` rows are a log, and their `source` says where the model
+ *   was told. Those of a Stop (HELD, TOLD) also bound the holds, so each is
+ *   written before its hold, and a Stop that cannot write them holds nothing.
+ *   They are `warned` rows, not an event of their own, because another
+ *   reader of the list (niyam) takes any other event as the PR's state.
  * - Failure cleanup: a short append leaves a partial line, which the next
  *   append's leading newline ends; readers skip lines that are not JSON rows.
  * - Overlap: rows are appended whole (O_APPEND); two hooks racing in one
@@ -68,6 +75,13 @@ import { fileURLToPath } from 'node:url';
 export const SET_MONITOR = 'mcp__ccd_pr__set_monitor';
 export const GET_STATUS = 'mcp__ccd_pr__get_status';
 export const WRAP_UP = 'mcp__ccd_turn__wrap_up';
+
+/** How often a turn's end is held for one PR. */
+export const HOLDS = 2;
+/** The `source` of the `warned` row a hold writes. */
+export const HELD = 'Stop: held';
+/** The `source` of the `warned` row written when the model is sent to tell the user. */
+export const TOLD = 'Stop: told the user';
 
 const SESSION = /^[\w.-]{1,128}$/;
 /** A pull request URL on any GitHub host: https://<host>/<owner>/<repo>/pull/<N>. */
@@ -395,39 +409,47 @@ export function callFor(pr: Pr): string {
 
 /**
  * The warning for the PRs still waiting, or '' for none. `opened`: the Bash
- * call that just recorded them; `wrap_up`, the default: the turn's wrap-up.
+ * call that just recorded them; `stop`: the turn's end, held for them;
+ * `wrap_up`, the default: the turn's wrap-up.
  */
-export function warning(waiting: readonly Pr[], when?: 'opened' | 'wrap_up'): string {
+export function warning(waiting: readonly Pr[], when?: 'opened' | 'wrap_up' | 'stop'): string {
   if (waiting.length === 0) return '';
   const lines = waiting.map(pr => `- ${pr.pr}${pr.state === 'off' ? ' (switched off)' : ''}: ${callFor(pr)}`);
   const what = waiting.length === 1 ? 'a pull request' : `${waiting.length} pull requests`;
   const lead =
     when === 'opened'
       ? `sarathi: you just opened ${what}, and Auto-fix is not on for ${waiting.length === 1 ? 'it' : 'them'}, so nothing will wake this session for its CI failures, merge conflicts or review comments. Make this call now for each:`
-      : `sarathi: Auto-fix is not on for ${what} this session opened, so nothing wakes this session for its CI failures, merge conflicts or review comments. Make this call for each before you end the turn:`;
+      : `sarathi: ${when === 'stop' ? 'this turn cannot end yet. ' : ''}Auto-fix is not on for ${what} this session opened, so nothing wakes this session for its CI failures, merge conflicts or review comments. Make this call for each before you end the turn:`;
   return [
     lead,
     ...lines,
-    `If the app refuses one, tell the user its reason; they can switch it on themselves from the PR bar. One that has merged or closed leaves this list at the next ${GET_STATUS} that shows it so. (Warn-only: nothing is blocked.)`,
+    `If the app refuses one, tell the user its reason; they can switch it on themselves from the PR bar. One that has merged or closed leaves this list at the next ${GET_STATUS} that shows it so: pass it the PR's url.`,
   ].join('\n');
 }
 
-/** What a background `gh pr create` gets: the PR is not on the list, and the way out in the foreground. */
-export const BACKGROUND_NOTE = [
-  'sarathi: this `gh pr create` runs in the background, so its output, the pull request URL, never reaches this hook: the PR is not on this session’s Auto-fix list, and the app will not trust it as this session’s PR, so Auto-fix cannot be switched on for it as it stands.',
-  'For this PR: once the background run ends, take the PR URL from its output (or from `gh pr view --json url`), write `<pr-created>URL</pr-created>` with it in your reply, and do not run `gh pr create` again: the PR exists.',
-  `Then call ${SET_MONITOR} {"url":"<the PR URL>","auto_fix":true,"address_comments":true}.`,
-  'Next time, run `gh pr create` in the foreground, so its URL reaches the list and the app. (Warn-only: nothing is blocked.)',
-].join('\n');
+/** What sends the model to name PRs without Auto-fix to the user, or '' for none. */
+export function telling(prs: readonly Pr[]): string {
+  if (prs.length === 0) return '';
+  const why = (pr: Pr): string => (pr.state === 'refused' ? `the app refused it (${pr.reason ?? 'no reason given'})` : `still not on after ${HOLDS} holds`);
+  return [
+    'sarathi: tell the user, in your closing message, that Auto-fix is not on for:',
+    ...prs.map(pr => `- ${pr.pr} (${pr.url}): ${why(pr)}`),
+    'They can switch it on themselves from the PR bar. If your closing message already said so, end the turn again as it is. You will not be asked again for these.',
+  ].join('\n');
+}
+
+/** Why a background `gh pr create` is refused, and the way out. */
+export const BACKGROUND_REFUSAL =
+  'sarathi: run `gh pr create` in the foreground (no run_in_background). In the background its output, the pull request URL, reaches neither this session’s Auto-fix list nor the app, which then refuses to switch Auto-fix on for that pull request.';
 
 /** Can this session make the set_monitor call? Not in a cloud session, nor where the transcript does not show the tool. */
 function canCall(event: HookEvent, deps: Deps): boolean {
   return deps.env.CLAUDE_CODE_REMOTE !== 'true' && hasSetMonitor(event.transcript_path);
 }
 
-/** The hook answer that puts `text` in the model's context after this tool call. */
-function toModel(text: string): string {
-  return JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } });
+/** The hook answer that puts `text` in the model's context: after a tool call, or at Stop, where the turn then goes on. */
+function toModel(text: string, event: 'PostToolUse' | 'Stop' = 'PostToolUse'): string {
+  return JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: text } });
 }
 
 function isWaiting(pr: Pr): boolean {
@@ -448,6 +470,33 @@ function warn(waiting: readonly Pr[], when: 'opened' | 'wrap_up', event: HookEve
     // fail-open: the warning still reaches the model when its log row cannot be written
   }
   return toModel(warning(waiting, when));
+}
+
+/**
+ * The turn's end: held for each waiting PR up to HOLDS times, then, once, for
+ * the model to name it to the user, as for a PR the app refused. '' lets the
+ * turn end.
+ */
+function atStop(event: HookEvent, file: string, deps: Deps): string {
+  const rows = readRows(file);
+  const times = (pr: Pr, source: string): number => rows.filter(row => row.source === source && key(row.pr) === key(pr.pr)).length;
+  const list = fold(rows);
+  const held = list.filter(pr => isWaiting(pr) && times(pr, HELD) < HOLDS);
+  const told = list.filter(pr => (pr.state === 'refused' || (isWaiting(pr) && !held.includes(pr))) && times(pr, TOLD) === 0);
+  if ((held.length === 0 && told.length === 0) || !canCall(event, deps)) return '';
+  const at = deps.now().toISOString();
+  const log = (prs: readonly Pr[], source: string): Row[] => prs.map(pr => ({ at, pr: pr.pr, url: pr.url, event: 'warned', source }));
+  // A throw here reaches respond's catch: a hold that cannot be counted would never end.
+  appendRows(file, [...log(held, HELD), ...log(told, TOLD)]);
+  return toModel([warning(held, 'stop'), telling(told)].filter(text => text !== '').join('\n\n'), 'Stop');
+}
+
+/** The refusal of a background `gh pr create`; '' for any other call, or where Auto-fix cannot be switched on. */
+function beforeBash(event: HookEvent, deps: Deps): string {
+  if (!runsInBackground(event) || !canCall(event, deps)) return '';
+  return JSON.stringify({
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: BACKGROUND_REFUSAL },
+  });
 }
 
 /** Does this Bash event run `gh pr create` with `run_in_background: true`? */
@@ -485,11 +534,12 @@ export function respond(raw: string, deps: Deps): string {
     const event = JSON.parse(raw) as HookEvent;
     const file = listFile(event.session_id, deps.env);
     if (file === undefined) return '';
+    if (event.hook_event_name === 'Stop') return atStop(event, file, deps);
+    if (event.hook_event_name === 'PreToolUse' && event.tool_name === 'Bash') return beforeBash(event, deps);
     if (event.hook_event_name !== 'PostToolUse' && event.hook_event_name !== 'PostToolUseFailure') return '';
     keepRaw(event, file, deps);
     const post = event.hook_event_name === 'PostToolUse';
     if (post && event.tool_name === WRAP_UP) return warn(fold(readRows(file)).filter(isWaiting), 'wrap_up', event, file, deps);
-    if (post && event.tool_name === 'Bash' && runsInBackground(event)) return canCall(event, deps) ? toModel(BACKGROUND_NOTE) : '';
     const facts = factsOf(event);
     if (facts.length === 0) return '';
     const fresh = news(facts, fold(readRows(file)));
@@ -509,7 +559,7 @@ export function respond(raw: string, deps: Deps): string {
       deps,
     );
   } catch {
-    // fail-open: a warning is advice; on any doubt the call goes ahead with none
+    // fail-open: on any doubt the call goes ahead, and the turn ends, with no answer
     return '';
   }
 }

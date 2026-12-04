@@ -105,7 +105,7 @@ folder, which holds handlers any TypeScript repository can list:
 | `ask-gate.sh` | PreToolUse `AskUserQuestion\|mcp__ccd_turn__wrap_up`; Stop; PostToolUse `AskUserQuestion` (the log) | Holds, once per turn, a question to the owner when the session has done no research since the owner's last message: refuses the ask, or on Stop keeps the turn going when the closing message asks the owner to choose ("Research before you ask"). Logs each gated ask and each answer ("The ask log"). |
 | `researcher-report.sh` | PreToolUse `SubagentHandback`; SubagentStop `^sarathi:researcher$` | Sends the plugin's `sarathi:researcher` report back when it has no Verdict line, a Settled or Conflicting verdict with no claims, or a claim without its source and read date ("The researcher's report"). |
 | `lessons.sh` | PreToolUse `Bash\|Edit\|Write\|Agent\|Task\|mcp__ccd_session__start_session`; PostToolUseFailure | Shows a lesson whose `when` line matches the call ("Lessons at their moment"). Never blocks. |
-| `autofix-watch.sh` | PostToolUse `Bash\|mcp__ccd_pr__set_monitor\|mcp__ccd_pr__get_status\|mcp__ccd_turn__wrap_up`; PostToolUseFailure `mcp__ccd_pr__set_monitor` | Lists every pull request the session opens and tells the model, in its context, about each open one that Auto-fix is not on for ("Auto-fix for every pull request"). Never blocks. |
+| `autofix-watch.sh` | PreToolUse `Bash`; PostToolUse `Bash\|mcp__ccd_pr__set_monitor\|mcp__ccd_pr__get_status\|mcp__ccd_turn__wrap_up`; PostToolUseFailure `mcp__ccd_pr__set_monitor`; Stop | Lists every pull request the session opens, tells the model about each open one that Auto-fix is not on for, and holds the turn's end for it, at most twice. Refuses a background `gh pr create` ("Auto-fix for every pull request"). |
 | `action-box.sh` | PreToolUse `^mcp__.+__(publish_version\|publish_files\|edit_version)$` | Refuses a session's direct claude.ai publish whose page has no whole action box ("Pages"). List it with `"failClosed": true`. |
 | `worktree-archive.sh` | PreToolUse `ExitWorktree` (and Codex's `set_thread_archived`) | Denies removing or archiving the session's worktree while `sarathi worktree archive-check` finds work that would be lost ("Worktrees"). List it with `"failClosed": true`. |
 | `services-reap.sh` | SessionStart | Starts `sarathi services reap` detached, output discarded, when `docker` is on PATH: deleted worktrees' services go ("Services"). Never blocks; always exits 0. |
@@ -549,20 +549,21 @@ The desktop app's Auto-fix wakes a session when its pull request fails CI,
 gets a conflict or a review comment, but only once the session switches it on
 with `mcp__ccd_pr__set_monitor`. A hook cannot make that call, and the app
 tells hooks nothing about Auto-fix, so `autofix-watch.sh` keeps the session's
-own list and reads the app's answers. No warning blocks, and each is silent
-where the transcript does not show `mcp__ccd_pr__set_monitor` (a cloud
-session, a terminal). Stop says nothing: a Stop `systemMessage` reached
-neither the model nor the user, and a config that still wires Stop gets no
-answer.
+own list and reads the app's answers. It is silent, and refuses and holds
+nothing, where the transcript does not show `mcp__ccd_pr__set_monitor` (a
+cloud session, a terminal).
 
-| Step | Event | What it reads |
+| Step | Event | What it does |
 | --- | --- | --- |
-| Record | PostToolUse, `Bash` | Every pull request URL a `gh … pr create` printed, in any repository or folder. A background run prints nothing to read. |
+| Refuse | PreToolUse, `Bash` | A `gh … pr create` with `run_in_background: true`: its output, the URL, would reach neither the list nor the app, which then refuses Auto-fix for that PR. |
+| Record | PostToolUse, `Bash` | Every pull request URL a `gh … pr create` printed, in any repository or folder. |
 | Confirm | PostToolUse, `mcp__ccd_pr__set_monitor` | The app's "Auto-fix is on for owner/repo#N" (and "is off"). |
 | Confirm | PostToolUse, `mcp__ccd_pr__get_status` | This session's primary `pr` and its `monitor.auto_fix`; a primary or `otherBoundPrs` entry merged or closed leaves the list. |
 | Refused | PostToolUse or PostToolUseFailure, `mcp__ccd_pr__set_monitor` | The app's "Auto-fix can't be enabled for owner/repo#N: <reason>" (or its pre-call "owner/repo#N is on the session's PR bar, but …", or "owner/repo#N is not bound to this session."), kept with the reason. Transcripts show it as a tool error; both events' `tool_response` and `error` are read. |
 | Warn | PostToolUse, `mcp__ccd_turn__wrap_up` | Every PR still waiting (`opened` or `off`), with the exact call, as `hookSpecificOutput.additionalContext`, which reaches the model, and a `warned` row each. A PR another hook added is warned here. |
-| Warn | PostToolUse, `Bash` | The PR a `gh … pr create` just recorded, at once, the same way. A `gh pr create` run with `run_in_background: true` is told that its PR is not on the list, and the way out in the foreground: a foreground `gh pr create`, or a `<pr-created>URL</pr-created>` tag, then `mcp__ccd_pr__set_monitor`. |
+| Warn | PostToolUse, `Bash` | The PR a `gh … pr create` just recorded, at once, the same way. |
+| Hold | Stop | While a PR waits, the turn goes on with the same calls, as `additionalContext`, at most twice for each PR in a session. |
+| Tell | Stop | A PR that still waits after its two holds, or that the app refused: the turn goes on once more, for the model to name it to the user in its closing message. Then it is never mentioned at Stop again. |
 
 The list is keyed by the Claude session id, so nested clones and other
 repositories count: `<dir>/<session id>.jsonl`, where `<dir>` is
@@ -574,7 +575,9 @@ repositories count: `<dir>/<session id>.jsonl`, where `<dir>` is
 ```
 
 `event` is `opened`, `on`, `off`, `refused` (with `reason`), `closed` or
-`warned`. A PR's state is its latest row other than `opened` and `warned`.
+`warned`. A PR's state is its latest row other than `opened` and `warned`. A
+`warned` row's `source` says where: `Stop: held` and `Stop: told the user` are
+the rows that bound the holds, so a Stop that cannot write them holds nothing.
 Another hook that opens a pull request puts it on the list with
 
 ```sh
@@ -590,8 +593,10 @@ the shape of the app's answers can be checked against a real session.
 ```json
 {
   "hooks": {
+    "PreToolUse": [{ "matcher": "Bash", "command": "bash \"$SARATHI_HOOKS\"/autofix-watch.sh", "timeout": 10 }],
     "PostToolUse": [{ "matcher": "Bash|mcp__ccd_pr__set_monitor|mcp__ccd_pr__get_status|mcp__ccd_turn__wrap_up", "command": "bash \"$SARATHI_HOOKS\"/autofix-watch.sh", "timeout": 10 }],
-    "PostToolUseFailure": [{ "matcher": "mcp__ccd_pr__set_monitor", "command": "bash \"$SARATHI_HOOKS\"/autofix-watch.sh", "timeout": 10 }]
+    "PostToolUseFailure": [{ "matcher": "mcp__ccd_pr__set_monitor", "command": "bash \"$SARATHI_HOOKS\"/autofix-watch.sh", "timeout": 10 }],
+    "Stop": [{ "command": "bash \"$SARATHI_HOOKS\"/autofix-watch.sh", "timeout": 10 }]
   }
 }
 ```

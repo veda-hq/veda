@@ -22,12 +22,14 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
+from .outside import outside
 
-PACKAGE = Path(__file__).resolve().parents[1] / "kavach"
+PACKAGE =Path(__file__).resolve().parents[1] / "kavach"
 MODULE_PATH = PACKAGE / "boundary.py"
 SPEC = importlib.util.spec_from_file_location("kavach_boundary_under_test", MODULE_PATH)
 assert SPEC and SPEC.loader
@@ -196,13 +198,15 @@ class BoundaryFixture(GuardFixture):
         tool_input: dict[str, str],
         env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        """The Claude adapter's verdict on one event, as the hook runs it."""
+        """The Claude adapter's verdict on one event, as the hook runs it,
+        from a folder outside every repository (#387)."""
 
         return subprocess.run(
             [sys.executable, str(ADAPTER_PATH)],
             input=json.dumps(
                 {"cwd": str(cwd), "tool_name": tool_name, "tool_input": tool_input}
             ),
+            cwd=outside(self),
             capture_output=True,
             text=True,
             check=False,
@@ -441,7 +445,7 @@ class WorktreeBoundaryTest(BoundaryFixture):
                     "tool_input": {"command": "touch x"},
                 }
             ),
-            capture_output=True, text=True, check=False,
+            cwd=outside(self), capture_output=True, text=True, check=False,
             env=hermetic_git_env(),
         )
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -4583,6 +4587,5070 @@ class ReadOnlyFormsTest(unittest.TestCase):
         self.assertNotIn("n", bindings)
         MODULE.update_bindings(MODULE.split_commands("for a in $(ls)")[0], bindings)
         self.assertNotIn("a", bindings)
+
+
+class GitProbesTest(unittest.TestCase):
+    """What git is asked with, and which of its answers count."""
+
+    def test_git_environment_drops_only_git_variables(self) -> None:
+        caller = {"GIT_DIR": "/x", "GIT_CONFIG_COUNT": "1", "HOME": "/h", "LANG": "C", "MY_GIT_": "y"}
+        with mock.patch.dict(os.environ, caller, clear=True):
+            self.assertEqual(MODULE.git_environment(), {"HOME": "/h", "LANG": "C", "MY_GIT_": "y"})
+
+    def test_only_a_clean_exit_is_an_answer(self) -> None:
+        # Exit 1 is a failure, and so is a negative code: git killed by a signal.
+        for code, answer in ((0, "out"), (1, None), (128, None), (-1, None), (-9, None)):
+            with self.subTest(code=code):
+                done = subprocess.CompletedProcess(["git"], code, " out \n", "")
+                with mock.patch.object(MODULE.subprocess, "run", return_value=done):
+                    self.assertEqual(MODULE.run_git(Path("."), "status"), answer)
+
+        class Exited:
+            def __init__(self, code: int) -> None:
+                self.returncode = code
+
+            def communicate(self) -> tuple[str, None]:
+                return " out \n", None
+
+        codes = iter((0, 1, -1, 0))
+        with mock.patch.object(MODULE.subprocess, "Popen", lambda *_args, **_kwargs: Exited(next(codes))):
+            self.assertEqual(
+                MODULE.run_git_all([(Path("."), ("status",))] * 4), ["out", None, None, "out"]
+            )
+
+
+class CheckoutFilesTest(BoundaryFixture):
+    """The file reader's own refusals, each in its own words, and the layouts
+    where it and git still agree."""
+
+    def layout(self, name: str, *, head: bool = True, objects: bool = True, refs: bool = True) -> Path:
+        """A folder holding a `.git` directory with only the parts asked for."""
+
+        top = self.external / name
+        dot_git = top / ".git"
+        dot_git.mkdir(parents=True)
+        if head:
+            (dot_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        if objects:
+            (dot_git / "objects").mkdir()
+        if refs:
+            (dot_git / "refs").mkdir()
+        return top
+
+    def refused(self, place: Path, words: str) -> None:
+        with self.assertRaisesRegex(MODULE.GitMustAnswer, words):
+            MODULE.checkout_from_files(place)
+
+    def test_git_files_are_read_up_to_a_mebibyte(self) -> None:
+        path = self.external / "file"
+        path.write_text("#" * (1024 * 1024), encoding="utf-8")
+        self.assertEqual(len(MODULE.read_git_file(path) or ""), 1024 * 1024)
+        path.write_text("#" * (1024 * 1024 + 1), encoding="utf-8")
+        with self.assertRaisesRegex(MODULE.GitMustAnswer, "larger than this reader reads"):
+            MODULE.read_git_file(path)
+
+    def test_each_refusal_says_its_reason(self) -> None:
+        missing = self.external / "missing"
+        self.refused(missing, "No such file or directory")
+        (self.external / "plain.txt").write_text("x", encoding="utf-8")
+        self.refused(self.external / "plain.txt", "is not a directory")
+        pointer = self.external / "pointer"
+        pointer.mkdir()
+        (pointer / ".git").write_text("gitdir: nowhere\n", encoding="utf-8")
+        self.refused(pointer, "No such file or directory")
+        self.refused(self.layout("headless", head=False), "has no HEAD")
+        self.refused(self.layout("no-objects", objects=False), "is not a repository")
+        self.refused(self.layout("no-refs", refs=False), "is not a repository")
+        empty = self.layout("empty-commondir")
+        (empty / ".git" / "commondir").write_text("  \n", encoding="utf-8")
+        self.refused(empty, "commondir is empty")
+        lost = self.layout("lost-commondir")
+        (lost / ".git" / "commondir").write_text("../gone\n", encoding="utf-8")
+        self.refused(lost, "No such file or directory")
+
+    def test_a_git_dir_not_named_dot_git_is_refused(self) -> None:
+        # Names on both sides of ".git".
+        for name in (".a", "-x", "zz", ".gz"):
+            with self.subTest(name=name):
+                top = self.layout(f"named{name}")
+                (top / ".git").rename(top / name)
+                (top / ".git").write_text(f"gitdir: {name}\n", encoding="utf-8")
+                self.refused(top, "is not a checkout's .git")
+
+    def test_a_folder_inside_the_common_dir_is_refused(self) -> None:
+        # Its own `.git` names the Claude worktree's git dir, which lies
+        # outside it; the common dir holds it.
+        inner = self.main / ".git" / "inner"
+        inner.mkdir()
+        git_dir = git_output(self.claude, "rev-parse", "--absolute-git-dir")
+        (inner / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+        self.refused(inner, "is inside a git dir")
+
+    def test_another_owner_either_side_is_refused(self) -> None:
+        for other in (os.geteuid() + 1, os.geteuid() - 1):
+            with self.subTest(euid=other):
+                with mock.patch.object(MODULE.os, "geteuid", return_value=other):
+                    self.refused(self.claude, "is owned by another user")
+
+    def test_the_walk_stops_at_another_filesystem(self) -> None:
+        start = self.main / "sub" / "deeper"
+        start.mkdir(parents=True)
+        found = MODULE.checkout_from_files(start)
+        self.assertIsNotNone(found)
+        real = Path.stat
+        moved = self.main.resolve()
+        for by in (1, -1):
+
+            def stat(path: Path, *args: object, _by: int = by, **kwargs: object) -> os.stat_result:
+                result = real(path, *args, **kwargs)
+                if path != moved:
+                    return result
+                fields = list(result)
+                fields[2] = result.st_dev + _by
+                return os.stat_result(fields)
+
+            with self.subTest(by=by), mock.patch.object(MODULE.Path, "stat", stat):
+                self.assertIsNone(MODULE.checkout_from_files(start))
+
+    def test_a_linked_git_dir_outside_the_common_dir(self) -> None:
+        # Its git dir sorts before the common dir, and git takes it as linked.
+        git_dir = self.external / "wt-gitdir"
+        shutil.copytree(Path(git_output(self.claude, "rev-parse", "--absolute-git-dir")), git_dir)
+        (git_dir / "commondir").write_text(f"{(self.main / '.git').resolve()}\n", encoding="utf-8")
+        elsewhere = self.external / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+        (git_dir / "gitdir").write_text(f"{elsewhere / '.git'}\n", encoding="utf-8")
+        expected = (elsewhere.resolve(), True, self.main.resolve())
+        self.assertEqual(MODULE.checkout_state_from_git(elsewhere), expected)
+        with mock.patch.object(MODULE, "run_git_all", side_effect=AssertionError("git started")):
+            self.assertEqual(MODULE.checkout_state(elsewhere), expected)
+
+    def test_a_commondir_naming_its_own_git_dir_is_the_main_checkout(self) -> None:
+        (self.main / ".git" / "commondir").write_text(".\n", encoding="utf-8")
+        expected = (self.main.resolve(), False, self.main.resolve())
+        self.assertEqual(MODULE.checkout_state_from_git(self.main), expected)
+        with mock.patch.object(MODULE, "run_git_all", side_effect=AssertionError("git started")):
+            self.assertEqual(MODULE.checkout_state(self.main), expected)
+
+    def test_a_listing_without_a_worktree_is_no_answer(self) -> None:
+        paths, _listing = MODULE.run_git_all([(self.claude, probe) for probe in MODULE.CHECKOUT_PROBES])
+        with mock.patch.object(MODULE, "run_git_all", return_value=[paths, "bare\n"]):
+            self.assertIsNone(MODULE.checkout_state_from_git(self.claude))
+
+    def test_config_comments_section_and_key_names(self) -> None:
+        config = self.external / "config"
+        moves = {
+            "a comment before core": "; note\n[core]\n\tworktree = /elsewhere\n",
+            "a subsection of core": '[core "sub"]\n\tworktree = /elsewhere\n',
+            "a subsection of core, unspaced": '[core"sub"]\n\tworktree = /elsewhere\n',
+        }
+        stays = {
+            "a comment ending in a backslash": "# note \\\n[core]\n",
+            "a comment after the extensions header": "[extensions] # a note\n",
+            "the keys in a section before core": "[alias]\n\tworktree = x\n\tbare = true\n\trepositoryformatversion = 9\n",
+            "the keys in a section after core": '[remote "x"]\n\tworktree = x\n\tbare = true\n\trepositoryformatversion = 9\n',
+            "core keys before the ones that move": "[core]\n\tabbrev = 12\n",
+            "core keys after the ones that move": "[core]\n\tfilemode = true\n\tzzz = 9\n",
+        }
+        for name, text in moves.items():
+            with self.subTest(moves=name):
+                config.write_text(text, encoding="utf-8")
+                with self.assertRaises(MODULE.GitMustAnswer):
+                    MODULE.check_repository_config(config)
+        for name, text in stays.items():
+            with self.subTest(stays=name):
+                config.write_text(text, encoding="utf-8")
+                MODULE.check_repository_config(config)
+
+    def test_a_shared_link_aimed_past_the_shared_folder_exposes_nothing(self) -> None:
+        shared = self.main / ".local"
+        shared.mkdir()
+        later = self.main / "zz"
+        later.mkdir()
+        (self.claude / ".local").symlink_to(later, target_is_directory=True)
+        self.assertFalse(MODULE.is_session_target(shared / "run.md", self.claude, self.main))
+
+    def test_a_project_dir_through_a_missing_folder_is_not_the_checkout(self) -> None:
+        own = mock.Mock(env=())
+        for project, owned in ((str(self.main), True), (f"{self.main}/missing/..", False)):
+            with self.subTest(project=project):
+                environ = {"CLAUDE_PROJECT_DIR": project}
+                self.assertEqual(MODULE.owns_plain_checkout(own, self.main, environ), owned)
+
+
+class TopLevelStringTest(unittest.TestCase):
+    def test_top_level_string(self) -> None:
+        for text, found in (
+            ('   {"cwd": "/x"}', "/x"),
+            ('{"cwd":"/x"}', "/x"),
+            ('{"a": "cwd", "cwd": "/x"}', "/x"),
+            ('{"a": "cwd", "b": "/x"}', None),
+            ('{"a": "cwd"}"x"', None),
+            ('{"a": 1} {"cwd": "/x"}', None),
+            ('{"a": [1]} {"cwd": "/x"}', None),
+            ('{"cwd": ', None),
+            ('{"a": "' + "x" * 300 + '"', None),
+            ('{"a": "' + "x" * 300 + '", "cwd": "/y"}', "/y"),
+        ):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(MODULE.top_level_string(text, "cwd"), found)
+
+
+class RecordsFixture(unittest.TestCase):
+    """A worktree and the app's records folder, under a temp HOME."""
+
+    HOST = "local_00000000-0000-4000-8000-000000000000"
+    EARLY = "local_11111111-1111-4111-8111-111111111111"
+    LATE = "local_22222222-2222-4222-8222-222222222222"
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        temp = Path(self.temporary.name).resolve()
+        self.root = temp / "their-task"
+        self.root.mkdir()
+        self.home = temp / "home"
+        self.records = self.home / "Library" / "Application Support" / "Claude" / "claude-code-sessions" / "a" / "o"
+        self.records.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def scan(self) -> object:
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            return MODULE.worktree_owners(self.root, self.HOST)
+
+
+class RecordSizesTest(RecordsFixture):
+    """The limits on what `worktree_owners` reads, at their exact sizes."""
+
+    def test_a_record_of_eight_mebibytes_is_read(self) -> None:
+        limit = 8 * 1024 * 1024
+        for session, size in ((self.EARLY, limit), (self.LATE, limit + 1)):
+            text = json.dumps({"sessionId": session, "cwd": str(self.root), "padding": ""})
+            text = text[:-2] + "x" * (size - len(text)) + '"}'
+            self.assertEqual(len(text.encode()), size)
+            (self.records / f"{session}.json").write_text(text, encoding="utf-8")
+        self.assertEqual(self.scan(), MODULE.OwnerScan((self.EARLY,), 1))
+
+    def test_the_head_is_four_kibibytes(self) -> None:
+        # Each record's cwd names another folder and closes at its last byte,
+        # and the rest names the worktree but does not parse. A cwd whole in
+        # the head skips the record unread; one cut by the head is read whole,
+        # fails to parse and is counted.
+        for session, length in ((self.EARLY, 4096), (self.LATE, 4097)):
+            text = f'{{"sessionId": "{session}", "cwd": "/'
+            text += "x" * (length - len(text) - 1) + '"'
+            self.assertEqual(len(text), length)
+            text += f', "note": "{self.root.name}", "isArch'
+            (self.records / f"{session}.json").write_text(text, encoding="utf-8")
+        self.assertEqual(self.scan(), MODULE.OwnerScan((), 1))
+class StringEndTest(unittest.TestCase):
+    def test_string_end(self) -> None:
+        for text, start, end in (
+            ('"ab"', 0, 3),
+            ('x"ab"', 1, 4),
+            ('""', 0, 1),
+            ('"a\\"b"', 0, 5),
+            ('"\\\\"', 0, 3),
+            ('"a\nb"', 0, 4),
+            ('"a\\\nb"', 0, 5),
+            ('"a', 0, None),
+            ('"a\\', 0, None),
+            ('"a\\"', 0, None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(MODULE.string_end(text, start), end)
+
+
+class SessionRecordTest(unittest.TestCase):
+    """`session_record` called directly: its callers swallow what it raises."""
+
+    HOST = "local_55555555-5555-4555-8555-555555555555"
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.app = Path(self.temporary.name).resolve() / "app"
+        self.records = self.app / "claude-code-sessions" / "a" / "o"
+        self.records.mkdir(parents=True)
+        self.path = self.records / f"{self.HOST}.json"
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def record(self, text: str) -> dict[str, object] | None:
+        self.path.write_text(text, encoding="utf-8")
+        return MODULE.session_record(self.app, self.HOST)
+
+    def test_exactly_one_record_counts(self) -> None:
+        self.assertIsNone(MODULE.session_record(self.app, self.HOST))
+        good = {"sessionId": self.HOST}
+        self.assertEqual(self.record(json.dumps(good)), good)
+        other = self.app / "claude-code-sessions" / "b" / "o"
+        other.mkdir(parents=True)
+        (other / f"{self.HOST}.json").write_text(json.dumps(good), encoding="utf-8")
+        self.assertIsNone(MODULE.session_record(self.app, self.HOST))
+
+    def test_a_symlink_or_a_folder_is_no_record(self) -> None:
+        real = self.app / "real.json"
+        real.write_text(json.dumps({"sessionId": self.HOST}), encoding="utf-8")
+        self.path.symlink_to(real)
+        self.assertIsNone(MODULE.session_record(self.app, self.HOST))
+        self.path.unlink()
+        self.path.mkdir()
+        self.assertIsNone(MODULE.session_record(self.app, self.HOST))
+
+    def test_a_record_of_eight_mebibytes_is_read(self) -> None:
+        limit = 8 * 1024 * 1024
+        for size, read in ((limit, True), (limit + 1, False)):
+            with self.subTest(size=size):
+                text = json.dumps({"sessionId": self.HOST})
+                text = text[:-1] + " " * (size - len(text)) + "}"
+                self.assertEqual(len(text.encode()), size)
+                found = self.record(text)
+                self.assertEqual(found, {"sessionId": self.HOST} if read else None)
+
+    def test_what_cannot_be_read_or_parsed_is_no_record(self) -> None:
+        self.assertIsNone(self.record("{"))
+        self.assertIsNone(self.record("[" * 100_000))
+        self.path.write_text(json.dumps({"sessionId": self.HOST}), encoding="utf-8")
+        with mock.patch.object(MODULE.Path, "read_text", side_effect=PermissionError("no")):
+            self.assertIsNone(MODULE.session_record(self.app, self.HOST))
+
+    def test_the_record_names_its_own_session(self) -> None:
+        for name in (
+            "local_00000000-0000-4000-8000-000000000000",
+            "local_99999999-9999-4999-8999-999999999999",
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(self.record(json.dumps({"sessionId": name})))
+        self.assertIsNone(self.record("[]"))
+
+
+class OwnerRecordsTest(RecordsFixture):
+    """Which records `worktree_owners` reads past the head, and that one
+    record it passes over never ends the scan."""
+
+    def write(self, name: str, text: str) -> None:
+        (self.records / name).write_text(text, encoding="utf-8")
+
+    def owner(self) -> None:
+        self.write(f"{self.EARLY}.json", json.dumps({"sessionId": self.EARLY, "cwd": str(self.root)}))
+
+    def test_the_needle_is_the_whole_folder_name(self) -> None:
+        # No top-level cwd in the head, and the text holds the name cut at
+        # either end but never whole: the record is passed over unparsed.
+        name = self.root.name
+        self.write("local_0.json", f"x {name[1:]} {name[:-1]}")
+        self.assertEqual(self.scan(), MODULE.OwnerScan((), 0))
+
+    def test_a_record_that_is_not_a_file_is_passed_over(self) -> None:
+        (self.records / "local_0.json").mkdir()
+        self.owner()
+        self.assertEqual(self.scan(), MODULE.OwnerScan((self.EARLY,)))
+
+    def test_a_record_without_the_name_is_passed_over(self) -> None:
+        self.write("local_0.json", "x")
+        self.owner()
+        self.assertEqual(self.scan(), MODULE.OwnerScan((self.EARLY,)))
+
+    def test_a_record_that_does_not_parse_is_counted_and_passed_over(self) -> None:
+        self.write("local_0.json", f"{self.root.name} {{")
+        self.owner()
+        self.assertEqual(self.scan(), MODULE.OwnerScan((self.EARLY,), 1))
+
+    def test_a_head_naming_another_folder_is_passed_over(self) -> None:
+        # Each head's cwd is another folder: a link of another name to the
+        # worktree, or a folder of the worktree's name elsewhere. A record
+        # read whole past that would name the worktree (a later cwd wins).
+        temp = self.root.parent
+        for link in ("aa", "zz"):
+            (temp / link).symlink_to(self.root)
+        heads = (temp / "aa", temp / "zz", temp / "a" / self.root.name, temp / "z" / self.root.name)
+        for number, head in enumerate(heads):
+            session = f"local_{number}{self.EARLY[7:]}"
+            text = f'{{"cwd": {json.dumps(str(head))}, "sessionId": "{session}", "cwd": {json.dumps(str(self.root))}}}'
+            self.write(f"{session}.json", text)
+        self.assertEqual(self.scan(), MODULE.OwnerScan((), 0))
+
+
+class GitAndShellHelpersTest(unittest.TestCase):
+    PROBE = "rev-parse --path-format=absolute --show-toplevel --git-dir --git-common-dir"
+
+    def test_deny_exits_two(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as raised:
+                MODULE.deny("no")
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(stderr.getvalue(), "BLOCKED: no\n")
+
+    def test_run_git_result_reads_text(self) -> None:
+        result = MODULE.run_git_result(Path("."), "--version")
+        self.assertEqual(result.returncode, 0)
+        self.assertIsInstance(result.stdout, str)
+
+    def test_checkout_failure_reads_each_answer(self) -> None:
+        answered = (
+            "every git probe answered on re-run, so the earlier failure did not "
+            "reproduce; `git worktree list --porcelain` naming no worktree is the "
+            "remaining way this can happen"
+        )
+        for code, stdout, stderr, said in (
+            (0, "x", "", answered),
+            (0, " \n", "", f"`git {self.PROBE}` answered nothing"),
+            (1, "x", "", f"`git {self.PROBE}` exited 1 with no message"),
+            (-9, "x", "", f"`git {self.PROBE}` exited -9 with no message"),
+            (128, "", "first\nsecond\n", f"`git {self.PROBE}` failed: first"),
+        ):
+            with self.subTest(code=code, stdout=stdout):
+                done = subprocess.CompletedProcess(["git"], code, stdout, stderr)
+                with mock.patch.object(MODULE, "run_git_result", return_value=done):
+                    self.assertEqual(MODULE.checkout_failure(Path(".")), said)
+
+    def test_keyword_only_arguments(self) -> None:
+        with self.assertRaises(TypeError):
+            MODULE.ShellWord("x", (False,), True)
+        with self.assertRaises(TypeError):
+            MODULE.redirection_end(">&1", 1, True)
+
+    def test_shell_suffixed_keeps_quoting(self) -> None:
+        word = MODULE.shell_suffixed(MODULE.ShellWord("ab", (False, True)), "-x")
+        self.assertIsInstance(word, MODULE.ShellWord)
+        self.assertEqual((word, word.protected), ("ab-x", (False, True, True, True)))
+        plain = MODULE.shell_suffixed("ab", "-x")
+        self.assertEqual((type(plain), plain), (str, "ab-x"))
+
+    def test_redirection_end(self) -> None:
+        long = "x" * 300
+        for command, start, duplicate, end in (
+            (">&1", 1, True, 3),
+            (">&12 x", 1, True, 4),
+            (">&-", 1, True, 3),
+            (">&1x", 1, True, None),
+            (">&x", 1, True, None),
+            (long + ">&2", 301, True, 303),
+            (">/dev/null", 1, False, 10),
+            (">  \t/dev/null;", 1, False, 13),
+            (">>/dev/null", 1, False, 11),
+            (">| /dev/null", 1, False, 12),
+            (">/dev/nullx", 1, False, None),
+            (">/dev/nul", 1, False, None),
+            (long + "> /dev/null", 301, False, 311),
+        ):
+            with self.subTest(command=command[-16:], start=start):
+                self.assertEqual(MODULE.redirection_end(command, start, duplicate=duplicate), end)
+
+    def test_substitution_end_refuses_what_it_cannot_place(self) -> None:
+        for body, end in (
+            ("a)", 1),
+            ("# x)", None),
+            ("case x in a) ;; esac)", None),
+            ("abc", None),
+            ("a\\", None),
+            ("a" * 300 + "\\", None),
+        ):
+            with self.subTest(body=body[:16]):
+                self.assertEqual(MODULE.substitution_end(body, 0), end)
+
+
+class CompilesCleanly(unittest.TestCase):
+    """Each test first compiles boundary.py with warnings as errors. `is`
+    against a literal (`character is "("`) compiles only with a SyntaxWarning:
+    it tests identity where equality was meant."""
+
+    def setUp(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            compile(MODULE_PATH.read_text(encoding="utf-8"), str(MODULE_PATH), "exec")
+
+
+class SubstitutionEndTest(CompilesCleanly):
+    def test_where_a_substitution_closes(self) -> None:
+        for body, end in (
+            # Single quotes hide every character but the closing quote.
+            ("'a)b')", 5),
+            ("' )')", 4),
+            ("'ab')", 4),
+            ("'')", 2),
+            ("'a'#)", 4),
+            # A backslash takes the next character, and a word goes on.
+            ("\\))", 2),
+            ("\\a#)", 3),
+            # Double quotes.
+            ('"a)")', 4),
+            ('" )")', 4),
+            # A nested substitution, four characters in; a word goes on past it.
+            ("abc$(b)#)", 8),
+            ("abc$(')')x)", 10),
+            ("$b)", 2),
+            ("$ )", 2),
+            ("$(`)", None),
+            # Parentheses.
+            ("(a))", 3),
+            ("(a)b)", 4),
+            ("a(b)#)", None),
+            (" (b)#)", None),
+            # A comment starts a word, after a blank too.
+            (" a)", 2),
+            # `<` alone is read; `<<` is a here document.
+            ("a<b)", 3),
+            (" <b)", 3),
+            ("<b)", 2),
+            ("< b)", 3),
+            ("a<<b)", None),
+            # `case` as a whole word only, four characters in.
+            ("    case x)", None),
+            ("    cases)", 9),
+            # `$'` and `$"` outside double quotes; inside them `$'` is plain.
+            ("$'a')", None),
+            ('"$\'")', 4),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(MODULE.substitution_end(body, 0), end)
+
+
+class OptionFreeTest(unittest.TestCase):
+    def test_only_object_and_ref_names(self) -> None:
+        for body, free in (
+            ("git rev-parse HEAD", True),
+            ("git merge-base HEAD main", True),
+            ("git rev-parse --verify HEAD", True),
+            ("git rev-parse --short=7 HEAD", True),
+            ("git rev-parse --short=123 HEAD", False),
+            ("git rev-parse", False),
+            ("echo rev-parse HEAD", False),
+            ("ls rev-parse HEAD", False),
+            ("git log HEAD", False),
+            ("git rev-parse $x", False),
+            ("git rev-parse --all", False),
+            ("git rev-parse --verify --all", False),
+            ("git rev-parse HEAD; git rev-parse HEAD", False),
+            ("git rev-parse 'HEAD", False),
+            ("", False),
+        ):
+            with self.subTest(body=body):
+                self.assertIs(MODULE.substitution_is_option_free(body), free)
+
+
+class TokenizeSubstitutionTest(CompilesCleanly):
+    def test_a_substitution_stands_in_for_its_word(self) -> None:
+        for command, text, protected in (
+            ("cat <(echo a)", "/dev/fd/63", (True,) * 10),
+            ("echo $(git rev-parse HEAD)", "0" * 40, (True,) * 40),
+            ("echo $(echo ab)", "$(echo ab)", (False,) * 10),
+            ('echo "$(echo ab)"', "$(echo ab)", (False,) + (True,) * 9),
+        ):
+            with self.subTest(command=command):
+                tokens = MODULE.tokenize_command(command)
+                assert tokens is not None
+                self.assertEqual(len(tokens), 2)
+                self.assertEqual(tokens[1], text)
+                self.assertEqual(tokens[1].protected, protected)
+
+    def test_the_scan_resumes_past_the_substitution(self) -> None:
+        self.assertEqual(MODULE.tokenize_command("echo $(echo ab) x"), ["echo", "$(echo ab)", "x"])
+
+    def test_backslashes(self) -> None:
+        for command, text, protected in (
+            ("echo \\$x", "$x", (True, False)),
+            ('echo "a\\b"', "a\\b", (True, True, True)),
+            ("echo a\\\tb", "a\tb", (False, True, False)),
+            ("echo a\\\nb", "ab", (False, False)),
+        ):
+            with self.subTest(command=command):
+                tokens = MODULE.tokenize_command(command)
+                assert tokens is not None
+                self.assertEqual(tokens[1:], [text])
+                self.assertEqual(tokens[1].protected, protected)
+
+    def test_line_continuations_join_a_dollar_to_what_follows(self) -> None:
+        for command in ("echo $\\\n(pwd)", "echo $\\\n\\\n(pwd)", "echo $\\\n'a'", 'echo $\\\n\\\n"a"'):
+            with self.subTest(command=command):
+                self.assertIsNone(MODULE.tokenize_command(command))
+        self.assertEqual(MODULE.tokenize_command("echo $\\\n\\\nx"), ["echo", "$x"])
+
+    def test_substitutions_nest_eight_deep(self) -> None:
+        command = "echo a"
+        for _ in range(8):
+            command = f"echo $({command})"
+        self.assertIsNotNone(MODULE.tokenize_command(command))
+        self.assertIsNone(MODULE.tokenize_command(f"echo $({command})"))
+        self.assertIsNone(MODULE.tokenize_command(command, 1))
+
+
+class TokenizeTailTest(CompilesCleanly):
+    def assert_tokens(self, cases: tuple[tuple[str, list[str] | None], ...]) -> None:
+        for command, tokens in cases:
+            with self.subTest(command=command):
+                self.assertEqual(MODULE.tokenize_command(command), tokens)
+
+    def test_a_dollar_and_what_follows_it(self) -> None:
+        self.assert_tokens((
+            # A continuation joins only a dollar to `(`.
+            ("echo !\\\n(x)", ["echo", "!", "(", "x", ")"]),
+            ("echo a\\\n(x)", ["echo", "a", "(", "x", ")"]),
+            ("echo $\\\n!", ["echo", "$!"]),
+            # `(` after anything but a dollar is an operator.
+            ("echo (pwd)", ["echo", "(", "pwd", ")"]),
+            ("echo $ x", ["echo", "$", "x"]),
+            # `$((` is arithmetic, `$( (` is not, four characters in.
+            ("echo $((pwd))", None),
+            ("echo  $((pwd))", None),
+            ("echo $( pwd)", ["echo", "$( pwd)"]),
+        ))
+
+    def test_double_quotes_protect_all_but_a_dollar(self) -> None:
+        for command, protected in (('echo "a b"', (True, True, True)), ('echo "a$b"', (True, False, True))):
+            with self.subTest(command=command):
+                tokens = MODULE.tokenize_command(command)
+                assert tokens is not None
+                self.assertEqual(tokens[1].protected, protected)
+
+    def test_comments_and_output_redirections(self) -> None:
+        self.assert_tokens((
+            ("echo a #x\nls", ["echo", "a", ";", "ls"]),
+            ("echo #x", ["echo"]),
+            ("echo !x", ["echo", "!x"]),
+            ("echo a%>/dev/null", ["echo", "a%"]),
+            ("echo a &?/dev/null", ["echo", "a", "&", "?/dev/null"]),
+            ("echo 2&>/dev/null", ["echo", "2"]),
+            ("echo 2>/dev/null", ["echo"]),
+        ))
+
+    def test_process_substitution_and_input_redirections(self) -> None:
+        self.assert_tokens((
+            ("echo =(pwd)", ["echo", "=", "(", "pwd", ")"]),
+            ("echo a;(pwd)", ["echo", "a", ";", "(", "pwd", ")"]),
+            ("cat <(echo a) b", ["cat", "/dev/fd/63", "b"]),
+            ("cat < < a", None),
+            ("cat < >/dev/null", None),
+            ("cat < ;", None),
+            ("cat <a<b", ["cat"]),
+            ("cat 2<a", ["cat"]),
+            ("cat 2< a", ["cat"]),
+            ("cat <<<'a b'", ["cat"]),
+            ("cat <'a b' c", ["cat", "c"]),
+            ("cat <&3 x", ["cat", "x"]),
+            ("cat <&- x", ["cat", "x"]),
+            ("cat <&3x", None),
+            ("cat <&", None),
+        ))
+
+    def test_operators(self) -> None:
+        self.assert_tokens((("echo a&&b", ["echo", "a", "&&", "b"]), ("a\nb", ["a", ";", "b"])))
+        tokens = MODULE.tokenize_command("a&&b")
+        assert tokens is not None
+        self.assertTrue(tokens[1].operator)
+        self.assertEqual(tokens[1].protected, (False, False))
+
+    def test_split_commands_nests_eight_deep(self) -> None:
+        command = "echo a"
+        for _ in range(8):
+            command = f"echo $({command})"
+        self.assertIsNotNone(MODULE.split_commands(command))
+        self.assertIsNone(MODULE.split_commands(f"echo $({command})"))
+
+
+class EffectiveSegmentTest(CompilesCleanly):
+    def test_wrappers_are_read_off(self) -> None:
+        for words, segment in (
+            (["a/", "x"], (["a/", "x"], False, False)),
+            (["then", "env", "ls"], (["ls"], True, False)),
+            (["!", "ls"], (["ls"], True, False)),
+            (["!", "env", "ls"], (["ls"], True, False)),
+            (["A=1", "ls"], (["ls"], True, False)),
+            (["PATH=x", "ls"], (["ls"], True, True)),
+            (["time", "ls"], (["ls"], True, False)),
+            (["command"], ([], True, False)),
+            (["command", "-v", "ls"], (["true"], False, False)),
+            (["command", "-V"], (["true"], False, False)),
+            (["command", "-p", "ls"], (["ls"], True, True)),
+            (["command", "--", "ls"], (["ls"], True, False)),
+            (["command", "-", "x"], (["-", "x"], True, False)),
+            (["command", "ls", "-p"], (["ls", "-p"], True, False)),
+            (["command", "env", "ls"], (["ls"], True, False)),
+            (["env", "-u"], None),
+            (["env", "-u", "PATH", "ls"], (["ls"], True, True)),
+            (["env", "-u", "HOME", "ls"], (["ls"], True, False)),
+            (["env", "-u", "ZZZ", "ls"], (["ls"], True, False)),
+            (["env", "-i", "-u", "PATH"], ([], True, True)),
+            (["env", "-i", "ls"], (["ls"], True, True)),
+            (["env", "--ignore-environment", "ls"], (["ls"], True, True)),
+            (["env", "--", "ls"], (["ls"], True, False)),
+            (["env", "-", "ls"], None),
+            (["env", "-x"], None),
+            (["env", "-C", "x"], None),
+            (["env", "--chdir=x"], None),
+            (["env", "-S", "x"], None),
+            (["env", "--split-string=x"], None),
+            (["env", "--unset=PATH", "ls"], (["ls"], True, True)),
+            (["env", "--unset=PATH=x", "ls"], (["ls"], True, False)),
+            (["env", "--unset=HOME", "ls"], (["ls"], True, False)),
+            (["env", "--unset=ZZZ", "ls"], (["ls"], True, False)),
+            (["env", "A=1", "ls"], (["ls"], True, False)),
+            (["env", "PATH=x", "ls"], (["ls"], True, True)),
+            (["env", "ls", "-l"], (["ls", "-l"], True, False)),
+            (["env", "nice", "ls"], (["ls"], True, False)),
+            (["exec", "-a"], None),
+            (["exec", "-a", "x", "ls"], (["ls"], True, False)),
+            (["exec", "-c", "ls"], (["ls"], True, True)),
+            (["exec", "-l", "ls"], (["ls"], True, False)),
+            (["exec", "--", "ls"], (["ls"], True, False)),
+            (["exec", "-x"], None),
+            (["exec", "ls", "-l"], (["ls", "-l"], True, False)),
+            (["exec", "env", "ls"], (["ls"], True, False)),
+            # Each option is read on to the next one.
+            (["env", "-u", "HOME", "-i", "ls"], (["ls"], True, True)),
+            (["env", "--", "-i", "ls"], (["ls"], True, True)),
+            (["env", "--unset=HOME", "-i", "ls"], (["ls"], True, True)),
+            (["env", "A=1", "-i", "ls"], (["ls"], True, True)),
+            (["env", "-i", "-u", "HOME", "ls"], (["ls"], True, True)),
+            (["exec", "-a", "x", "-c", "ls"], (["ls"], True, True)),
+            (["exec", "-l", "-c", "ls"], (["ls"], True, True)),
+            (["command", "--", "-p", "ls"], (["ls"], True, True)),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.effective_segment(words), segment)
+
+
+class EffectiveSegmentWrappersTest(CompilesCleanly):
+    def test_time_nice_and_builtin(self) -> None:
+        for words, segment in (
+            (["time", "-p", "-x", "ls"], None),
+            (["time", "ls", "-l"], (["ls", "-l"], True, False)),
+            (["time", "env", "ls"], (["ls"], True, False)),
+            (["time", "--", "ls"], (["ls"], True, False)),
+            (["nice", "ls"], (["ls"], True, False)),
+            (["nice", "-n", "5", "ls"], (["ls"], True, False)),
+            (["nice", "-n"], None),
+            (["nice", "-n", "x", "ls"], None),
+            (["nice", "--adjustment", "-3", "ls"], (["ls"], True, False)),
+            (["nice", "--adjustment=5", "ls"], (["ls"], True, False)),
+            (["nice", "--adjustment=x"], None),
+            (["nice", "-5", "ls"], (["ls"], True, False)),
+            (["nice", "--", "-x"], (["-x"], True, False)),
+            (["nice", "-", "ls"], None),
+            (["nice", "+5"], None),
+            (["nice", "-n", "5", "-3", "ls"], (["ls"], True, False)),
+            (["nice", "--adjustment=5", "-3", "ls"], (["ls"], True, False)),
+            (["nice", "-5", "-3", "ls"], (["ls"], True, False)),
+            (["nice", "ls", "-l"], (["ls", "-l"], True, False)),
+            (["nice", "env", "ls"], (["ls"], True, False)),
+            (["builtin"], ([], True, False)),
+            (["builtin", "--", "ls"], (["ls"], True, False)),
+            (["builtin", "ls"], (["ls"], True, False)),
+            (["builtin", "-", "ls"], (["-", "ls"], True, False)),
+            (["noglob", "ls"], (["ls"], True, False)),
+            (["builtin", "env", "ls"], (["ls"], True, False)),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.effective_segment(words), segment)
+
+
+class GitReadersTest(CompilesCleanly):
+    def test_a_nested_git_c(self) -> None:
+        for words, nested in (
+            (["x", "git", "-C"], True),
+            (["x", "/usr/bin/git", "y", "-C", "d"], True),
+            (["git", "-C", "x"], False),
+            (["x", "git"], False),
+            (["x", "-C", "git"], False),
+            (["x", "ls", "-C"], False),
+            (["x", "a", "-C"], False),
+            (["x", "git", "-A"], False),
+            (["x", "git", "y", "-D"], False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(MODULE.contains_nested_git_c(words), nested)
+
+    def test_git_reads(self) -> None:
+        for words, read_only in (
+            (["git", "-c", "a=b", "log"], False),
+            (["git", "--config-env=a=B", "log"], False),
+            (["git"], True),
+            (["git", "stash", "show"], True),
+            (["git", "stash", "list"], True),
+            (["git", "-C", "x", "stash", "show", "--output=f"], False),
+            (["git", "stash", "show", "--bogus"], False),
+            (["git", "zzz", "show"], False),
+            (["git", "zzz", "list"], False),
+            (["git", "aaa", "list"], False),
+            (["git", "worktree", "list"], True),
+            (["git", "worktree", "prune"], False),
+            (["git", "worktree"], False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(MODULE.git_is_read_only(words), read_only)
+
+    def test_global_options(self) -> None:
+        for words, command_index, inert in (
+            (["git", "log"], 1, True),
+            (["git", "-C", "d", "--no-pager", "log"], 4, True),
+            (["git", "-C"], 2, True),
+            (["git", "-P", "log"], 2, False),
+            (["git", "--bogus", "log"], 2, False),
+            (["git", "--no-pager", "--bogus", "log"], 3, False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(MODULE.git_globals_are_inert(words, command_index), inert)
+
+    def test_config_reads(self) -> None:
+        for args, read in (
+            ([], False),
+            (["key"], True),
+            (["key", "value"], False),
+            (["get", "a"], True),
+            (["get", "--unset"], False),
+            (["list"], True),
+            (["set", "a", "b"], False),
+            (["--get", "a"], True),
+            (["--global", "a"], True),
+            (["--global", "--list"], True),
+            (["--file", "f", "--list"], True),
+            (["--file", "f", "a"], True),
+            (["--file"], False),
+            (["--file", "-x"], False),
+            (["--file=f", "--list"], True),
+            (["--foo=bar", "key"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.git_config_is_read(args), read)
+
+    def test_listed_options(self) -> None:
+        table = ("ni", "Ce", frozenset({"--flag"}), frozenset({"--val"}), frozenset({"--opt"}))
+        for args, listed in (
+            ([], True),
+            (["-", "--bogus"], False),
+            (["--", "--bogus"], True),
+            (["--flag", "--bogus"], False),
+            (["--flag=x"], False),
+            (["--opt"], True),
+            (["--opt=x", "--bogus"], False),
+            (["--val"], False),
+            (["--val", "--bogus"], True),
+            (["--val", "v", "--bogus"], False),
+            (["--val=v"], True),
+            (["--val=v", "--bogus"], False),
+            (["--bogus"], False),
+            (["pattern", "--bogus"], False),
+            (["-3", "--bogus"], False),
+            (["-n"], True),
+            (["-x"], False),
+            (["-C"], False),
+            (["-C", "v"], True),
+            (["-C", "--bogus"], True),
+            (["-C5", "--bogus"], False),
+            (["-Cn", "--bogus"], False),
+            (["-nC"], False),
+            (["-nC", "--bogus"], True),
+            (["-nC", "v", "--bogus"], False),
+            (["-nCx", "--bogus"], False),
+            (["-niC", "--bogus"], True),
+            (["-niCx", "--bogus"], False),
+            (["-in", "--bogus"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.git_options_are_listed(args, *table), listed)
+        self.assertIs(MODULE.git_options_are_listed(["-3"], "n", "e", frozenset(), frozenset(), frozenset()), False)
+
+    def test_inspection_outputs(self) -> None:
+        for words, command_index, outputs in (
+            (["git", "log", "-"], 1, None),
+            (["git", "log", "--", "--output=x"], 1, []),
+            (["git", "log", "--output=a", "--output", "b"], 1, ["a", "b"]),
+            (["git", "log", "--output"], 1, None),
+            (["git", "log", "--output="], 1, None),
+            (["git", "log", "--output", "-x"], 1, None),
+            (["git", "log", "--author", "x", "--oneline"], 1, []),
+            (["git", "log", "--author"], 1, None),
+            (["git", "log", "--author", "-x"], 1, None),
+            (["git", "log", "-n", "5"], 1, []),
+            (["git", "log", "--decorate=short"], 1, []),
+            (["git", "log", "--format=a=b"], 1, []),
+            (["git", "log", "--bogus=x"], 1, None),
+            (["git", "log", "-Sfoo"], 1, []),
+            (["git", "log", "-Gx"], 1, []),
+            (["git", "log", "-S", "foo"], 1, []),
+            (["git", "ls-files", "-Sfoo"], 1, None),
+            (["git", "log", "-p", "x"], 1, []),
+            (["git", "-C", "d", "log", "--output", "o"], 3, ["o"]),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.git_inspection_outputs(words, command_index), outputs)
+
+    def test_output_options(self) -> None:
+        for words, command_index, outputs in (
+            (["git", "x", "-", "--output=f"], 1, ["f"]),
+            (["git", "x", "--", "--output=f"], 1, []),
+            (["git", "x", "--output"], 1, None),
+            (["git", "x", "--output", "f"], 1, ["f"]),
+            (["git", "x", "--output", "-x"], 1, None),
+            (["git", "x", "--output=", "y"], 1, None),
+            (["git", "x", "--outp=f"], 1, None),
+            (["git", "x", "--o"], 1, None),
+            (["git", "x", "--other", "-o"], 1, []),
+            (["git", "-C", "d", "x", "--output", "f"], 3, ["f"]),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.git_output_options(words, command_index), outputs)
+
+    def test_destinations_by_verb(self) -> None:
+        for words, destinations in (
+            (["git", "add", "-o", "x"], []),
+            (["git", "commit", "--file=x"], []),
+            (["git", "archive", "-o", "x", "HEAD"], ["x"]),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.git_destination_operands(words, 1), destinations)
+
+
+class GitFileWritersTest(CompilesCleanly):
+    def test_long_option_names(self) -> None:
+        for name, options, option in (
+            ("--x", {"--x"}, "--x"),
+            ("--", {"--x"}, None),
+            ("-", {"--x"}, None),
+            ("--q", {"--x"}, None),
+            ("--a", {"--ab", "--ac"}, None),
+            ("--abc", {"--abcd", "--x"}, "--abcd"),
+        ):
+            with self.subTest(name=name, options=options):
+                self.assertEqual(MODULE.git_long_option(name, frozenset(options)), option)
+        for word, prefix in (
+            ("--", False), ("-", False), ("--e", True), ("--exec=x", True), ("--x", False), ("e", False),
+        ):
+            with self.subTest(word=word):
+                self.assertIs(MODULE.git_long_prefix(word, "--exec"), prefix)
+        for word, option in (("-", False), ("--", True), ("-x", True), ("x", False), ("", False)):
+            with self.subTest(word=word):
+                self.assertIs(MODULE.shell_option_word(word), option)
+
+    def test_merge_file(self) -> None:
+        for args, outputs in (
+            (["a", "b", "c"], ["a"]),
+            (["-p", "a", "b", "c"], []),
+            (["--stdout", "a", "b", "c"], []),
+            (["--object-id", "a", "b", "c"], []),
+            (["-q", "a", "b", "c"], ["a"]),
+            (["-z", "a", "b", "c"], None),
+            (["-D", "x", "a", "b", "c"], None),
+            (["-L", "x", "a", "b", "c"], ["a"]),
+            (["-Lx", "a", "b", "c"], ["a"]),
+            (["-L"], None),
+            (["-qL", "x", "a", "b", "c"], ["a"]),
+            (["-pL"], None),
+            (["-", "b", "c"], ["-"]),
+            (["--", "-a", "b", "c"], ["-a"]),
+            (["a", "b", "c", "d"], None),
+            (["a", "b"], None),
+            (["--marker-size", "7", "a", "b", "c"], ["a"]),
+            (["--marker-size=7", "a", "b", "c"], ["a"]),
+            (["--marker-size"], None),
+            (["--quiet=x", "a", "b", "c"], None),
+            (["--bogus", "a", "b", "c"], None),
+            (["--diff3", "a", "b", "c"], ["a"]),
+            (["--o", "a", "b", "c"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_merge_file_outputs(args), outputs)
+
+    def test_fast_import_and_credential_store(self) -> None:
+        for args, outputs in (
+            (["--export-marks="], None),
+            (["--export-marks=m"], ["m"]),
+            (["--export-marks"], None),
+            (["--export-marks=-x"], None),
+            (["--relative-marks"], None),
+            (["--export-pack-edges=e"], ["e"]),
+            (["--quiet"], []),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_fast_import_outputs(args), outputs)
+        for args, files in (
+            (["--file", "f", "store"], ["f"]),
+            (["--f=f", "store"], ["f"]),
+            (["--fi", "f"], ["f"]),
+            (["--f", "a", "--file=b"], ["a", "b"]),
+            (["--file"], None),
+            (["--file="], None),
+            (["--file", "-x"], None),
+            (["store"], None),
+            (["erase"], None),
+            (["get"], []),
+            (["--fx", "store"], None),
+            (["-f", "x", "store"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_credential_store_outputs(args), files)
+
+    def test_programs_git_runs(self) -> None:
+        for verb, args, runs in (
+            ("grep", ["-iO"], True),
+            ("grep", ["-i"], False),
+            ("grep", ["--O"], False),
+            ("grep", ["xO"], False),
+            ("log", ["-iO"], False),
+            ("zzz", ["-O"], False),
+            ("aaa", ["-O"], False),
+            ("log", ["xO"], False),
+            ("log", ["--O"], False),
+            ("push", ["--e=x"], True),
+            ("apply", ["--uns"], True),
+            ("apply", ["--un"], False),
+        ):
+            with self.subTest(verb=verb, args=args):
+                self.assertIs(MODULE.git_runs_program(verb, args), runs)
+
+    def test_operand_writers(self) -> None:
+        for args, outputs in (
+            (["a"], []),
+            (["--in-place", "a", "--", "-b", "--"], ["a", "-b", "--"]),
+            (["--in-place", "-"], ["-"]),
+            (["--in-place", "-x", "y"], ["y"]),
+            (["--in", "t"], ["t"]),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_trailer_outputs(args), outputs)
+        self.assertEqual(MODULE.git_mailinfo_outputs(["msg", "patch"]), ["msg", "patch"])
+        self.assertEqual(MODULE.git_mailinfo_outputs(["-k", "msg", "--", "-p"]), ["msg", "-p"])
+        for args, outputs in (
+            (["--object-dir", "d"], ["d"]),
+            (["--obj=d"], ["d"]),
+            (["--object-dir"], None),
+            (["--object-dir="], None),
+            (["--object-dir", "-x"], None),
+            (["write", "--object-dir", "a", "--object-dir=b"], ["a", "b"]),
+            (["write"], []),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_object_dir_outputs(args), outputs)
+        for args, outputs in (
+            (["-oout", "m"], ["out"]),
+            (["-o"], None),
+            (["-b", "-oout"], ["out"]),
+            (["-x"], None),
+            (["m", "-x"], []),
+            (["--", "-x"], []),
+            (["-", "-x"], []),
+            (["-+"], None),
+            (["-d3", "-ofoo"], ["foo"]),
+            (["--keep-cr"], []),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_mailsplit_outputs(args), outputs)
+
+    def test_top_relative_writers(self) -> None:
+        for verb, args, outputs in (
+            ("pack-objects", ["base"], ["base-pack"]),
+            ("pack-objects", ["--x", "b", "--", "-c"], ["b-pack", "-c-pack"]),
+            ("fast-export", ["--export-marks=m"], ["m"]),
+            ("fast-export", ["--export-marks", "m"], ["m"]),
+            ("fast-export", ["--export-m=m"], None),
+            ("fast-export", ["--export-marks"], None),
+            ("fast-export", ["--export-marks=-x"], None),
+            ("fast-export", ["--x", "a"], []),
+            ("read-tree", ["--i=o"], ["o"]),
+            ("read-tree", ["--index-output", "o", "x"], ["o"]),
+            ("read-tree", ["--", "--i=o"], ["o"]),
+            ("read-tree", ["--x"], []),
+            ("interpret-trailers", ["--in-place", "t"], ["t"]),
+            ("commit-graph", ["--object-dir=d"], ["d"]),
+        ):
+            with self.subTest(verb=verb, args=args):
+                self.assertEqual(MODULE.git_top_relative_outputs(verb, args), outputs)
+
+
+class GitConfigAndDestinationsTest(CompilesCleanly):
+    def test_index_pack(self) -> None:
+        for args, outputs in (
+            (["p.pack"], ["p.pack"]),
+            (["-o", "i.idx", "p.pack"], ["i.idx", "p.pack"]),
+            (["--progress-title", "t", "p"], ["p"]),
+            (["-o"], None),
+            (["-o", "-x"], None),
+            (["--progress-title", "-x"], None),
+            (["--stdin", "-v"], []),
+            (["--keep", "p"], ["p"]),
+            (["--threads=2", "p"], ["p"]),
+            (["--threads", "p"], None),
+            (["--bogus=1"], None),
+            (["a", "b"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_index_pack_outputs(args), outputs)
+
+    def test_inert_keys(self) -> None:
+        for key, inert in (
+            ("user.name", True),
+            ("USER.Name", True),
+            ("user", False),
+            ("user.", False),
+            ("advice", False),
+            ("advice.", False),
+            ("advice.detachedHead", True),
+            ("abc.x", False),
+            ("branch.main.remote", True),
+            ("branch.$x.remote", False),
+            ("branch..remote", False),
+            ("core.editor", False),
+            ("$x.name", False),
+        ):
+            with self.subTest(key=key):
+                self.assertIs(MODULE.git_config_key_is_inert(key), inert)
+
+    def test_config_writes(self) -> None:
+        for args, outputs in (
+            ([], None),
+            (["user.name"], []),
+            (["core.x"], []),
+            (["core.x", "v"], None),
+            (["user.name", "v"], []),
+            (["get", "user.name"], []),
+            (["get", "core.x", "y"], []),
+            (["--get", "core.x", "y"], []),
+            (["-l"], []),
+            (["--list"], []),
+            (["set", "user.name", "x"], []),
+            (["set", "core.x", "y"], None),
+            (["unset", "core.x"], []),
+            (["--unset", "core.x"], []),
+            (["remove-section", "core"], []),
+            (["--rename-section", "a", "b"], None),
+            (["--rename-section", "--unset", "a"], None),
+            (["-e"], None),
+            (["-e", "core.x"], None),
+            (["-ze", "core.x"], None),
+            (["edit"], None),
+            (["--add", "user.name", "x"], []),
+            (["--bool", "user.name", "x"], []),
+            (["--bool=x", "core.x"], None),
+            (["-", "v"], None),
+            (["--", "user.name", "x"], []),
+            (["user.name", "--", "x"], []),
+            (["--type", "bool", "core.x"], []),
+            (["--type=bool", "core.x"], []),
+            (["--default"], None),
+            (["-f", "f", "core.x", "v"], ["f"]),
+            (["--file", "f", "core.x", "v"], ["f"]),
+            (["--fil=f", "core.x", "v"], ["f"]),
+            (["--fi", "f", "core.x", "v"], None),
+            (["-ffile", "core.x", "v"], ["file"]),
+            (["-fabc", "core.x", "v"], ["abc"]),
+            (["-zzff", "core.x", "v"], ["f"]),
+            (["-f"], None),
+            (["--file"], None),
+            (["-f", "f", "--get", "x"], []),
+            (["-f", "f", "-e"], ["f"]),
+            (["-f", "x", "-a"], None),
+            (["-f", "f", "-t", "bool", "core.x", "v"], ["f"]),
+            (["-tbool", "core.x"], []),
+            (["-t", "bool", "core.x"], []),
+            (["-~", "core.x"], None),
+            (["-z", "--get", "x"], []),
+            (["--global", "--get", "x"], []),
+            (["--gl", "--get", "x"], []),
+            (["--g", "--get", "x"], None),
+            (["--sy", "--get", "x"], []),
+            (["--s", "--get", "x"], None),
+            (["--global", "user.name", "x"], None),
+            (["--system", "user.name", "x"], None),
+            (["-f", "", "core.x", "v"], None),
+            (["-f", "-x", "core.x", "v"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_config_file_outputs(args), outputs)
+
+    def test_config_push_urls(self) -> None:
+        for args, outputs, urls in (
+            (["remote.origin.url", "u"], [], [("remote.origin.url", "u")]),
+            (["remote.origin.url", "u", "v"], [], [("remote.origin.url", "u")]),
+            (["remote.origin.url"], [], []),
+            (["--add", "remote.origin.url"], None, []),
+            (["user.name", "x"], [], []),
+        ):
+            with self.subTest(args=args):
+                seen: list[tuple[str, str]] = []
+                self.assertEqual(MODULE.git_config_file_outputs(args, seen), outputs)
+                self.assertEqual(seen, urls)
+
+    def test_prefixes_and_dash_o(self) -> None:
+        for args, prefixes in (
+            (["--prefix", "p/"], ["p/"]),
+            (["--pre=p/"], ["p/"]),
+            (["--p", "x"], ["x"]),
+            (["--prefix"], None),
+            (["--", "--prefix=x"], ["x"]),
+            (["-a"], []),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_checkout_index_prefixes(args), prefixes)
+        patch = ("--output-directory", "--output")
+        for args, long_options, abbreviated, outputs in (
+            (["-o", "d"], (), "", ["d"]),
+            (["-od"], (), "", ["d"]),
+            (["-o"], (), "", None),
+            (["-o", "-x"], (), "", None),
+            (["x", "-o", "d"], (), "", ["d"]),
+            (["-ko", "d"], (), "", None),
+            (["--output-directory", "d"], patch, "", ["d"]),
+            (["--output=d"], patch, "", ["d"]),
+            (["--output-d=x"], patch, "", None),
+            (["--output-"], patch, "", None),
+            (["--outpu", "x"], patch, "", []),
+            (["-1", "--subject-prefix", "--", "-o", "d"], patch, "", ["d"]),
+            (["--o", "d"], ("--output-directory",), "--output-directory", ["d"]),
+            (["--", "--outp=d"], ("--output-directory",), "--output-directory", ["d"]),
+            (["--", "--outp=d"], ("--output-directory",), "", []),
+        ):
+            with self.subTest(args=args, abbreviated=abbreviated):
+                self.assertEqual(MODULE.git_dash_o_outputs(args, long_options, abbreviated=abbreviated), outputs)
+
+    def test_bundle(self) -> None:
+        for args, outputs in (
+            ([], []),
+            (["verify", "x"], []),
+            (["abc", "f"], []),
+            (["create", "f", "HEAD"], ["f"]),
+            (["create", "-q", "f"], ["f"]),
+            (["create", "--version", "3", "f"], ["f"]),
+            (["create", "--version=3", "f"], ["f"]),
+            (["create", "--bogus", "f"], None),
+            (["create"], None),
+            (["create", "--version"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_bundle_outputs(args), outputs)
+
+    def test_clone_and_init_destinations(self) -> None:
+        for args, outputs in (
+            (["repo"], []),
+            (["repo", "dir"], ["dir"]),
+            (["repo", "dir", "x"], None),
+            (["-q", "repo", "dir"], ["dir"]),
+            (["--", "repo", "dir"], ["dir"]),
+            (["repo", "--", "-dir"], ["-dir"]),
+            (["-", "dir"], ["dir"]),
+            (["--depth", "1", "repo", "d"], ["d"]),
+            (["--depth=1", "repo", "d"], ["d"]),
+            (["--depth"], None),
+            (["--depth", "-1"], None),
+            (["--depth="], None),
+            (["--separate-git-dir", "g", "repo", "d"], ["g", "d"]),
+            (["--shallow-since", "x", "repo", "d"], ["d"]),
+            (["--branch", "b", "r", "d"], ["d"]),
+            (["--bare=x", "r"], None),
+            (["--shared=x", "r", "d"], ["d"]),
+            (["--bogus", "r"], None),
+            (["-b", "main", "r", "d"], ["d"]),
+            (["-bmain", "r", "d"], ["d"]),
+            (["-b"], None),
+            (["-b", "-x"], None),
+            (["-qb", "main", "r", "d"], ["d"]),
+            (["-bx", "r", "d"], ["d"]),
+            (["-qbx", "r", "d"], ["d"]),
+            (["-z", "r"], None),
+            (["-qz"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_repository_destinations(args, MODULE.GIT_CLONE_OPTIONS, max_operands=2), outputs)
+        for args, outputs in (([], []), (["d"], ["d"]), (["d", "e"], None), (["-b", "main", "d"], ["d"])):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_repository_destinations(args, MODULE.GIT_INIT_OPTIONS, max_operands=1), outputs)
+        # The last of as many operands as can be, three here.
+        self.assertEqual(
+            MODULE.git_repository_destinations(["a", "b", "c"], MODULE.GIT_CLONE_OPTIONS, max_operands=3), ["c"]
+        )
+
+    def test_push_options(self) -> None:
+        self.assertEqual(MODULE.git_negatable("--a", "--b"), {"--a", "--b", "--no-a", "--no-b"})
+        long_flags = MODULE.GIT_PUSH_OPTIONS[2]
+        for name in ("--verify", "--ipv4", "--ipv6", "--thin", "--no-thin"):
+            with self.subTest(name=name):
+                self.assertIn(name, long_flags)
+        for args, read in (
+            (["origin", "main"], (["origin", "main"], [])),
+            (["--", "-x"], (["-x"], [])),
+            (["-"], (["-"], [])),
+            (["--repo", "r"], ([], [("--repo", "r")])),
+            (["--repo=r"], ([], [("--repo", "r")])),
+            (["--repo"], None),
+            (["--no-repo"], ([], [("--repo", "")])),
+            (["--no-thin"], ([], [])),
+            (["--force"], ([], [])),
+            (["--force=x"], None),
+            (["--force-with-lease=x"], ([], [])),
+            (["--bogus"], None),
+            (["-o", "x"], ([], [("-o", "x")])),
+            (["-ox"], ([], [("-o", "x")])),
+            (["-fox"], ([], [("-o", "x")])),
+            (["-fo", "x"], ([], [("-o", "x")])),
+            (["-o"], None),
+            (["-z"], None),
+            (["-f", "origin"], (["origin"], [])),
+            (["origin", "-f", "main"], (["origin", "main"], [])),
+            (["-ox", "--bogus"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.git_transport_operands(args, MODULE.GIT_PUSH_OPTIONS), read)
+
+
+class GitPushPlacesTest(CompilesCleanly):
+    def test_url_local_paths(self) -> None:
+        for url, path in (
+            ("", None),
+            ("x::y", None),
+            ("https://github.com/o/r", ""),
+            ("https://github.com", ""),
+            ("https://github.com?x/y", ""),
+            ("https://evil.com/r", None),
+            ("https://github.com.evil/x", None),
+            ("https://localhost#x/r", None),
+            ("file:///a/b", "/a/b"),
+            ("file://h/a", "/a"),
+            ("file://x", None),
+            ("file:///a%20", None),
+            ("FILE://x", None),
+            ("/a:b", "/a:b"),
+            ("a/b:c", "a/b:c"),
+            (":x", None),
+            ("github.com:o/r", ""),
+            ("git@github.com:o/r", ""),
+            ("evil:o/r", None),
+            ("~/r", None),
+            ("r", "r"),
+            ("../r", "../r"),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(MODULE.git_url_local_path(url), path)
+        ipv6 = ("2001:db8::1",)
+        for url, path in (
+            ("[2001:db8::1]:r", ""),
+            ("user@[2001:db8::1]:r", ""),
+            ("[2001:db8::1", ""),
+            ("a]b@[2001:db8::1]:r", None),
+            ("2001:db8::1:r", None),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(MODULE.git_url_local_path(url, ipv6), path)
+        self.assertIsNone(MODULE.git_url_local_path("https://localhost/r", ("localhost",)))
+
+    def test_url_hosts(self) -> None:
+        for authority, host in (
+            ("[::1]", "::1"),
+            ("[::1]:22", "::1"),
+            ("user@Host.:22", "host"),
+            ("a:b:c", "a:b:c"),
+            ("a:b:c:d", "a:b:c:d"),
+            ("h:22", "h"),
+            ("h", "h"),
+            ("%6c", None),
+            ("", None),
+        ):
+            with self.subTest(authority=authority):
+                self.assertEqual(MODULE.git_url_host(authority), host)
+        self.assertIs(MODULE.git_host_is_listed("github.com", ["GitHub.com."]), True)
+        self.assertIs(MODULE.git_host_is_listed("localhost", ["localhost"]), False)
+        self.assertIs(MODULE.git_host_is_listed("%", ["%"]), False)
+
+    def test_this_machine(self) -> None:
+        for hostname, authority, local in (
+            ("Box.local.", "localhost", True),
+            ("Box.local.", "x.localhost", True),
+            ("Box.local.", "m.example", False),
+            ("Box.local.", "box", True),
+            ("Box.local.", "box.local", True),
+            ("box", "box.local", True),
+            ("box", "box", True),
+            ("Box.local.", "other", False),
+            ("Box.local.", "127.1", True),
+            ("Box.local.", "0x7f.0.0.1", True),
+            ("Box.local.", "2130706433", True),
+            ("Box.local.", "[::1]", True),
+            ("Box.local.", "::ffff:127.0.0.1", True),
+            ("Box.local.", "0.0.0.0", True),
+            ("Box.local.", "8.8.8.8", False),
+            ("Box.local.", "[2001:db8::1]", False),
+            ("Box.local.", "%6c", True),
+            ("Box.local.", "example.com", False),
+        ):
+            with self.subTest(hostname=hostname, authority=authority):
+                with mock.patch.object(MODULE.socket, "gethostname", return_value=hostname):
+                    self.assertIs(MODULE.git_host_is_this_machine(authority), local)
+
+    def test_push_config(self) -> None:
+        def answer(returncode: int, stdout: str) -> object:
+            return mock.patch.object(
+                MODULE.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=""),
+            )
+
+        for error in (OSError("no git"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+            with self.subTest(error=type(error).__name__):
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=error):
+                    self.assertIsNone(MODULE.git_push_config(Path(".")))
+        for returncode, stdout in (
+            (0, ""), (2, ""), (1, "x\0"), (-1, "remote.o.url\nu\0"), (2, "remote.o.url\nu\0"), (0, "noline\0"),
+        ):
+            with self.subTest(returncode=returncode, stdout=stdout):
+                with answer(returncode, stdout):
+                    self.assertIsNone(MODULE.git_push_config(Path(".")))
+        with answer(1, ""):
+            self.assertEqual(MODULE.git_push_config(Path(".")), ({}, [], []))
+        entries = (
+            "remote.origin.url\nu", "remote.pushdefault\nd", "url.base.insteadof\np",
+            "branch.main.remote\no", "zzz.a.b\nz", "url.x\nv",
+        )
+        with answer(0, "".join(entry + "\0" for entry in entries)):
+            self.assertEqual(
+                MODULE.git_push_config(Path(".")),
+                ({"origin": ["u"]}, [("base", "p"), ("", "v")], ["d", "o", "z"]),
+            )
+
+    def test_legacy_remotes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            primary = Path(folder)
+            (primary / ".git").mkdir()
+            self.assertIs(MODULE.git_legacy_remotes(primary), False)
+            (primary / ".git" / "remotes").mkdir()
+            self.assertIs(MODULE.git_legacy_remotes(primary), False)
+            (primary / ".git" / "branches").mkdir()
+            (primary / ".git" / "branches" / "origin").write_text("u\n", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+            (primary / ".git" / "branches" / "origin").unlink()
+            (primary / ".git" / "remotes" / "origin").write_text("URL: u\n", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+        with tempfile.TemporaryDirectory() as folder:
+            primary = Path(folder)
+            (primary / ".git").mkdir()
+            (primary / ".git" / "remotes").write_text("", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+        with tempfile.TemporaryDirectory() as folder:
+            primary = Path(folder)
+            (primary / ".git" / "branches").mkdir(parents=True)
+            (primary / ".git" / "branches" / "origin").write_text("u\n", encoding="utf-8")
+            self.assertIs(MODULE.git_legacy_remotes(primary), True)
+
+    def test_remote_url_writes(self) -> None:
+        none: tuple[list[str], list[str], list[str]] = ([], [], [])
+        for verb, args, writes in (
+            ("config", ["remote.o.url", "u"], (["u"], [], [])),
+            ("config", ["branch.main.remote", "o"], ([], ["o"], [])),
+            ("config", ["--bogus"], None),
+            ("add", ["remote.o.url", "u"], none),
+            ("fetch", ["origin"], none),
+            ("fetch", ["--set-upstream", "o"], ([], ["o"], [])),
+            ("fetch", ["--set", "o"], ([], ["o"], [])),
+            ("fetch", ["--se", "o"], none),
+            ("fetch", ["--set-upstream", "-v", "o"], None),
+            ("fetch", ["--set-upstream"], none),
+            ("zzz", ["add", "o", "u"], none),
+            ("abc", ["add", "o", "u"], none),
+            ("remote", [], none),
+            ("remote", ["-v"], none),
+            ("remote", ["-v", "add", "o", "u"], (["u"], [], [])),
+            ("remote", ["--verbose", "-v", "add", "o", "u"], (["u"], [], [])),
+            ("remote", ["-x", "add"], None),
+            ("remote", ["rename", "o", "n"], ([], [], ["o"])),
+            ("remote", ["rename", "--progress", "o", "n"], ([], [], ["o"])),
+            ("remote", ["rename", "-x", "o"], None),
+            ("remote", ["show", "o"], none),
+            ("remote", ["add", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "o"], none),
+            ("remote", ["add", "o", "u", "x"], (["u"], [], [])),
+            ("remote", ["add", "-f", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "--mirror=fetch", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "-t", "main", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "--track=main", "o", "u"], (["u"], [], [])),
+            ("remote", ["add", "-t=main", "o", "u"], None),
+            ("remote", ["add", "--", "-o", "u"], (["u"], [], [])),
+            ("remote", ["add", "-", "o", "u"], None),
+            ("remote", ["add", "--push", "o", "u"], None),
+            ("remote", ["add", "--delete", "o"], None),
+            ("remote", ["set-url", "o", "u"], (["u"], [], [])),
+            ("remote", ["set-url", "--push", "o", "u"], (["u"], [], [])),
+            ("remote", ["set-url", "--delete", "o", "u"], none),
+            ("remote", ["set-url", "-f", "o", "u"], None),
+            ("remote", ["set-url", "--push=x", "o", "u"], None),
+        ):
+            with self.subTest(verb=verb, args=args):
+                self.assertEqual(MODULE.git_remote_url_writes(verb, args), writes)
+
+
+class GitCommandsAndPushesTest(CompilesCleanly):
+    def test_push_destinations(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repository = Path(folder) / "repo"
+            repository.mkdir()
+            git(repository, "init", "-q")
+            empty = MODULE.GitPushConfig({}, [], [])
+            origin = MODULE.GitPushConfig({"origin": ["."]}, [], [])
+            for verb, args, config, destinations in (
+                ("push", ["."], empty, []),
+                ("push", ["../x"], empty, None),
+                ("push", ["https://github.com/o/r"], empty, []),
+                ("push", ["$x"], empty, None),
+                ("push", [], empty, None),
+                ("push", ["--repo", "."], empty, []),
+                ("push", ["--push-option", "."], empty, None),
+                ("push", ["-o", "."], empty, None),
+                ("push", ["--recurse-submodules=check", "."], empty, []),
+                ("push", ["--recurse-submodules=on-demand", "."], empty, None),
+                ("push", ["--bogus"], empty, None),
+                ("push", [], origin, []),
+                ("push", ["origin"], origin, []),
+                ("push", ["other"], origin, None),
+                ("send-pack", ["."], empty, []),
+                ("send-pack", [], empty, []),
+                ("send-pack", ["-u", "."], empty, None),
+                ("send-pack", ["--repo", "."], empty, None),
+                ("send-pack", ["../x"], empty, None),
+            ):
+                with self.subTest(verb=verb, args=args):
+                    with mock.patch.object(MODULE, "git_push_config", return_value=config):
+                        self.assertEqual(MODULE.git_push_destinations(verb, args, repository), destinations)
+            # No checkout, or no config answer.
+            outside = Path(folder) / "outside"
+            outside.mkdir()
+            self.assertIsNone(MODULE.git_push_destinations("push", ["."], outside))
+            with mock.patch.object(MODULE, "git_push_config", return_value=None):
+                self.assertIsNone(MODULE.git_push_destinations("push", ["."], repository))
+            # A legacy `.git/remotes` file may name the repository.
+            (repository / ".git" / "remotes").mkdir()
+            (repository / ".git" / "remotes" / "other").write_text("URL: .\n", encoding="utf-8")
+            for args in ([], ["other"]):
+                with self.subTest(legacy=args):
+                    with mock.patch.object(MODULE, "git_push_config", return_value=empty):
+                        self.assertIsNone(MODULE.git_push_destinations("push", args, repository))
+
+    def test_assignments_before_git(self) -> None:
+        for prefix, inert in (
+            (["ls", "GIT_DIR=x"], False),
+            (["X=1", "GIT_DIR=x"], False),
+            (["GIT_AUTHOR_NAME=a", "GIT_DIR=x"], False),
+            (["EDITOR=true", "GIT_DIR=x"], False),
+            (["EDITOR=true"], True),
+            (["EDITOR=vim"], False),
+            (["HOME=/x"], False),
+            (["GIT_AUTHOR_NAME=a"], True),
+            (["X=1"], True),
+            (["ls"], True),
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertIs(MODULE.git_prefix_is_inert(prefix), inert)
+
+    def test_runner_programs(self) -> None:
+        for words, programs in (
+            (["git", "bisect", "run", "make", "test"], ["make test"]),
+            (["git", "bisect", "run", "make"], ["make"]),
+            (["git", "bisect", "start"], []),
+            (["git", "bisect", "run"], None),
+            (["git", "bisect"], []),
+            (["git", "bisect", "reset", "x"], []),
+            (["git", "am", "run", "x"], []),
+            (["git", "zzz", "-x", "c"], []),
+            (["git", "rebase", "-x", "c"], ["c"]),
+            (["git", "rebase", "-xc"], ["c"]),
+            (["git", "rebase", "-qxc"], ["c"]),
+            (["git", "rebase", "-qx", "c", "-x", "d"], ["c", "d"]),
+            (["git", "rebase", "-xc", "-x", "d"], ["c", "d"]),
+            (["git", "rebase", "--exec", "c"], ["c"]),
+            (["git", "rebase", "--e=c", "--exec", "d"], ["c", "d"]),
+            (["git", "rebase", "--exec"], None),
+            (["git", "rebase", "--e"], None),
+            (["git", "rebase", "-x"], None),
+            (["git", "rebase", "main"], []),
+            (["git", "rebase", "--", "-x", "c"], ["c"]),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.git_runner_programs(words, 1), programs)
+
+    def test_git_command(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            for words, cwd, found in (
+                (["git"], base, (1, base)),
+                (["git", "log"], base, (1, base)),
+                (["git", "log", "-x"], base, (1, base)),
+                (["git", "-p", "log"], base, (2, base)),
+                (["git", "-p", "-p", "-C", "d", "log"], base, (5, (base / "d").resolve())),
+                (["git", "-C", "d", "log"], base, (3, (base / "d").resolve())),
+                (["git", "-C", "d", "log"], None, (3, None)),
+                (["git", "-C", "", "log"], base, (3, base.resolve())),
+                (["git", "-C", "$x", "log"], base, (None, None)),
+                (["git", "-C"], base, (None, None)),
+                (["git", "--git-dir"], base, (None, None)),
+                (["git", "--git-dir", "x", "log"], base, (3, base)),
+                (["git", "--git-dir=x", "log"], base, (2, base)),
+                (["git", "-c=x", "log"], base, (None, None)),
+                (["git", "--exec-path=x", "log"], base, (2, base)),
+                (["git", "--exec-path", "log"], base, (2, base)),
+                (["git", "-x", "log"], base, (None, None)),
+            ):
+                with self.subTest(words=words, cwd=cwd):
+                    self.assertEqual(MODULE.git_command(words, cwd), found)
+
+    def test_shell_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            self.assertEqual(MODULE.resolve_shell_path("+x", base), (base / "+x").resolve())
+            self.assertIsNone(MODULE.resolve_shell_path("-", base))
+            self.assertIsNone(MODULE.resolve_shell_path("", base))
+            self.assertEqual(MODULE.resolve_shell_path("", base, empty_is_current=True), base.resolve())
+            quoted = MODULE.ShellWord("~/a", (True, False, False))
+            self.assertEqual(MODULE.resolve_shell_path(quoted, base), (base / "~/a").resolve())
+            bare = MODULE.ShellWord("~/a", (False, False, False))
+            self.assertEqual(MODULE.resolve_shell_path(bare, base), (Path.home() / "a").resolve())
+            self.assertIsNone(MODULE.resolve_shell_path("a~b", base))
+
+    def test_branch_and_remote_reads(self) -> None:
+        for args, read_only in (
+            ([], True),
+            (["--show-current"], True),
+            (["--abc"], False),
+            (["+x"], False),
+            (["x"], False),
+            (["-a"], True),
+            (["--list", "b"], True),
+            (["--contains=x", "b"], True),
+            # A word the shell built, not one interned like a literal.
+            (["".join(["--", "contains"]), "x", "b"], True),
+        ):
+            with self.subTest(branch=args):
+                self.assertIs(MODULE.branch_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["-v"], True),
+            (["-v", "--verbose"], True),
+            (["-v", "get-url", "o"], True),
+            (["get-url"], False),
+            (["show", "o"], True),
+            (["-v", "show", "-n", "o"], True),
+            (["add", "o", "u"], False),
+        ):
+            with self.subTest(remote=args):
+                self.assertIs(MODULE.remote_is_read_only(args), read_only)
+
+
+class MutationPathOperandsTest(CompilesCleanly):
+    """`metadata_mutation_paths` past its value options, and
+    `mutation_path_operands`: each command's operands, its git branch, and
+    its signature's defaults (with `mutation_directories`')."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    def relative(self, paths: list[Path] | None) -> list[str] | None:
+        if paths is None:
+            return None
+        return [path.relative_to(self.root).as_posix() for path in paths]
+
+    def repository(self, name: str) -> Path:
+        folder = self.root / name
+        folder.mkdir()
+        git(folder, "init", "-q")
+        git(folder, "config", "user.email", "guard@example.invalid")
+        git(folder, "config", "user.name", "Guard Test")
+        git(folder, "config", "commit.gpgsign", "false")
+        (folder / "tracked.txt").write_text("base\n", encoding="utf-8")
+        git(folder, "add", "tracked.txt")
+        git(folder, "commit", "-qm", "base")
+        git(folder, "branch", "-M", "main")
+        git(folder, "remote", "add", "origin", "https://github.com/o/r")
+        return folder
+
+    def test_metadata_operands(self) -> None:
+        for line, expected in (
+            # A value option's value: the next word, or attached.
+            ("chmod --reference r f", ["f"]),
+            ("chmod --reference=r f", ["f"]),
+            ("chown --from a u f", ["f"]),
+            ("chown --from=a u f", ["f"]),
+            # A value option with no next word, at each place.
+            ("chmod --reference", None),
+            ("chmod -R --reference", None),
+            ("chmod --reference r", []),
+            ("chmod -R --reference r", []),
+            ("chown --from", None),
+            ("chown -R -R --from", None),
+            ("chown -R -R --from a u f", ["f"]),
+            # Long and short flags, before and after `--`.
+            ("chown --quiet u f", ["f"]),
+            ("chown --quiet --verbose u f", ["f"]),
+            ("chmod u+x --quiet", ["--quiet"]),
+            ("chown u --x f", None),
+            ("chown -- u --x", ["--x"]),
+            ("chown -- u -R", ["-R"]),
+            ("chown -R u f", ["f"]),
+            ("chown -Rv u f", ["f"]),
+            ("chown u - f", None),
+            ("chown -zR u f", None),
+            ("chown -Rz u f", None),
+        ):
+            with self.subTest(line=line):
+                name, *args = line.split()
+                self.assertEqual(
+                    self.relative(MODULE.metadata_mutation_paths(name, args, self.root)),
+                    expected,
+                )
+
+    def test_command_operands(self) -> None:
+        for line, expected in (
+            # A path-qualified reviewed command may be a shim.
+            ("/bin/cat f", None),
+            ("x/cat f", None),
+            ("x/pnpm f", None),
+            ("cat f", []),
+            ("x/touch f", ["f"]),
+            ("/bin/touch f", ["f"]),
+            ("python3 -c x", None),
+            ("node x.js", None),
+            ("touch git", ["git"]),
+            ("printf -v x y", None),
+            ("printf x", []),
+            ("cd x", []),
+            ("pushd x", []),
+            ("aa f", None),
+            ("sed -i s/a/b/ f", ["f"]),
+            ("adb push a /sdcard/x", []),
+            ("find f -delete", ["f"]),
+            ("truncate -s 0 f", ["f"]),
+            ("tee f", ["f"]),
+            ("dd of=f", ["f"]),
+            ("chmod u+x f", ["f"]),
+            # install's long options, and its directory mode, are its own.
+            ("ln --bogus a b", ["b", "a"]),
+            ("cp --bogus a b", ["b"]),
+            ("install --bogus a b", None),
+            ("ln -d a b", ["b", "a"]),
+            ("cp -d a b", ["b"]),
+            ("install -d a b", ["a", "b"]),
+            ("cp a b c", ["c"]),
+            ("cp a b", ["b"]),
+            ("cp a", []),
+            ("cp -S", None),
+            ("cp a $X", None),
+            ("ln a $X", None),
+            ("ln -s a b", ["b", "b/a", "a"]),
+            # Only mv takes a target folder.
+            ("mv -t d a", ["a", "d"]),
+            ("touch -t 202001010000 f", ["f"]),
+            ("mkdir -t d a", ["d", "a"]),
+            ("mv -S", None),
+            ("pnpm exec touch f", ["f"]),
+            ("make f", []),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    self.relative(MODULE.mutation_path_operands(line.split(), self.root)),
+                    expected,
+                )
+
+    def test_git_operands(self) -> None:
+        main = self.repository("main")
+        git(main, "worktree", "add", "-qb", "side", str(self.root / "linked"))
+        legacy = self.repository("legacy")
+        (legacy / ".git" / "remotes").mkdir()
+        (legacy / ".git" / "remotes" / "x").write_text(
+            "URL: https://github.com/o/r\n", encoding="utf-8"
+        )
+        for where, line, expected in (
+            ("main", "git", None),
+            ("main", "git -C .", None),
+            ("main", "git --bogus status", None),
+            ("main", "git -C $X status", None),
+            ("main", "git frobnicate", None),
+            ("main", "git status", []),
+            ("main", "git grep -Oless x", None),
+            ("main", "git -C . grep -Oless x", None),
+            ("main", "git worktree add ../w2", ["w2"]),
+            ("main", "git write-tree", []),
+            # Verbs that sort either side of `worktree` and `checkout-index`.
+            ("main", "git write-tree add x", []),
+            ("main", "git archive -o a.tar HEAD", ["main/a.tar"]),
+            ("main", "git checkout-index --prefix=out/ -a", ["main/out"]),
+            ("main", "git -C . checkout-index --prefix=out/ -a", ["main/out"]),
+            ("main", "git push origin", []),
+            ("main", "git -C . push ../x", None),
+            ("main", "git remote rename origin o2", []),
+            # Legacy remotes refuse a rename, not every remote write.
+            ("legacy", "git remote add o https://github.com/o/r", []),
+            ("legacy", "git remote rename origin o2", None),
+            # A path is read from the top: the linked worktree's own `.git`
+            # is not the main checkout's.
+            ("linked", "git remote add o .git", None),
+            ("main", "git remote add o .git", []),
+            ("linked", "git config branch.main.remote ./.git", None),
+            ("main", "git config branch.main.remote ./.git", []),
+            ("linked", "git config branch.main.remote origin", []),
+            ("linked", "git config branch.main.remote o2", []),
+            ("linked", "git fetch --set-upstream ./.git", None),
+            ("linked", "git fetch --set-upstream origin", []),
+            ("linked", "git fetch --set-upstream o2", None),
+            ("main", "git difftool", None),
+            ("main", "git submodule foreach true", None),
+            ("main", "git -C . submodule foreach true", None),
+            ("main", "git submodule status", []),
+            ("main", "git tag foreach", []),
+            ("main", "git add foreach", []),
+            ("main", "git fast-export --outp", None),
+            ("main", "git fast-export --output=$X --export-marks=m", None),
+            ("main", "git fast-export --export-marks=$X", None),
+            ("main", "git fast-export --export-marks=m", ["main/m"]),
+            ("main", "git -C . fast-export --export-marks=m", ["main/m"]),
+            ("linked", "git fast-export --export-marks=m", ["linked/m"]),
+            ("main", "git log --output=o", ["main/o"]),
+            ("main", "git -C . format-patch -o p", ["main/p"]),
+        ):
+            with self.subTest(where=where, line=line):
+                self.assertEqual(
+                    self.relative(
+                        MODULE.mutation_path_operands(line.split(), self.root / where)
+                    ),
+                    expected,
+                )
+
+    def test_signature_defaults(self) -> None:
+        # Everything after `cwd` is keyword-only.
+        with self.assertRaises(TypeError):
+            MODULE.mutation_path_operands(["touch", "f"], self.root, False)
+        with self.assertRaises(TypeError):
+            MODULE.mutation_directories("touch f", self.root, 0)
+        # A package script of `bun run` is read unless lookups changed.
+        (self.root / "package.json").write_text(
+            '{"scripts": {"build": "true"}}', encoding="utf-8"
+        )
+        self.assertEqual(MODULE.mutation_path_operands(["bun", "run", "build"], self.root), [])
+        # Each runner reads its program a line deeper; the ninth is refused.
+        for runners, expected, directories in (
+            (8, ["f"], [".", "f"]),
+            (9, None, None),
+        ):
+            words = ["pnpm", "exec"] * runners + ["touch", "f"]
+            with self.subTest(runners=runners):
+                self.assertEqual(
+                    self.relative(MODULE.mutation_path_operands(words, self.root)), expected
+                )
+                self.assertEqual(
+                    self.relative(MODULE.mutation_directories(" ".join(words), self.root)),
+                    directories,
+                )
+
+
+class ReadersAndSedTest(CompilesCleanly):
+    def test_remote_show_and_options(self) -> None:
+        for args, read_only in (
+            (["show"], False),
+            (["show", "-v"], False),
+            (["show", "-a"], False),
+            (["show", "-n", "o"], True),
+            (["zzz", "x"], False),
+            (["get-url", "--all", "o"], True),
+            (["get-url", "-x"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.remote_is_read_only(args), read_only)
+        for args, allow, safe in (
+            ([], False, True),
+            (["-l"], False, True),
+            (["-l", "-z"], False, False),
+            (["--sort"], False, False),
+            (["--sort", "x"], False, True),
+            (["--sort", "x", "-z"], False, False),
+            (["--sort", "-l", "-z"], False, False),
+            (["--sort=x"], False, True),
+            (["--sort=x", "-z"], False, False),
+            (["-z"], True, False),
+            (["b"], False, False),
+            (["b"], True, True),
+            (["-l", "b"], True, True),
+        ):
+            with self.subTest(args=args, allow=allow):
+                self.assertIs(MODULE.option_list_is_safe(args, {"-l"}, {"--sort"}, allow), safe)
+
+    def test_date(self) -> None:
+        for args, read_only in (
+            (["+%s"], True),
+            (["-u"], True),
+            (["-I"], True),
+            (["--iso-8601"], True),
+            (["--iso-8601=date"], True),
+            (["-Ihours"], True),
+            (["--rfc-3339=date"], True),
+            (["--date=x"], True),
+            (["+%s", "-x"], False),
+            (["-u", "-x"], False),
+            (["-I", "-x"], False),
+            (["--iso-8601=date", "-x"], False),
+            (["-Ihours", "-x"], False),
+            (["--date=x", "-x"], False),
+            (["202601011200"], False),
+            (["-s", "x"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.date_is_read_only(args), read_only)
+
+    def test_sed_options(self) -> None:
+        for args, read_only in (
+            (["p"], True),
+            ([], False),
+            (["-n", "p", "f"], True),
+            (["-e", "p"], True),
+            (["-ep"], True),
+            (["-nep"], True),
+            (["-ne", "p"], True),
+            (["-e"], False),
+            (["--expression=p"], True),
+            (["--expression", "p"], True),
+            (["--e=p"], True),
+            (["--expression"], False),
+            (["-i", "p"], False),
+            (["--in-place", "p"], False),
+            (["--i", "p"], False),
+            (["--s", "p"], True),
+            (["--line-length=5", "p"], True),
+            (["--line-length", "5", "p"], True),
+            (["-l", "5", "p"], True),
+            (["-l", "w", "p"], True),
+            (["-l"], False),
+            (["--bogus", "p"], False),
+            (["--=x", "p"], False),
+            (["-f", "x"], False),
+            (["--file=x"], False),
+            (["-z", "p"], True),
+            (["-x", "p"], False),
+            (["--", "p"], True),
+            (["-", "p"], False),
+            (["--", "-n"], False),
+            (["w out"], False),
+            (["s/a/b/w x"], False),
+            # GNU ends a pattern at its first `/`, BSD reads `[/]` whole:
+            # one reading or the other fails each.
+            (["s/[/]/"], False),
+            (["s/[/]/x/"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.sed_is_read_only(args), read_only)
+
+    def test_sed_delimited(self) -> None:
+        for script, start, delimiter, brackets, end in (
+            ("a/", 0, "/", False, 2),
+            ("a\\//", 0, "/", False, 4),
+            ("a\\", 0, "/", False, None),
+            ("a\nb/", 0, "/", False, None),
+            ("a\nb\t", 0, "\t", False, None),
+            ("a\nb\n", 0, "\n", False, 2),
+            ("a\tb/", 0, "/", False, 4),
+            ("[/]/", 0, "/", True, 4),
+            ("[/]/", 0, "/", False, 2),
+            ("[^]/]/", 0, "/", True, 6),
+            ("[]/]/", 0, "/", True, 5),
+            ("[/", 0, "/", True, None),
+            ("xx[/]/", 0, "/", True, 6),
+            ("aλ", 0, "λ", False, 2),
+            ("λaλ", 1, "λ", False, 3),
+        ):
+            with self.subTest(script=script, delimiter=delimiter, brackets=brackets):
+                self.assertEqual(MODULE.sed_delimited(script, start, delimiter, brackets), end)
+        for script, start, end in (("a\\\nb\nc", 0, 4), ("abc", 0, 3), ("a\\", 0, 3), ("ab\n", 1, 2)):
+            with self.subTest(script=script):
+                self.assertEqual(MODULE.sed_line_end(script, start), end)
+
+
+class FileCommandMutationPathsTest(CompilesCleanly):
+    """truncate, tee, dd, git worktree, git checkout-index, chmod, chown and
+    chgrp: the paths each one writes, read off its words."""
+
+    @staticmethod
+    def relative(paths: list[Path] | None, base: Path) -> list[str] | None:
+        if paths is None:
+            return None
+        return [os.path.relpath(path, base) for path in paths]
+
+    def test_truncate_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder).resolve()
+            for args, expected in (
+                (["a"], ["a"]),
+                # `--` ends options, once.
+                (["--", "-x"], ["-x"]),
+                (["--", "--", "a"], ["--", "a"]),
+                # A value option takes the next word, or fails closed last.
+                (["-r"], None),
+                (["a", "-r"], None),
+                (["a", "b", "-s"], None),
+                (["-s"], None),
+                (["--reference"], None),
+                (["--size"], None),
+                (["-r", "x", "a"], ["a"]),
+                (["-s", "1", "a"], ["a"]),
+                (["--size", "1", "a"], ["a"]),
+                (["--reference", "r", "a"], ["a"]),
+                (["-r", "-s", "a"], ["a"]),
+                (["-s", "1"], []),
+                (["a", "-s", "1", "b"], ["a", "b"]),
+                # Attached values.
+                (["-s1", "a"], ["a"]),
+                (["-rx", "a"], ["a"]),
+                (["--reference=r", "a"], ["a"]),
+                (["--size=1", "a"], ["a"]),
+                # Flags.
+                (["-c", "a"], ["a"]),
+                (["-oc", "a"], ["a"]),
+                (["--no-create", "a"], ["a"]),
+                (["a", "-c"], ["a"]),
+                # Anything else that looks like an option.
+                (["-x", "a"], None),
+                (["-", "a"], None),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(
+                        self.relative(MODULE.truncate_mutation_paths(args, cwd), cwd),
+                        expected,
+                    )
+
+    def test_tee_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder).resolve()
+            for args, expected in (
+                (["a"], ["a"]),
+                (["--", "-a"], ["-a"]),
+                (["--", "--", "a"], ["--", "a"]),
+                (["-a", "f"], ["f"]),
+                (["--append", "f"], ["f"]),
+                (["--output-error", "f"], ["f"]),
+                (["--output-error=warn", "f"], ["f"]),
+                (["-aip", "f"], ["f"]),
+                (["f", "-a", "g"], ["f", "g"]),
+                (["-x", "f"], None),
+                (["-", "f"], None),
+                ([os.devnull], []),
+                (["--", os.devnull], []),
+                ([os.devnull, "f"], ["f"]),
+                # Built at run time: equal to os.devnull, not the same object.
+                (["".join(os.devnull), "f"], ["f"]),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(
+                        self.relative(MODULE.tee_mutation_paths(args, cwd), cwd),
+                        expected,
+                    )
+
+    def test_dd_output(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder).resolve()
+            for args, expected in (
+                (["of=x"], ["x"]),
+                (["--help", "of=x"], ["x"]),
+                (["--version", "of=y"], ["y"]),
+                (["of=a=b"], ["a=b"]),
+                (["count=1"], []),
+                (["if=a", "bs=1", "of=x"], ["x"]),
+                # Operands that sort after `of` are not `of`.
+                (["oflag=sync", "of=x"], ["x"]),
+                (["seek=1", "status=none", "of=x"], ["x"]),
+                (["foo=1"], None),
+                (["x"], None),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(
+                        self.relative(MODULE.dd_mutation_paths(args, cwd), cwd),
+                        expected,
+                    )
+
+    def test_git_worktree_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder).resolve()
+            for words, command_index, expected in (
+                (["git", "worktree"], 1, []),
+                (["git", "worktree", "add", "p"], 1, ["p"]),
+                (["worktree", "add", "p"], 0, ["p"]),
+                (["x", "y", "worktree", "add", "p"], 2, ["p"]),
+                (["worktree", "add", "p", "HEAD"], 0, ["p"]),
+                (["worktree", "add", "-b"], 0, None),
+                (["worktree", "add", "-b", "n", "p"], 0, ["p"]),
+                (["worktree", "move", "a"], 0, ["a"]),
+                (["worktree", "move", "a", "b", "c"], 0, ["a", "b"]),
+                (["worktree", "lock", "a", "b"], 0, ["a"]),
+                (["worktree", "remove", "a", "b"], 0, ["a"]),
+                (["worktree", "remove"], 0, []),
+                (["worktree", "unlock", "a", "b"], 0, ["a"]),
+                (["worktree", "repair", "a", "b", "c"], 0, ["a", "b", "c"]),
+                # Other actions, sorting below and above each known one.
+                (["worktree", "Abc", "p"], 0, []),
+                (["worktree", "abc", "p"], 0, []),
+                (["worktree", "list", "a"], 0, []),
+                (["worktree", "prune", "a"], 0, []),
+                (["worktree", "rm", "a"], 0, []),
+                (["worktree", "s", "a"], 0, []),
+                (["worktree", "zap", "a"], 0, []),
+            ):
+                with self.subTest(words=words):
+                    self.assertEqual(
+                        self.relative(
+                            MODULE.git_worktree_mutation_paths(words, command_index, cwd),
+                            cwd,
+                        ),
+                        expected,
+                    )
+
+    def test_git_checkout_index_folders(self) -> None:
+        home = Path("~").expanduser().resolve()
+        with tempfile.TemporaryDirectory() as folder:
+            top = Path(folder).resolve()
+            # Outside any checkout.
+            self.assertIsNone(MODULE.git_checkout_index_paths(["--prefix=out/"], top))
+            self.assertEqual(MODULE.git_checkout_index_paths([], top), [])
+            git(top, "init", "-q")
+            (top / "sub").mkdir()
+            tilde = "--prefix=~/"
+            for args, expected in (
+                ([], []),
+                (["-a"], []),
+                (["--prefix"], None),
+                (["--prefix=$x/"], None),
+                (["--prefix=out/"], [top / "out"]),
+                (["--prefix=out"], [top]),
+                (["--prefix="], [top]),
+                (["--prefix", "a/", "--prefix=b/x"], [top / "a", top / "b"]),
+                (["--prefix=../x/"], [top.parent / "x"]),
+                ([tilde], [home]),
+                ([MODULE.ShellWord(tilde, (False,) * len(tilde))], [home]),
+                # A quoted tilde is a folder named `~`.
+                ([MODULE.ShellWord(tilde, (False,) * 9 + (True, False))], [top / "~"]),
+                ([MODULE.ShellWord("--prefix=", (False,) * 9)], [top]),
+            ):
+                for cwd in (top, top / "sub"):
+                    with self.subTest(args=args, cwd=cwd):
+                        self.assertEqual(MODULE.git_checkout_index_paths(args, cwd), expected)
+            # A linked worktree's top, not the main checkout's.
+            git(
+                top, "-c", "user.name=Guard Test", "-c", "user.email=guard@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "base",
+            )
+            linked = top / "linked"
+            git(top, "worktree", "add", "-q", "--detach", str(linked))
+            self.assertEqual(
+                MODULE.git_checkout_index_paths(["--prefix=out/"], linked), [linked / "out"]
+            )
+
+    def test_metadata_files(self) -> None:
+        # Built at run time: equal to the option, but not the same object.
+        reference = "".join(["--ref", "erence"])
+        owner_from = "".join(["--fr", "om"])
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder).resolve()
+            for name, args, expected in (
+                ("chown", ["u", "f"], ["f"]),
+                ("chgrp", ["g", "f", "h"], ["f", "h"]),
+                # Only chown takes --from, which names no file.
+                ("chown", ["--from=a:b", "u", "f"], ["f"]),
+                ("chown", ["--from", "a:b", "u", "f"], ["f"]),
+                ("chown", [owner_from, "a:b", "u", "f"], ["f"]),
+                ("chown", ["--from"], None),
+                ("chgrp", ["--from", "x", "g", "f"], None),
+                ("chgrp", ["--from=x", "g", "f"], None),
+                ("chmod", ["--from", "x", "755", "f"], None),
+                # A reference file replaces the mode or owner.
+                ("chmod", ["--reference=r", "f"], ["f"]),
+                ("chmod", ["--reference", "r", "f"], ["f"]),
+                ("chmod", [reference, "r", "f"], ["f"]),
+                ("chmod", ["--reference"], None),
+                ("chown", ["--reference=r", "f"], ["f"]),
+                ("chgrp", ["--reference=r", "f"], ["f"]),
+                ("chown", ["--from=u", "--reference=r", "f"], ["f"]),
+                ("chown", ["--reference=r", "--from=u", "f"], ["f"]),
+                # Flags.
+                ("chown", ["-R", "u", "f"], ["f"]),
+                ("chown", ["--verbose", "u", "f"], ["f"]),
+                ("chmod", ["-w", "f"], ["f"]),
+                ("chmod", ["755", "-R", "f"], ["f"]),
+                ("chown", ["--bogus", "u", "f"], None),
+                ("chown", ["-", "f"], None),
+                ("chown", ["-Z", "f"], None),
+                ("chown", ["-Rv", "u", "f"], ["f"]),
+                ("chown", ["-zR", "u", "f"], None),
+                ("chown", ["-Rz", "u", "f"], None),
+                ("chown", ["--quiet", "--verbose", "u", "f"], ["f"]),
+                ("chmod", ["u+x", "--quiet"], ["--quiet"]),
+                ("chown", ["--", "u", "--x"], ["--x"]),
+                # A value option last has no value, or takes the last word.
+                ("chown", ["-R", "-R", "--from"], None),
+                ("chmod", ["-R", "--reference", "r"], []),
+                # A symbolic chmod mode ends the options; for chown and chgrp
+                # it is an owner or group like any other.
+                ("chmod", ["u+x", "f"], ["f"]),
+                ("chmod", ["-R", "u+x", "f"], ["f"]),
+                ("chmod", ["u+x", "-R", "f"], ["-R", "f"]),
+                ("chown", ["u+x", "-R", "f"], ["f"]),
+                ("chgrp", ["a=r", "-R", "f"], ["f"]),
+                # `--` ends the options.
+                ("chmod", ["--", "-w", "f"], ["f"]),
+                ("chmod", ["--", "u+x", "f"], ["f"]),
+                ("chmod", ["755", "--", "f"], ["f"]),
+                ("chown", ["--", "-u", "f"], ["f"]),
+                ("chown", ["u", "--", "f"], ["f"]),
+            ):
+                with self.subTest(name=name, args=args):
+                    self.assertEqual(
+                        self.relative(MODULE.metadata_mutation_paths(name, args, cwd), cwd),
+                        expected,
+                    )
+
+
+class SedProgramAndAdbTest(CompilesCleanly):
+    def test_sed_text_and_labels(self) -> None:
+        for script, start, end in (
+            ("a\\x\n", 0, 3),
+            ("a\nb", 0, 1),
+            ("a\tb\n", 0, 3),
+            ("ab\\", 0, 4),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(MODULE.sed_line_end(script, start), end)
+        for script, end in (("lab;p", 3), ("lab}", 3), ("lab\n", 3), ("lab", 3)):
+            with self.subTest(label=script):
+                self.assertEqual(MODULE.sed_label_end(script, 0), end)
+
+    def test_sed_programs(self) -> None:
+        for script, brackets, read_only in (
+            ("p", False, True),
+            ("", False, True),
+            ("  ;{}!p", False, True),
+            ("#c\np", False, True),
+            ('"', False, False),
+            ("k", False, False),
+            ("1p", False, True),
+            ("$p", False, True),
+            ("1,3p", False, True),
+            ("1~2p", False, True),
+            ("/a/p", False, True),
+            ("/a/Ip", False, True),
+            ("/a/IMp", False, True),
+            ("\\%a%p", False, True),
+            ("\\", False, False),
+            ("/a", False, False),
+            ("/a/w x", False, False),
+            ("w x", False, False),
+            ("W x", False, False),
+            ("e", False, False),
+            ("q5", False, True),
+            ("q 5;p", False, True),
+            ("l 70", False, True),
+            ("z", False, True),
+            ("a text\np", False, True),
+            ("i\\\ntext", False, True),
+            ("c x", False, True),
+            ("r file", False, True),
+            ("R file", False, True),
+            (":lab;p", False, True),
+            ("b lab", False, True),
+            ("t;p", False, True),
+            ("v", False, True),
+            ("s/a/b/", False, True),
+            ("s/a/b/g", False, True),
+            ("s/a/b/3p", False, True),
+            ("s/a/b/w x", False, False),
+            ("s/a/b/e", False, False),
+            ("s/a/b/;b end", False, True),
+            ("s", False, False),
+            ("s\na\nb\n", False, False),
+            ("s\\a\\b\\", False, False),
+            ("s/a/b", False, False),
+            ("s/a", False, False),
+            ("sλaλbλ", False, True),
+            ("y/ab/xy/", False, True),
+            ("y/ab/xy/g", False, True),
+            ("y/[/]/x/", True, False),
+            ("s/[/]/x/", True, True),
+            ("s/[/]/x/", False, False),
+            # The replacement is read without brackets in either reading.
+            ("s/a/[/]/", True, False),
+            # A text argument may end past the script; the scan goes on
+            # after a comment, a text command and a label.
+            ("a\\", False, True),
+            ("#c\nw x", False, False),
+            ("a x\nw y", False, False),
+            ("b lab;w x", False, False),
+        ):
+            with self.subTest(script=script, brackets=brackets):
+                self.assertIs(MODULE.sed_program_is_read_only(script, brackets), read_only)
+
+    def test_adb(self) -> None:
+        for subcommands in ("devices", "connect", "shell"):
+            with self.subTest(subcommand=subcommands):
+                self.assertIn(subcommands, MODULE.ADB_DEVICE_SUBCOMMANDS)
+        for args, index in (
+            ([], None),
+            (["devices"], 0),
+            (["-d", "devices"], 1),
+            (["-s", "X", "devices"], 2),
+            (["-d", "-e", "-s", "X", "shell"], 4),
+            (["-s"], None),
+            (["-d"], None),
+            (["-x", "devices"], None),
+            (["--version"], 0),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.adb_subcommand(args), index)
+        for args, read_only in (
+            ([], True),
+            (["-d"], True),
+            (["-c"], False),
+            (["-dc"], False),
+            (["-b", "main"], True),
+            (["-bmain"], True),
+            (["-b"], False),
+            (["-db", "main", "-c"], False),
+            (["-dbmain", "-c"], False),
+            # A one-letter value attached, at each place in the cluster.
+            (["-bx", "-c"], False),
+            (["-dbx", "-c"], False),
+            (["-v", "brief", "-d"], True),
+            (["--last"], True),
+            (["--bogus"], False),
+            (["*:S"], True),
+            (["-", "-c"], False),
+        ):
+            with self.subTest(logcat=args):
+                self.assertIs(MODULE.logcat_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["-l"], True),
+            (["-a"], False),
+            (["-l", "x"], False),
+            (["battery"], True),
+            (["battery", "set"], False),
+            (["battery", "com.x.y"], True),
+            (["battery", "-a"], True),
+        ):
+            with self.subTest(dumpsys=args):
+                self.assertIs(bool(MODULE.dumpsys_is_read_only(args)), read_only)
+        for line, read_only in (("getprop", True), ("getprop a b", True), ("getprop a b c", False)):
+            with self.subTest(line=line):
+                self.assertIs(MODULE.device_command_is_read_only(line), read_only)
+
+
+class MiseProgramsAndShellProgramTextTest(CompilesCleanly):
+    """`runner_program`'s npx tail and mise branch, `runner_program_targets`,
+    `shell_reads_program_text`, `nested_shell_program`, and the start of
+    `has_inline_interpreter_program`'s python branch."""
+
+    def test_npx_options_end(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            cwd = Path(raw).resolve()
+            for name, args, expected in (
+                ("npx", ["--bogus", "x"], None),
+                ("npx", [], False),
+                ("npx", ["-y"], False),
+                # `-p` with no value moves past the end.
+                ("npx", ["-p"], False),
+                ("npm", ["exec", "-p"], False),
+                ("npx", ["--", "x"], 1),
+                ("npx", ["-y", "x"], 1),
+            ):
+                with self.subTest(name=name, args=args):
+                    found = MODULE.runner_program(name, args, cwd)
+                    if isinstance(expected, int) and not isinstance(expected, bool):
+                        self.assertEqual(found.index, expected)
+                    else:
+                        self.assertIs(found, expected)
+            bins = tuple(place / "node_modules" / ".bin" for place in (cwd, *cwd.parents))
+            for args, expected in (
+                (["x"], MODULE.RunnerProgram(0, cwd, bins, fetched=True)),
+                (["-p", "pkg", "x"], MODULE.RunnerProgram(2, cwd, (), fetched=True, packaged=True)),
+                (["--ws", "x"], MODULE.RunnerProgram(1, cwd, (), fetched=True)),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(MODULE.runner_program("npx", args, cwd), expected)
+
+    def test_mise_program(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            cwd = Path(raw).resolve()
+            (cwd / "sub").mkdir()
+            (cwd / "other").mkdir()
+            sub, other = cwd / "sub", cwd / "other"
+            for name, args, expected in (
+                # Names no branch reads, below and above `mise`.
+                ("bun", ["exec", "--", "x"], False),
+                ("zzz", ["exec", "--", "x"], False),
+                ("mise", [], False),
+                ("mise", ["-q"], False),
+                ("mise", ["-j"], False),
+                ("mise", ["", "exec", "--", "x"], False),
+                ("mise", ["run", "--", "x"], False),
+                ("mise", ["exec", "--", "x"], (2, cwd)),
+                ("mise", ["x", "--", "x"], (2, cwd)),
+                ("mise", ["exec", "--", "x", "y"], (2, cwd)),
+                ("mise", ["-q", "exec", "--", "x"], (3, cwd)),
+                ("mise", ["-j", "2", "exec", "--", "x"], (4, cwd)),
+                ("mise", ["-j=2", "exec", "--", "x"], (3, cwd)),
+                ("mise", ["-C", "sub", "exec", "--", "x"], (4, sub)),
+                ("mise", ["-C=sub", "exec", "--", "x"], (3, sub)),
+                ("mise", ["--cd", "sub", "exec", "--", "x"], (4, sub)),
+                ("mise", ["-q", "-C", "sub", "exec", "--", "x"], (5, sub)),
+                ("mise", ["-C", "sub", "-C", "../other", "exec", "--", "x"], (6, other)),
+                ("mise", ["-C", "", "exec", "--", "x"], None),
+                ("mise", ["-C", "-", "exec", "--", "x"], None),
+                ("mise", ["-C"], None),
+                ("mise", ["--bogus", "exec", "--", "x"], None),
+                ("mise", ["-", "exec", "--", "x"], None),
+                # `-j` takes `exec`, so `--` is read as an option.
+                ("mise", ["-j", "exec", "--", "x"], None),
+                # `exec`'s own options, before `--`.
+                ("mise", ["exec"], False),
+                ("mise", ["exec", "--"], False),
+                ("mise", ["exec", "-q", "--"], False),
+                ("mise", ["exec", "-q"], False),
+                ("mise", ["exec", "-q", "--", "x", "y"], (3, cwd)),
+                ("mise", ["exec", "-q", "-v", "--", "x", "y", "z"], (4, cwd)),
+                ("mise", ["-q", "exec", "-q", "--", "x", "y", "z"], (4, cwd)),
+                ("mise", ["exec", "-vv", "--", "x"], (3, cwd)),
+                ("mise", ["exec", "--quiet", "-vvv", "--", "x", "y"], (4, cwd)),
+                ("mise", ["exec", "-c", "cmd", "--", "x"], (4, cwd)),
+                ("mise", ["exec", "-j", "2", "--", "x"], (4, cwd)),
+                ("mise", ["exec", "-j=2", "--", "x"], (3, cwd)),
+                ("mise", ["exec", "-C", "sub", "--", "x"], (4, sub)),
+                ("mise", ["exec", "-C=sub", "--", "x"], (3, sub)),
+                ("mise", ["exec", "--cd", "sub", "--", "x"], (4, sub)),
+                ("mise", ["exec", "-q", "-C", "sub", "--", "x"], (5, sub)),
+                ("mise", ["exec", "-C", "sub", "-C", "../other", "--", "x"], (6, other)),
+                ("mise", ["-C", "sub", "exec", "-C", "../other", "--", "x"], (6, other)),
+                ("mise", ["exec", "-C", "--", "x"], None),
+                ("mise", ["exec", "-C", "", "--", "x"], None),
+                ("mise", ["exec", "-C"], None),
+                ("mise", ["exec", "node@24", "--", "x"], None),
+                ("mise", ["exec", "--bogus", "--", "x"], None),
+                ("mise", ["exec", "-x", "--", "x"], None),
+                ("mise", ["exec", "-q", "node@24", "--", "x"], None),
+                ("mise", ["exec", "-vx", "--", "x"], None),
+                ("mise", ["exec", "-q", "node@24"], None),
+            ):
+                with self.subTest(name=name, args=args):
+                    found = MODULE.runner_program(name, args, cwd)
+                    if isinstance(expected, tuple):
+                        self.assertEqual(
+                            (type(found.index), found.index, found.folder, found.bins),
+                            (int, *expected, ()),
+                        )
+                        self.assertEqual((found.also, found.fetched, found.packaged), (None, False, False))
+                    else:
+                        self.assertIs(found, expected)
+
+    def test_runner_program_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            cwd = Path(raw).resolve()
+            (cwd / "other").mkdir()
+            other = cwd / "other"
+            targets = MODULE.runner_program_targets
+            # Every caller names the options; the first three may be named too.
+            self.assertEqual(
+                targets(name="mise", args=["exec", "--", "touch", "a"], cwd=cwd), [cwd / "a"]
+            )
+            (cwd / "node_modules" / ".bin").mkdir(parents=True)
+            (cwd / "node_modules" / ".bin" / "tool").write_text("")
+            for name, args, expected in (
+                # A shell, an interpreter, or an installed bin.
+                ("npx", ["sh", "run.sh"], []),
+                ("npx", ["node", "run.js"], []),
+                ("npx", ["tool", "a"], []),
+                ("npx", ["./tool", "a"], None),
+                ("npx", ["other", "a"], None),
+                ("npx", ["-p", "pkg", "sh", "run.sh"], None),
+                ("yarn", ["x"], []),
+                ("mise", ["exec"], []),
+                ("npx", ["--bogus", "x"], None),
+                ("mise", ["exec", "node@24", "--", "touch", "a"], None),
+                ("mise", ["-C", "other", "exec", "--", "touch", "a", "b/c"], [other, other / "a", other / "b/c"]),
+                ("mise", ["-C", "other", "exec", "-q", "--", "touch", "a"], [other, other / "a"]),
+                ("mise", ["-C", "other", "exec", "-q", "-q", "--", "touch", "a"], [other, other / "a"]),
+                ("mise", ["-C", "other", "exec", "--", "touch@1", "a"], [other, other / "a"]),
+            ):
+                with self.subTest(name=name, args=args):
+                    self.assertEqual(targets(name, args, cwd), expected)
+            # Each runner level counts one deeper, from 0 when not given.
+            def read(chain: list[str], **depth: int) -> set[Path] | None:
+                found = targets("mise", chain, cwd, **depth)
+                return None if found is None else set(found)
+
+            for levels, expected in ((8, {other / "a"}), (9, None)):
+                chain = ["exec", "--", *["mise", "exec", "--"] * (levels - 1), "touch", "other/a"]
+                with self.subTest(levels=levels):
+                    self.assertEqual(read(chain), expected)
+                    for depth in range(9):
+                        expected_at = None if depth + levels > 8 else {other / "a"}
+                        self.assertEqual(read(chain, nested_depth=depth), expected_at)
+
+    def test_shell_reads_program_text(self) -> None:
+        for args, expected in (
+            ([], True),
+            (["--"], True),
+            (["--", "s.sh"], False),
+            (["-x", "--"], True),
+            (["-x", "--", "s.sh"], False),
+            # Words sorting below `--`.
+            (["+x", "-c", "x"], True),
+            (["-", "-c", "x"], True),
+            (["--version"], False),
+            (["--help", "--version"], False),
+            (["--help", "s.sh"], False),
+            (["--version", "-c", "x"], True),
+            (["-o", "posix", "-c", "x"], True),
+            (["-o", "posix", "s.sh"], False),
+            (["-O", "extglob", "s.sh"], False),
+            (["--rcfile", "f", "s.sh"], False),
+            (["-o", "-c"], True),
+            (["-o"], True),
+            (["-xo", "f"], True),
+            (["-xo", "f", "s.sh"], False),
+            (["+O", "f", "s.sh"], False),
+            (["-eO", "f", "s.sh"], False),
+            (["-x", "f"], False),
+            (["-x", "s.sh"], False),
+            (["+x", "s.sh"], False),
+            (["-x"], True),
+            (["-s"], True),
+            (["-ec", "x"], True),
+            (["+c"], True),
+            (["s.sh"], False),
+            (["s.sh", "-c", "x"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.shell_reads_program_text(args), expected)
+
+    def test_nested_shell_program(self) -> None:
+        for args, expected in (
+            ([], None),
+            (["-x"], None),
+            (["-c"], None),
+            (["-x", "-c"], None),
+            (["-c", "p"], "p"),
+            (["-c", "p", "q"], "p"),
+            (["-x", "-c", "p", "q"], "p"),
+            (["-xc", "p"], "p"),
+            (["-cx", "p"], "p"),
+            # Words sorting below `--` and `-c`, and above.
+            (["+x", "-c", "p"], "p"),
+            (["-", "-c", "p"], "p"),
+            (["!", "-c", "p"], None),
+            (["--", "-c", "p"], None),
+            (["-a", "p"], None),
+            (["-x", "p"], None),
+            (["-d", "-c", "p"], "p"),
+            (["+c", "p"], None),
+            (["--c", "p"], None),
+            (["s.sh", "-c", "p"], None),
+            (["s.sh"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.nested_shell_program(args), expected)
+
+    def test_python_inline_program_starts(self) -> None:
+        for args, expected in (
+            ([], False),
+            (["-c", "x"], True),
+            (["-b"], False),
+            (["-b", "-c", "x"], True),
+            (["x", "-c"], False),
+            (["-W", "x", "-c", "y"], True),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.has_inline_interpreter_program("python3", args), expected)
+
+
+class DeviceAndSegmentsTest(CompilesCleanly):
+    def test_device_commands(self) -> None:
+        for line, read_only in (
+            ("ps", True),
+            ("pidof x", True),
+            ("pm path a", True),
+            ("pm path a b", True),
+            ("pm path", False),
+            ("pm zz x", False),
+            ("pm list packages", True),
+            ("pm list", False),
+            ("pm list nope", False),
+            ("pm zz packages", False),
+            ("pm abc packages", False),
+            ("abc", False),
+            ("kill", False),
+            ("dumpsys", True),
+            ("logcat -d", True),
+        ):
+            with self.subTest(line=line):
+                self.assertIs(bool(MODULE.device_command_is_read_only(line)), read_only)
+
+    def test_adb_reads(self) -> None:
+        for args, read_only in (
+            (["devices"], True),
+            (["-d", "devices", "-l"], True),
+            (["devices", "-z"], False),
+            (["connect"], False),
+            (["version"], True),
+            (["version", "x"], False),
+            (["get-state"], True),
+            (["wait-for-device"], True),
+            (["logcat", "-d"], True),
+            (["shell", "getprop"], True),
+            (["shell", "-n", "-T", "getprop"], True),
+            (["exec-out", "-n", "getprop"], False),
+            (["exec-out", "getprop"], True),
+            (["shell"], False),
+            (["shell", "-n"], False),
+            (["-x"], False),
+            (["push", "a", "b"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(bool(MODULE.adb_is_read_only(args)), read_only)
+        self.assertEqual(MODULE.without_leading(["-n", "a", "-n"], frozenset({"-n"})), ["a", "-n"])
+        self.assertEqual(MODULE.without_leading(["-n"], frozenset({"-n"})), [])
+
+    def test_adb_host_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder)
+
+            def at(*names: str) -> list[Path]:
+                return [(cwd / name).resolve() for name in names]
+
+            for args, paths in (
+                (["pull", "/sdcard/x"], []),
+                (["pull", "/sdcard/x", "out"], at("out")),
+                (["pull", "a", "b", "c"], at("c")),
+                (["pull", "-a", "/s", "out"], at("out")),
+                (["pull", "-Z", "/s", "out"], at("out")),
+                (["pull", "-z", "brotli", "/s", "out"], at("out")),
+                (["pull", "-z"], None),
+                (["pull", "-q", "/s", "o"], None),
+                (["bugreport"], []),
+                (["bugreport", "r.zip"], at("r.zip")),
+                (["bugreport", "a", "b"], None),
+                (["bugreport", "-x"], None),
+                (["backup"], []),
+                (["backup", "-all"], []),
+                (["backup", "-f", "b.ab"], at("b.ab")),
+                (["backup", "-all", "-f", "b.ab"], at("b.ab")),
+                (["backup", "-f"], None),
+                (["backup", "-fb.ab"], None),
+                (["backup", "-fb"], None),
+                (["abc"], None),
+                (["keygen", "k"], at("k", "k.pub")),
+                (["keygen"], None),
+                (["keygen", "a", "b"], None),
+                (["install", "a.apk"], []),
+                (["wait-for-device"], []),
+                (["emu", "x"], None),
+                (["-x"], None),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(MODULE.adb_mutation_paths(args, cwd), paths)
+
+    def test_segments(self) -> None:
+        for words, read_only in (
+            (["cd", "x"], True),
+            (["cd"], False),
+            (["cd", "--"], False),
+            (["cd", "--", "x"], True),
+            (["cd", "--", "--"], True),
+            (["cd", "x", "y"], False),
+            (["env"], True),
+            (["env", "ls"], False),
+            (["find"], True),
+            (["find", "-name", "x"], True),
+            (["find", ".", "-delete"], False),
+            (["ab", "devices"], False),
+            (["adb", "devices"], True),
+            (["rg", "x"], True),
+            (["rg", "--pre", "x"], False),
+            (["rg", "--pre=x"], False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(bool(MODULE.segment_is_read_only(words)), read_only)
+        keyword = MODULE.ShellWord("for", (False, False, False))
+        for words, read_only in (
+            ([keyword, "x"], True),
+            ([keyword, "x", "in", "a"], True),
+            ([keyword, "x", "y"], False),
+            ([keyword, "PATH", "in"], False),
+            ([keyword], False),
+        ):
+            with self.subTest(header=words[1:]):
+                self.assertIs(MODULE.for_header_is_read_only(words), read_only)
+        for args, read_only in (
+            ([], True),
+            (["x"], True),
+            (["a", "b"], True),
+            (["-r", "x"], True),
+            (["-rs", "x"], True),
+            (["-p", "x"], False),
+            (["--", "-r"], False),
+            (["--", "x"], True),
+            (["x", "-r"], False),
+            (["+x"], False),
+            (["PATH"], False),
+        ):
+            with self.subTest(read=args):
+                self.assertIs(MODULE.read_is_read_only(args), read_only)
+
+    def test_option_words(self) -> None:
+        table = {"verbose": "flag", "version": "flag", "value": "value", "values": "flag", "output": "writes"}
+        for word, parsed in (
+            ("--verbose", ("flag", None)),
+            ("--verbose=x", ("flag", "x")),
+            ("--verbose=", ("flag", "")),
+            ("--ver", ("flag", None)),
+            ("--val", None),
+            ("--value", ("value", None)),
+            ("--values", ("flag", None)),
+            ("--o", None),
+            ("--", None),
+            ("--x", None),
+        ):
+            with self.subTest(word=word):
+                self.assertEqual(MODULE.long_option_kinds(word, table), parsed)
+        long_options = {"value": "value", "verbose": "flag", "opt": "optional", "out": "writes"}
+        for args, read in (
+            ([], []),
+            (["x"], ["x"]),
+            (["--", "-a", "x"], ["-a", "x"]),
+            (["x", "--", "y"], ["x", "y"]),
+            (["--value", "x", "y"], ["y"]),
+            (["--value"], None),
+            (["--value=z", "y"], ["y"]),
+            (["--verbose", "x"], ["x"]),
+            (["--opt", "x"], ["x"]),
+            (["--out"], None),
+            (["--bogus"], None),
+            (["-a", "x"], ["x"]),
+            (["-ab"], []),
+            (["-w"], None),
+            (["-z"], None),
+            (["-v", "x", "y"], ["y"]),
+            (["-vx", "y"], ["y"]),
+            (["-vab", "y"], ["y"]),
+            (["-v"], None),
+            (["-av"], None),
+            (["-av", "x"], []),
+            (["-avw"], None),
+            (["-", "x"], ["-", "x"]),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(
+                    MODULE.option_words_are_read_only(
+                        args, flags="ab", values="v", writes="w", long_options=long_options
+                    ),
+                    read,
+                )
+
+
+class RunnerProgramSlotsTest(CompilesCleanly):
+    """`runner_verb_index` to `runner_program`'s npm slot, called directly."""
+
+    @staticmethod
+    def build(base: Path) -> None:
+        def manifest(folder: Path, scripts: dict[str, str]) -> None:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "package.json").write_text(json.dumps({"name": folder.name, "scripts": scripts}))
+
+        (base / "ws").mkdir()
+        (base / "ws" / "pnpm-workspace.yaml").write_text("packages:\n  - 'pkgs/*'\n")
+        manifest(base / "ws", {"rootonly": "x"})
+        manifest(base / "ws" / "pkgs" / "a", {"both": "x", "aonly": "x"})
+        manifest(base / "ws" / "pkgs" / "b", {"both": "x"})
+        (base / "ws" / "sub").mkdir()
+        manifest(base / "plain", {"pscript": "x"})
+        # A workspace with no manifest of its own, inside a package.
+        (base / "plain" / "inner").mkdir()
+        (base / "plain" / "inner" / "pnpm-workspace.yaml").write_text("packages:\n  - 'pkgs/*'\n")
+        (base / "bare").mkdir()
+        (base / "wsnopkg" / "sub").mkdir(parents=True)
+        (base / "wsnopkg" / "pnpm-workspace.yaml").write_text("packages:\n  - 'pkgs/*'\n")
+        # A pattern `workspace_packages` does not follow.
+        (base / "wsbad").mkdir()
+        (base / "wsbad" / "pnpm-workspace.yaml").write_text("packages:\n  - '!x'\n")
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+        self.build(self.base)
+
+    def program(self, name: str, where: str, words: str) -> object:
+        """`runner_program`'s answer, its paths relative to the test's folder
+        (each bin folder above it read as `^`)."""
+        found = MODULE.runner_program(name, words.split(), self.base / where)
+        if not isinstance(found, MODULE.RunnerProgram):
+            return found
+
+        def relative(place: Path | None) -> str | None:
+            if place is None:
+                return None
+            return place.relative_to(self.base).as_posix() if place.is_relative_to(self.base) else "^"
+
+        bins = [relative(place) for place in found.bins]
+        bins = [place for place in bins if place != "^"] + (["^"] if "^" in bins else [])
+        return (found.index, relative(found.folder), tuple(bins), relative(found.also), found.fetched, found.packaged)
+
+    def test_runner_verb_index(self) -> None:
+        for name, args, index in (
+            ("npm", ["-s", "x"], 1),
+            ("npm", ["-s", "-q", "x"], 2),
+            ("mise", ["-s", "x"], None),
+            ("yarn", ["-s", "x"], None),
+            ("bun", ["-s", "x"], None),
+            ("npm", [], 0),
+            ("npm", ["install", "-x"], 0),
+            ("npm", ["--prefix"], 2),
+            ("npm", ["--prefix", "-s", "x"], 2),
+            ("npm", ["--prefix", "x", "install"], 2),
+            ("npm", ["--prefix=x", "install"], 1),
+            ("npm", ["--prefix=x", "-s", "install"], 2),
+            ("npm", ["--prefix=x", "--prefix", "y", "install"], 3),
+            ("npm", ["--bogus", "install"], None),
+            ("pnpm", ["--config.x=1", "add"], 1),
+            ("pnpm", ["--config.x=1", "-r", "add"], 2),
+            ("pnpm", ["--config.x", "add"], None),
+            ("npm", ["--config.x=1", "install"], None),
+            ("mise", ["--config.x=1"], None),
+            ("yarn", ["--config.x=1"], None),
+            ("yarn", ["--x=1"], None),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(MODULE.runner_verb_index(name, args), index)
+        # A name read off a command line equals the literal, but is another object.
+        self.assertEqual(MODULE.runner_verb_index("".join(("pn", "pm")), ["--config.x=1", "add"]), 1)
+
+    def test_runner_runs_inline_program(self) -> None:
+        for name, args, inline in (
+            ("npm", ["--prefix"], False),
+            ("npm", ["-s"], False),
+            ("npx", ["node", "-e", "1"], True),
+            ("npx", ["node", "x.js"], False),
+            ("npx", ["-y", "node", "-e", "1"], True),
+            ("npm", ["--prefix", "x", "install", "node", "-e", "1"], False),
+            ("npm", ["--prefix", "x", "exec", "node", "-e", "1"], True),
+            ("npm", ["exec", "node", "-e", "1"], True),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIs(MODULE.runner_runs_inline_program(name, args), inline)
+
+    def test_interpreter_reads_program_text(self) -> None:
+        node, python = MODULE.NODE_OPTIONS, MODULE.PYTHON_OPTIONS
+        for table, args, reads in (
+            (node, [], True),
+            (node, ["--"], True),
+            (node, ["--", "-"], True),
+            (node, ["--", ""], False),
+            (node, ["--", "+"], False),
+            (node, ["--", "x.js"], False),
+            (node, ["--", "-", "x.js"], True),
+            (node, [""], False),
+            (node, ["+x"], False),
+            (node, ["-"], True),
+            (node, ["x.js", "-"], False),
+            (node, ["run"], True),
+            (node, ["run", "run"], False),
+            (node, ["run", "x.ts"], False),
+            (node, ["run", "-"], True),
+            (node, ["-v"], False),
+            (node, ["-v", "x.js"], False),
+            (node, ["-v", "-e", "1"], True),
+            (node, ["--version"], False),
+            (node, ["--version", "-"], True),
+            (node, ["--test", "--eval=1"], True),
+            (node, ["-r"], True),
+            (node, ["-r", "x"], True),
+            (node, ["-r", "x", "y.js"], False),
+            (node, ["-r", "x", "-e", "1"], True),
+            (node, ["-r", "-v"], True),
+            (node, ["-r", "data:x"], True),
+            (node, ["-r", "data:x", "y.js"], True),
+            (node, ["--import"], True),
+            (node, ["--import", "--version"], True),
+            (node, ["--import", "x", "y.js"], False),
+            (node, ["--import", "data:x", "y.js"], True),
+            (node, ["--import=data:x", "y.js"], True),
+            (node, ["--import=x", "y.js"], False),
+            (node, ["--import=x", "--version"], False),
+            (node, ["-T"], True),
+            (node, ["-T", "y.js"], False),
+            (node, ["--no-warnings", "y.js"], False),
+            (node, ["--bogus"], True),
+            (node, ["--bogus=1", "y.js"], False),
+            (node, ["-rx", "y.js"], False),
+            (node, ["-rx", "-v"], False),
+            (node, ["-r=x", "y.js"], False),
+            (node, ["-rdata:x"], True),
+            (node, ["-rdata:x", "y.js"], True),
+            (node, ["-r-data:x", "y.js"], False),
+            (node, ["-x"], True),
+            (node, ["-x", "y.js"], True),
+            (node, ["-x=1", "y.js"], True),
+            (node, ["-pe"], True),
+            (python, ["-I", "x.py"], False),
+            (python, ["-IB"], True),
+            (python, ["-IB", "-V"], False),
+            (python, ["-Ic"], True),
+            (python, ["-h", "x.py"], False),
+            (python, ["-Wignore", "x.py"], False),
+            (python, ["-W", "x", "x.py"], False),
+            (python, ["-Wdata:x", "x.py"], True),
+            (python, ["-Iq", "x.py"], False),
+        ):
+            with self.subTest(table=table is node, args=args):
+                self.assertIs(MODULE.interpreter_reads_program_text(table, args), reads)
+
+    def test_npm_sets_program_config(self) -> None:
+        for args, sets in (
+            ([], False),
+            (["--"], False),
+            (["--", "--userconfig"], False),
+            (["-", "--userconfig=x"], True),
+            (["", "--userc"], True),
+            (["+", "--node-o"], True),
+            (["-x", "--scr"], True),
+            (["--u"], True),
+            (["--g"], True),
+            (["--glob"], True),
+            (["--global"], False),
+            (["--global", "--x"], False),
+            (["--x"], False),
+            (["--=x"], True),
+            (["--NODE_O"], True),
+            (["-u"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.npm_sets_program_config(args), sets)
+
+    def test_package_scripts(self) -> None:
+        plain = self.base / "plain"
+        (plain / "sub").mkdir()
+        (self.base / "bad").mkdir()
+        (self.base / "bad" / "package.json").write_text("{")
+        (self.base / "bytes").mkdir()
+        (self.base / "bytes" / "package.json").write_bytes(b'{"scripts": {"\xff": 1}}')
+        (self.base / "folder" / "package.json").mkdir(parents=True)
+        (self.base / "list").mkdir()
+        (self.base / "list" / "package.json").write_text("[]")
+        (self.base / "other").mkdir()
+        (self.base / "other" / "package.json").write_text('{"scripts": ["a"]}')
+        none = frozenset()
+        for where, moved, scripts in (
+            ("plain/sub", None, {"pscript"}),
+            ("plain/sub", False, {"pscript"}),
+            ("plain/sub", True, none),
+            ("plain", True, {"pscript"}),
+            ("plain", False, {"pscript"}),
+            ("bare", False, none),
+            ("bare", True, none),
+            ("bad", False, none),
+            ("bad", True, none),
+            ("bytes", False, none),
+            ("bytes", True, none),
+            ("folder", False, none),
+            ("folder", True, none),
+            ("list", True, none),
+            ("other", True, none),
+        ):
+            with self.subTest(where=where, moved=moved):
+                folder = self.base / where
+                found = MODULE.package_scripts(folder) if moved is None else MODULE.package_scripts(folder, moved)
+                self.assertEqual(found, scripts)
+
+    def test_pnpm_bins(self) -> None:
+        def bins(where: str, recursive: bool, moved: bool) -> tuple[str, ...]:
+            found = MODULE.pnpm_bins(self.base / where, recursive, moved)
+            return tuple(place.relative_to(self.base).as_posix() for place in found)
+
+        for where, recursive, moved, places in (
+            ("plain", False, False, ("plain/node_modules/.bin",)),
+            ("plain", True, False, ()),
+            ("plain/sub", False, True, ("plain/sub/node_modules/.bin",)),
+            ("bare", False, False, ()),
+            ("bare", True, False, ()),
+            ("ws/pkgs/a", False, False, ("ws/pkgs/a/node_modules/.bin", "ws/node_modules/.bin")),
+            ("ws/pkgs/a", True, False, ("ws/node_modules/.bin",)),
+            ("ws/sub", False, False, ("ws/node_modules/.bin", "ws/node_modules/.bin")),
+            ("ws/sub", False, True, ("ws/sub/node_modules/.bin", "ws/node_modules/.bin")),
+            ("wsnopkg/sub", False, False, ("wsnopkg/node_modules/.bin",)),
+        ):
+            with self.subTest(where=where, recursive=recursive, moved=moved):
+                (self.base / where).mkdir(parents=True, exist_ok=True)
+                self.assertEqual(bins(where, recursive, moved), places)
+
+    def test_yarn_and_other_names(self) -> None:
+        for name, words, found in (
+            ("zz", "dlx", False),
+            ("x", "uname", False),
+            ("yarn", "dlx", None),
+            ("yarn", "run dlx", False),
+            ("yarn", "run x dlx", None),
+            ("yarn", "x dlx", None),
+            ("yarn", "a dlx", None),
+            ("yarn", "x run dlx", None),
+            ("yarn", "run dlx -- dlx", False),
+            ("yarn", "-- dlx", False),
+            ("yarn", "", False),
+            ("yarn", "add x", False),
+            ("yarn", "x run", False),
+        ):
+            with self.subTest(name=name, words=words):
+                self.assertEqual(self.program(name, "bare", words), found)
+
+    def test_pnpm_global_options(self) -> None:
+        for where, words, found in (
+            ("bare", "--reporter", False),
+            ("bare", "--dir", False),
+            ("bare", "-r", False),
+            ("bare", "recursive", False),
+            ("bare", "exec", False),
+            ("bare", "add", False),
+            ("bare", "", False),
+            ("bare", "uname", (0, "bare", (), None, False, False)),
+            ("bare", "--reporter=x add uname", False),
+            ("bare", "--reporter x add uname", False),
+            ("bare", "--reporter=x uname", (1, "bare", (), None, False, False)),
+            ("bare", "--reporter x uname", (2, "bare", (), None, False, False)),
+            ("bare", "--config.x add", None),
+            ("bare", "--config.x=1 add", False),
+            ("bare", "--config.x=1 uname", (1, "bare", (), None, False, False)),
+            ("bare", "--bogus=x add", None),
+            ("bare", "--a=x add", None),
+            ("bare", "--zz=x add", None),
+            ("bare", "--color=always add", False),
+            ("bare", "--color add", False),
+            ("bare", "-y uname", (1, "bare", (), None, False, False)),
+            ("bare", "add -x", False),
+            ("plain", "uname", (0, "plain", ("plain/node_modules/.bin",), None, False, False)),
+            ("plain", "recursive uname", (1, "plain", (), None, False, False)),
+            ("plain", "multi uname", (1, "plain", (), None, False, False)),
+            ("plain", "-r uname", (1, "plain", (), None, False, False)),
+            ("plain", "-y -r uname", (2, "plain", (), None, False, False)),
+            ("plain", "pscript", False),
+            ("plain", "recursive pscript", False),
+            ("ws", "recursive uname", (1, "ws", ("ws/node_modules/.bin",), "ws", False, False)),
+            ("ws", "-r uname", (1, "ws", ("ws/node_modules/.bin",), "ws", False, False)),
+            ("ws", "-r both", False),
+            ("ws", "-r aonly", False),
+            ("ws", "-r rootonly", (1, "ws", ("ws/node_modules/.bin",), "ws", False, False)),
+            ("ws", "-r --include-workspace-root rootonly", False),
+            ("ws", "rootonly", False),
+            ("ws/pkgs/a", "aonly", False),
+            ("wsbad", "-r uname", None),
+            ("wsbad", "uname", (0, "wsbad", ("wsbad/node_modules/.bin",), None, False, False)),
+            ("ws/pkgs/a", "-r uname", (1, "ws/pkgs/a", ("ws/node_modules/.bin",), "ws", False, False)),
+        ):
+            with self.subTest(where=where, words=words):
+                self.assertEqual(self.program("pnpm", where, words), found)
+
+    def test_pnpm_selectors(self) -> None:
+        a_bins = ("ws/pkgs/a/node_modules/.bin", "ws/node_modules/.bin")
+        inner_bins = ("plain/inner/node_modules/.bin",)
+        for where, words, found in (
+            ("ws/sub", "-w uname", (1, "ws", ("ws/node_modules/.bin", "ws/node_modules/.bin"), None, False, False)),
+            (
+                "wsnopkg/sub", "-w uname",
+                (1, "wsnopkg", ("wsnopkg/node_modules/.bin", "wsnopkg/node_modules/.bin"), None, False, False),
+            ),
+            (
+                "wsnopkg/sub", "--workspace-root uname",
+                (1, "wsnopkg", ("wsnopkg/node_modules/.bin", "wsnopkg/node_modules/.bin"), None, False, False),
+            ),
+            ("bare", "-w uname", None),
+            ("ws", "--dir missing uname", None),
+            ("ws", "--dir=missing uname", None),
+            ("ws", "-C missing uname", None),
+            ("ws", "-C=missing uname", None),
+            ("ws", "--filter a uname", (2, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "--filter=a uname", (1, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "--filter nothere uname", None),
+            ("ws", "--filter a --filter b uname", None),
+            ("ws", "-w --filter a uname", None),
+            ("ws", "--filter a -w uname", None),
+            ("ws", "--filter=nothere uname", None),
+            ("ws", "--filter=nothere both", False),
+            ("ws", "--filter=nothere aonly", None),
+            ("plain", "--filter=nothere uname", (1, "plain", (), None, False, False)),
+            ("plain", "--filter nothere uname", (2, "plain", (), None, False, False)),
+            ("plain", "--filter=nothere pscript", False),
+            ("ws", "--dir pkgs/a uname", (2, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "--dir=pkgs/a uname", (1, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "--dir pkgs/a both", False),
+            ("ws", "--dir pkgs/a rootonly", (2, "ws/pkgs/a", a_bins, None, False, False)),
+            ("plain", "--dir missing uname", None),
+            ("plain", "--dir=missing uname", None),
+            ("plain", "-C missing uname", None),
+            ("plain", "--filter a --filter b uname", None),
+            ("plain", "-w --filter a uname", None),
+            ("plain", "--filter a -w uname", None),
+            ("plain", "--filter a --reporter x -w uname", None),
+            ("plain/inner", "-r --include-workspace-root pscript", (2, "plain/inner", inner_bins, "plain/inner", False, False)),
+            ("plain/inner", "-r pscript", (1, "plain/inner", inner_bins, "plain/inner", False, False)),
+            ("plain/inner", "pscript", False),
+        ):
+            with self.subTest(where=where, words=words):
+                self.assertEqual(self.program("pnpm", where, words), found)
+
+    def test_pnpm_settings_and_fail_closed_verbs(self) -> None:
+        for words, found in (
+            ("config set x", None),
+            ("config delete x", None),
+            ("config get x", False),
+            ("config", False),
+            ("c", False),
+            ("c set x", None),
+            ("set x", None),
+            ("-r config set x", None),
+            ("-r config get x", False),
+            ("-r c", False),
+            ("--reporter x config set y", None),
+            ("--reporter x config delete y", None),
+            ("--reporter x config get y", False),
+            ("-r -r -r config set y", None),
+            ("-r -r -r config get y", False),
+            ("-r -r config set y", None),
+            ("with 1 x", None),
+            ("create x", None),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(self.program("pnpm", "bare", words), found)
+
+    def test_pnpm_exec_and_dlx_slot(self) -> None:
+        a_bins = ("ws/pkgs/a/node_modules/.bin", "ws/node_modules/.bin")
+        plain_bins = ("plain/node_modules/.bin",)
+        for where, words, found in (
+            ("plain", "exec uname", (1, "plain", plain_bins, None, False, False)),
+            ("plain", "dlx uname", (1, "plain", (), None, True, False)),
+            ("plain", "-r exec uname", (2, "plain", (), None, False, False)),
+            ("plain", "-r dlx uname", (2, "plain", (), None, True, False)),
+            ("plain", "-r -r exec uname", (3, "plain", (), None, False, False)),
+            ("plain", "--reporter x exec uname", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec --package x uname", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec --package=x uname", (2, "plain", plain_bins, None, False, False)),
+            ("plain", "dlx --package x uname", (3, "plain", (), None, True, True)),
+            ("plain", "dlx --package=x uname", (2, "plain", (), None, True, True)),
+            ("plain", "dlx -y --package x uname", (4, "plain", (), None, True, True)),
+            ("plain", "dlx --package x -y uname", (4, "plain", (), None, True, True)),
+            ("plain", "dlx -y uname", (2, "plain", (), None, True, False)),
+            ("plain", "dlx --reporter x uname", (3, "plain", (), None, True, False)),
+            ("plain", "dlx --allow-build x uname", (3, "plain", (), None, True, False)),
+            ("plain", "dlx --cpu x uname", (3, "plain", (), None, True, False)),
+            ("plain", "exec --cpu x uname", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec -- -x", (2, "plain", plain_bins, None, False, False)),
+            ("plain", "exec -- uname", (2, "plain", plain_bins, None, False, False)),
+            ("plain", "exec -y -- -x", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec --", False),
+            ("plain", "exec -y --", False),
+            ("plain", "exec - uname", None),
+            ("plain", "exec -y", False),
+            ("plain", "exec --reporter", False),
+            ("plain", "exec --reporter x", False),
+            ("plain", "exec --reporter -y", False),
+            ("plain", "exec --reporter=x -y uname", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec --reporter -y uname", (3, "plain", plain_bins, None, False, False)),
+            ("plain", "exec --dir", None),
+            ("plain", "exec --dir sub uname", (3, "plain/sub", ("plain/sub/node_modules/.bin",), None, False, False)),
+            ("plain", "exec -C=sub uname", (2, "plain/sub", ("plain/sub/node_modules/.bin",), None, False, False)),
+            ("ws", "exec --dir pkgs/a uname", (3, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "exec --dir=pkgs/a uname", (2, "ws/pkgs/a", a_bins, None, False, False)),
+            ("ws", "exec --dir $X uname", None),
+            ("ws", "--dir pkgs/a exec --dir pkgs/b uname", None),
+            ("ws", "-w exec --dir pkgs/b uname", None),
+            ("ws", "exec --filter a uname", (3, "ws", (), "ws", False, False)),
+            ("ws", "exec -r uname", (2, "ws", (), "ws", False, False)),
+            ("ws", "exec -w uname", (2, "ws", (), "ws", False, False)),
+            ("ws", "-r exec uname", (2, "ws", ("ws/node_modules/.bin",), "ws", False, False)),
+            ("ws", "dlx uname", (1, "ws", (), None, True, False)),
+            ("plain", "exec --bogus uname", None),
+            ("plain", "exec --bogus=1 uname", None),
+            ("plain", "exec -y uname", (2, "plain", plain_bins, None, False, False)),
+            ("plain", "exec uname -x", (1, "plain", plain_bins, None, False, False)),
+        ):
+            with self.subTest(where=where, words=words):
+                self.assertEqual(self.program("pnpm", where, words), found)
+
+    def test_npm_and_npx(self) -> None:
+        up = ("bare/node_modules/.bin", "node_modules/.bin", "^")
+        for name, words, found in (
+            ("npm", "", False),
+            ("npm", "-s", False),
+            ("npm", "--prefix", False),
+            ("npm", "--prefix=x", False),
+            ("npm", "--prefix x", False),
+            ("npm", "--bogus exec x", None),
+            ("npm", "--userconfig x exec x", None),
+            ("npm", "exec uname", (1, "bare", up, None, True, False)),
+            ("npm", "x uname", (1, "bare", up, None, True, False)),
+            ("npm", "-s exec uname", (2, "bare", up, None, True, False)),
+            ("npm", "-s -q exec uname", (3, "bare", up, None, True, False)),
+            ("npm", "--loglevel x exec uname", (3, "bare", up, None, True, False)),
+            ("npm", "--prefix x exec uname", (3, "bare", (), None, True, False)),
+            ("npm", "--prefix=x exec uname", (2, "bare", (), None, True, False)),
+            ("npm", "--prefix=x -s exec uname", (3, "bare", (), None, True, False)),
+            ("npm", "--prefix -s exec uname", (3, "bare", (), None, True, False)),
+            ("npm", "-w x exec uname", (3, "bare", (), None, True, False)),
+            ("npm", "init", False),
+            ("npm", "init x", None),
+            ("npm", "init -y", False),
+            ("npm", "-s init", False),
+            ("npm", "-s init -y", False),
+            ("npm", "-s init x", None),
+            ("npm", "-s -q init", False),
+            ("npm", "create x", None),
+            ("npm", "innit x", None),
+            ("npm", "explore x -- ls", None),
+            ("npm", "view x", False),
+            ("npm", "config set x", None),
+            ("npm", "config delete x", None),
+            ("npm", "config get x", False),
+            ("npm", "config", False),
+            ("npm", "c", False),
+            ("npm", "c set x", None),
+            ("npm", "set x", None),
+            ("npm", "-s config set x", None),
+            ("npm", "-s config get x", False),
+            ("npm", "--prefix x config set y", None),
+            ("npm", "--prefix x config get y", False),
+            ("npm", "-s -q -y config set x", None),
+            ("npm", "exec", False),
+            ("npm", "exec --", False),
+            ("npm", "exec -- -x", (2, "bare", up, None, True, False)),
+            ("npm", "exec -- uname", (2, "bare", up, None, True, False)),
+            ("npm", "exec -y -- -x", (3, "bare", up, None, True, False)),
+            ("npm", "exec - uname", None),
+            ("npm", "exec -p x uname", (3, "bare", (), None, True, True)),
+            ("npm", "exec -p=x uname", (2, "bare", (), None, True, True)),
+            ("npm", "exec -p", False),
+            ("npm", "exec -p -y", False),
+            ("npm", "exec -p -y uname", (3, "bare", (), None, True, True)),
+            ("npm", "exec -p=x -y uname", (3, "bare", (), None, True, True)),
+            ("npm", "exec --ws uname", (2, "bare", (), None, True, False)),
+            ("npm", "exec --workspaces uname", (2, "bare", (), None, True, False)),
+            ("npm", "exec -y uname", (2, "bare", up, None, True, False)),
+            ("npm", "exec --bogus uname", None),
+            ("npm", "exec -w x uname", (3, "bare", (), None, True, False)),
+            ("npm", "exec --allow-scripts x uname", (3, "bare", up, None, True, False)),
+            ("npm", "exec uname -x", (1, "bare", up, None, True, False)),
+            ("npx", "", False),
+            ("npx", "uname", (0, "bare", up, None, True, False)),
+            ("npx", "-y uname", (1, "bare", up, None, True, False)),
+            ("npx", "-s uname", None),
+            ("npx", "--ws uname", (1, "bare", (), None, True, False)),
+            ("npx", "-p x uname", (2, "bare", (), None, True, True)),
+            ("npx", "-p=x -y uname", (2, "bare", (), None, True, True)),
+            ("npx", "--", False),
+            ("npx", "-- uname", (1, "bare", up, None, True, False)),
+            ("npx", "--userconfig x", None),
+            ("npx", "init x", (0, "bare", up, None, True, False)),
+            ("npx", "config set x", (0, "bare", up, None, True, False)),
+        ):
+            with self.subTest(name=name, words=words):
+                self.assertEqual(self.program(name, "bare", words), found)
+
+
+class TextToolsAndCurlTest(CompilesCleanly):
+    def test_xargs(self) -> None:
+        for args, read_only in (
+            ([], True),
+            (["ls"], True),
+            (["ls", "-Q"], True),
+            (["rm"], False),
+            (["/bin/ls"], False),
+            (["--", "ls"], True),
+            (["--", "rm"], False),
+            (["--"], True),
+            (["-0", "ls"], True),
+            (["-n", "1", "ls"], True),
+            (["-n1", "ls"], True),
+            (["-n"], False),
+            (["-n", "$x", "ls"], False),
+            (["-I", "{}", "ls"], True),
+            (["-0n", "1", "ls"], True),
+            (["-i", "ls"], True),
+            (["-Q", "ls"], False),
+            (["--null", "ls"], True),
+            (["--max-args", "1", "ls"], True),
+            (["--max-args"], False),
+            (["--max-args=1", "ls"], True),
+            (["--bogus", "ls"], False),
+            (["$x"], False),
+            (["-0", "-n", "1", "-r", "ls"], True),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.xargs_is_read_only(args), read_only)
+
+    def test_tee_file_base64_openssl(self) -> None:
+        for args, read_only in (
+            ([], True),
+            (["/dev/null"], True),
+            (["-a", "/dev/null"], True),
+            (["-ai", "/dev/null"], True),
+            (["--append", "/dev/null"], True),
+            (["--output-error", "/dev/null"], True),
+            (["--output-error=warn", "/dev/null"], True),
+            (["--", "/dev/null"], True),
+            (["--", "-a"], False),
+            (["--", "--", "/dev/null"], False),
+            (["/dev/null", "--", "-a"], False),
+            (["-", "/dev/null"], False),
+            (["x"], False),
+            (["-x"], False),
+        ):
+            with self.subTest(tee=args):
+                self.assertIs(MODULE.tee_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["x"], True),
+            (["--", "-C"], True),
+            (["-C", "x"], False),
+            (["-bC"], False),
+            (["-b"], True),
+            (["--compile"], False),
+            (["--com=x"], False),
+            (["--=x"], False),
+            (["--brief"], True),
+        ):
+            with self.subTest(file=args):
+                self.assertIs(MODULE.file_is_read_only(args), read_only)
+        for args, read_only in (
+            ([], True),
+            (["-d"], True),
+            (["-d", "x"], True),
+            (["x", "y"], False),
+            (["-"], True),
+            (["-o", "x"], False),
+        ):
+            with self.subTest(base64=args):
+                self.assertIs(MODULE.base64_is_read_only(args), read_only)
+        for args, read_only in (
+            (["x509"], True),
+            (["x509", "-noout", "-text"], True),
+            (["x509", "-in", "c.pem", "-noout"], True),
+            (["x509", "-in"], False),
+            (["x509", "-out", "x"], False),
+            (["x509", "-noout", "-out", "x"], False),
+            (["req"], False),
+            (["zzz"], False),
+            ([], False),
+        ):
+            with self.subTest(openssl=args):
+                self.assertIs(MODULE.openssl_is_read_only(args), read_only)
+
+    def test_curl(self) -> None:
+        for option, value, read_only in (
+            ("-w", "code", True),
+            ("-w", "@f", False),
+            ("-w", "%output{x}", False),
+            ("-w", "$x", False),
+            ("-X", "GET", True),
+            ("-X", "POST", False),
+            ("-o", "/dev/null", True),
+            ("-o", "x", False),
+            ("-H", "x", True),
+        ):
+            with self.subTest(option=option, value=value):
+                self.assertIs(MODULE.curl_value_is_read_only(option, value), read_only)
+        with mock.patch.object(MODULE, "curl_inherits_writes", return_value=False):
+            for args, read_only in (
+                (["https://x"], True),
+                (["x"], False),
+                (["-s", "https://x"], True),
+                (["-sS", "https://x"], True),
+                (["-sSo", "/dev/null", "https://x"], True),
+                (["-o/dev/null", "https://x"], True),
+                (["-o", "x", "https://x"], False),
+                (["-o"], False),
+                (["-sZ", "https://x"], False),
+                (["-H", "a: b", "-s", "https://x"], True),
+                (["--silent", "https://x"], True),
+                (["--output", "/dev/null", "https://x"], True),
+                (["--output", "x", "https://x"], False),
+                (["--output"], False),
+                (["--bogus", "https://x"], False),
+                (["-", "https://x"], False),
+                (["--header", "a: b", "--fail", "https://x"], True),
+            ):
+                with self.subTest(curl=args):
+                    self.assertIs(MODULE.curl_is_read_only(args), read_only)
+        for segments, unproven in (
+            ([["ls"]], False),
+            ([["zz", "-K", "x"]], False),
+            ([["aa", "-K", "x"]], False),
+            ([["curl", "-K", "x"]], True),
+            ([["/usr/bin/curl", "-sK", "x"]], True),
+            ([["env", "-K", "curl", "u"]], False),
+            ([["a", "-K", "b", "curl", "u"]], False),
+            ([["curl", "--config", "x"]], True),
+            ([["curl", "--c", "x"]], True),
+            ([["curl", "--con=x"]], True),
+            ([["curl", "-w", "@f", "u"]], True),
+            ([["curl", "-w@f", "u"]], True),
+            ([["curl", "-sw", "@f"]], True),
+            ([["curl", "-w", "%{x}", "u"]], False),
+            ([["curl", "--write-out", "@f"]], True),
+            ([["curl", "--wr", "@f"]], True),
+            ([["curl", "--w", "@f"]], False),
+            ([["curl", "--write-out", "x", "-K", "y"]], True),
+            ([["curl", "u", "%output{x}"]], True),
+            ([["ls"], ["curl", "-K", "x"]], True),
+            ([["ls", "-K"], ["curl", "u"]], False),
+        ):
+            with self.subTest(segments=segments):
+                self.assertIs(MODULE.curl_config_is_unproven(segments), unproven)
+
+    def test_awk(self) -> None:
+        for args, read_only in (
+            (["NR==1"], True),
+            (["NR==1", "f"], True),
+            ([], False),
+            (["-F", ":", "NR==1"], True),
+            (["-F:", "NR==1"], True),
+            (["-v", "a=1", "NR==1"], True),
+            (["-va=1", "NR==1"], True),
+            (["-F"], False),
+            (["-x", "NR==1"], False),
+            (["--", "NR==1"], False),
+            (["-f", "p"], False),
+            (["$x"], False),
+            (["-", "x"], True),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(bool(MODULE.awk_is_read_only(args)), read_only)
+
+    def test_option_ends(self) -> None:
+        for args, read_only in (
+            (["+"], False),
+            (["+", "cat"], False),
+            (["--", "cat", "-n"], True),
+            (["--null", "rm"], False),
+            (["--replace", "rm"], False),
+            (["--max-args=1", "cat"], True),
+            (["--max-args", "1", "cat"], True),
+            (["-n1", "rm"], False),
+            (["-n1", "cat"], True),
+            (["-iz", "cat"], True),
+        ):
+            with self.subTest(xargs=args):
+                self.assertIs(MODULE.xargs_is_read_only(args), read_only)
+        for args, read_only in (
+            (["-a", "x"], False),
+            (["-a", "/dev/null"], True),
+            (["-z"], False),
+            (["-"], False),
+            (["--", "-a"], False),
+            (["--", "/dev/null"], True),
+        ):
+            with self.subTest(tee=args):
+                self.assertIs(MODULE.tee_is_read_only(args), read_only)
+        self.assertIs(MODULE.file_is_read_only(["+", "-C"]), False)
+        self.assertIs(MODULE.curl_value_is_read_only("-H", "@headers"), True)
+        self.assertIs(MODULE.curl_value_is_read_only("-w", "@format"), False)
+        with mock.patch.object(MODULE, "curl_inherits_writes", return_value=False):
+            self.assertIs(MODULE.curl_is_read_only(["--silent", "--bogus"]), False)
+        self.assertIs(MODULE.printf_is_read_only([]), True)
+
+
+class RunnersAndPnpmSelectorsTest(CompilesCleanly):
+    """`pnpm exec`'s program, pnpm's selected folder and its workspace,
+    pariksha's reading checks, the generic operand reader, and the runners'
+    shell modes and interpreter words."""
+
+    @staticmethod
+    def write(path: Path, text: str | bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(text, bytes):
+            path.write_bytes(text)
+        else:
+            path.write_text(text, encoding="utf-8")
+
+    def package(self, folder: Path, name: object) -> None:
+        self.write(folder / "package.json", json.dumps({"name": name}))
+
+    def test_pnpm_exec_program_index(self) -> None:
+        for name, args, index in (
+            ("pnpm", ["exec", "x"], 1),
+            ("pnpm", ["exec", "--", "x"], 2),
+            # Names sorting below and above `pnpm`.
+            ("npx", ["exec", "x"], None),
+            ("yarn", ["exec", "x"], None),
+            ("pnpm", ["run", "x"], None),
+            ("pnpm", ["exec"], None),
+            ("pnpm", ["exec", "--"], None),
+            # A first word sorting below `--` is the program.
+            ("pnpm", ["exec", "!x", "y"], 1),
+            ("pnpm", ["exec", "-x"], None),
+            ("pnpm", ["exec", "--", "-x"], None),
+            ("pnpm", ["exec", "a=b"], None),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(MODULE.pnpm_exec_program_index(name, args), index)
+
+    def test_pnpm_slot_is_unplaced(self) -> None:
+        for verb, words, unplaced in (
+            ("exec", [], False),
+            ("exec", ["x", "-w"], False),
+            ("exec", ["--", "-w"], False),
+            ("exec", ["-w"], True),
+            # Words sorting below `--` that are no `--`.
+            ("exec", ["-"], True),
+            ("exec", ["-!"], True),
+            # A value at the end, spaced or attached.
+            ("exec", ["--reporter"], False),
+            ("exec", ["--reporter", "-w"], False),
+            ("exec", ["--reporter", "-w", "-w"], True),
+            ("exec", ["--reporter=silent", "-w"], True),
+            ("exec", ["--reporter=silent", "x"], False),
+            ("exec", ["-y", "-w"], True),
+            ("exec", ["-y", "x"], False),
+            ("exec", ["-y=1"], True),
+            # Only `--color` takes an attached value among the flags.
+            ("exec", ["--color"], False),
+            ("exec", ["--color=always"], False),
+            ("exec", ["--color=always", "-w"], True),
+            ("exec", ["--a=1"], True),
+            ("exec", ["--z=1"], True),
+            ("exec", ["--stream=1"], True),
+            ("run", ["--if-present"], False),
+            ("run", ["--if-present", "-w"], True),
+            ("pack", ["x"], True),
+            ("pack", ["--"], True),
+            ("pack", ["--pack-destination", "out"], False),
+            ("pack", ["--pack-destination", "out", "-w"], True),
+            ("pack", ["--out=x.tgz"], False),
+            ("pack", ["--dry-run=1"], True),
+        ):
+            with self.subTest(verb=verb, words=words):
+                self.assertEqual(MODULE.pnpm_slot_is_unplaced(verb, words), unplaced)
+
+    def test_workspace_packages(self) -> None:
+        def found(yaml: str | bytes | None, packages: dict[str, object], dirs: tuple[str, ...] = ()):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if yaml is not None:
+                    self.write(root / "pnpm-workspace.yaml", yaml)
+                for folder, name in packages.items():
+                    if isinstance(name, str) and name.startswith("raw:"):
+                        self.write(root / folder / "package.json", name[4:])
+                    else:
+                        self.package(root / folder, name)
+                for folder in dirs:
+                    (root / folder).mkdir(parents=True)
+                result = MODULE.workspace_packages(root)
+                if result is None:
+                    return None
+                return [(folder.relative_to(root).as_posix(), name) for folder, name in result]
+
+        for yaml, packages, dirs, expected in (
+            (None, {}, (), None),
+            (b"packages:\n  - \xff\n", {}, (), None),
+            # Items before the list are no packages.
+            ("  - x\npackages:\n  - a\n", {"x": "x", "a": "a"}, (), [("a", "a")]),
+            ("packages:\n  - a-b # note\n", {"a-b": "ab"}, (), [("a-b", "ab")]),
+            ("packages:\n  - 'a'\n  - \"b\"\n", {"a": "a", "b": "b"}, (), [("a", "a"), ("b", "b")]),
+            # A top-level key ends the list; a blank or an indented line does not.
+            ("packages:\n  - a\nother:\n  - b\n", {"a": "a", "b": "b"}, (), [("a", "a")]),
+            ("packages:\n  - a\n\n  - b\n", {"a": "a", "b": "b"}, (), [("a", "a"), ("b", "b")]),
+            ("packages:\n  - a\n  # c\n  - b\n", {"a": "a", "b": "b"}, (), [("a", "a"), ("b", "b")]),
+            ("packages:\n  - a\n# c\n  - b\n", {"a": "a", "b": "b"}, (), [("a", "a"), ("b", "b")]),
+            # Patterns this reading does not follow.
+            ("packages:\n  - '!a'\n", {"a": "a"}, (), None),
+            ("packages:\n  - x/y*/z\n", {}, (), None),
+            ("packages:\n  - x*/y/z\n", {}, (), None),
+            ("packages:\n  - ../x\n", {}, (), None),
+            ("packages:\n  - a/b*\n", {}, (), None),
+            # `*` lists the folder; a name sorting below `*` is a folder.
+            ("packages:\n  - a/b/*\n", {"a/b/c": "c", "a/d": "d"}, ("a/b/e",), [("a/b/c", "c")]),
+            ("packages:\n  - '%p'\n", {"other": "o"}, (), []),
+            ("packages:\n  - missing/*\n  - b\n", {"b": "b"}, (), [("b", "b")]),
+            ("packages:\n  - a\n  - b\n  - c\n  - d\n", {"a": "raw:[]", "b": "raw:{", "c": None, "d": "d"}, (), [("d", "d")]),
+        ):
+            with self.subTest(yaml=yaml):
+                self.assertEqual(found(yaml, packages, dirs), expected)
+
+    def test_pnpm_folder_unplaced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub").mkdir()
+            for args, unplaced in (
+                ([], False),
+                (["--dir"], False),
+                (["pack"], False),
+                (["pack", "x", "--dir", "a"], True),
+                (["exec", "--dir", "a"], False),
+                (["run", "--dir", "a"], False),
+                (["-r", "pack", "--dir", "a"], True),
+                (["--color", "pack", "-C", "x"], True),
+                (["--reporter=x", "pack", "--dir=a"], True),
+                (["--reporter", "silent", "pack", "--dir", "a"], True),
+                (["--reporter", "pack", "--dir", "a"], False),
+                (["--dir", "missing", "pack"], True),
+                (["--dir", "sub", "exec", "-w"], True),
+                (["--dir", "sub", "exec", "x"], False),
+                (["--dir", "sub", "pack"], False),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(MODULE.pnpm_folder_unplaced(args, root), unplaced)
+
+    def test_pnpm_selected_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "sub").mkdir()
+            self.package(root / "pkg", "pkg")
+            self.write(root / "pnpm-workspace.yaml", "packages:\n  - packages/*\n")
+            for folder, name in (
+                ("server", "@app/server"), ("web", "web"), ("space", "a b"), ("deep", "@s/a/b"),
+                ("bare", "@foo"), ("empty", "@e/"), ("twin1", "twin"), ("twin2", "twin"),
+            ):
+                self.package(root / "packages" / folder, name)
+            sub, pkg = root / "sub", root / "pkg"
+            web, server = root / "packages/web", root / "packages/server"
+            unplaced = MODULE.PNPM_UNPLACED
+            brace = MODULE.ShellWord("{./a", (True, False, False, False))
+            for args, expected in (
+                ([], None),
+                (["exec", "x"], None),
+                (["--dir", "sub", "exec", "x"], (sub, 2)),
+                (["--dir=sub", "exec", "x"], (sub, 1)),
+                (["-C", "sub", "run", "s"], (sub, 2)),
+                (["--dir", "sub", "pack"], (sub, 2)),
+                (["--dir", "{./sub}", "exec", "x"], (sub, 2)),
+                (["--dir", "sub", "exec", "--reporter", "silent", "x"], (sub, 2)),
+                (["--dir", "sub", "exec", "--", "-w"], (sub, 2)),
+                (["--dir", "sub", "exec", "-w"], unplaced),
+                (["--dir=sub", "exec", "-w"], unplaced),
+                # No subcommand, no value, a second selector, another option.
+                (["-C"], None),
+                (["--dir"], None),
+                (["--dir", "sub"], None),
+                (["--dir", "sub", "build"], None),
+                (["--dir=", "sub", "exec"], None),
+                (["--dir", "", "exec"], None),
+                (["--dir", "sub", "--dir", "sub", "exec"], None),
+                (["--dir", "sub", "-F", "web", "exec"], None),
+                (["--dir", "sub", "-r", "exec"], None),
+                (["-r", "--dir", "sub", "exec"], None),
+                (["-Csub", "exec"], None),
+                (["--dirx=sub", "exec"], None),
+                (["-C=sub", "exec"], None),
+                (["--dir", "missing", "exec"], None),
+                (["--dir", "$x", "exec"], None),
+                (["--dir", "{./su*}", "exec"], None),
+                (["--dir", brace, "exec", "x"], None),
+                # `--filter` by path needs a package there.
+                (["--filter", "./pkg", "exec", "x"], (pkg, 2)),
+                (["--filter={./pkg}", "exec", "x"], (pkg, 1)),
+                (["--filter", "./pkg", "run", "s"], (pkg, 2)),
+                (["--filter=./pkg", "exec", "-w"], unplaced),
+                (["-F", "./sub", "exec", "x"], None),
+                (["--filter", "./pkg", "pack"], None),
+                (["-F", "./pkg", "pack"], None),
+                # `--filter` by one package's name, with or without its scope.
+                (["--filter", "web", "exec", "x"], (web, 2)),
+                (["-F", "web", "run", "s"], (web, 2)),
+                (["--filter", "server", "run", "s"], (server, 2)),
+                (["--filter", "@app/server", "exec", "x"], (server, 2)),
+                (["--filter=web", "exec", "-w"], unplaced),
+                (["-F", "web", "exec", "-w"], unplaced),
+                (["--filter", "web", "pack"], None),
+                (["--filter", "a b", "exec", "x"], None),
+                (["--filter", "-x", "exec", "x"], None),
+                (["--filter", ".web", "exec", "x"], None),
+                (["--filter", "b", "exec", "x"], None),
+                (["--filter", "x", "exec", "y"], None),
+                (["--filter", "twin", "exec", "y"], None),
+                (["--filter=", "exec", "x"], None),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(MODULE.pnpm_selected_directory(args, root), expected)
+        with tempfile.TemporaryDirectory() as tmp:
+            # No workspace above: a name selects nothing.
+            self.assertIsNone(MODULE.pnpm_selected_directory(["--filter", "web", "exec", "x"], Path(tmp)))
+
+    def test_pariksha_readers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.write(
+                root / "pariksha/package.json",
+                json.dumps({"name": MODULE.PARIKSHA_PACKAGE, "bin": {"pariksha": "./dist/cli.js"}}),
+            )
+            for name in ("pariksha/src/cli.ts", "pariksha/dist/cli.js", "pariksha/other.ts",
+                         "other/src/cli.ts", "noname/src/cli.ts", "dirpkg/cli.js",
+                         "badjson/cli.js", "badbytes/cli.js", "loose/cli.js"):
+                self.write(root / name, "")
+            self.package(root / "other", "@a/x")
+            self.write(root / "noname/package.json", "{}")
+            (root / "dirpkg/package.json").mkdir()
+            self.write(root / "badjson/package.json", "{")
+            self.write(root / "badbytes/package.json", b"\xff")
+            for script, cli in (
+                ("pariksha/src/cli.ts", True),
+                ("pariksha/dist/cli.js", True),
+                ("pariksha/other.ts", False),
+                ("pariksha", False),
+                ("other/src/cli.ts", False),
+                ("noname/src/cli.ts", False),
+                ("dirpkg/cli.js", False),
+                ("badjson/cli.js", False),
+                ("badbytes/cli.js", False),
+                ("loose/cli.js", False),
+                ("missing.js", False),
+                ("$x", False),
+                ("", False),
+            ):
+                with self.subTest(script=script):
+                    self.assertIs(MODULE.pariksha_cli_file(script, root), cli)
+            cli = "pariksha/src/cli.ts"
+            for words, values in (
+                (["pariksha", "boundary", "--root", "."], {3}),
+                (["node", cli, "boundary", "--root", "."], {4}),
+                (["pariksha", "own-provenance", "--config", "c", "--root", "r"], {3, 5}),
+                (["pariksha", "boundary", "--root", "a", "--deny", "b"], {3, 5}),
+                # Names sorting above `pariksha`, between `node` and it, and
+                # below `node`.
+                (["zzz", "boundary", "--root", "."], set()),
+                (["abc", cli, "boundary", "--root", "."], set()),
+                (["npx", cli, "boundary", "--root", "."], set()),
+                (["node", "other/src/cli.ts", "boundary", "--root", "."], set()),
+                ([], set()),
+                (["node"], set()),
+                (["node", cli], set()),
+                (["pariksha"], set()),
+                (["pariksha", "boundary"], set()),
+                (["pariksha", "lint", "--root", "."], set()),
+                (["pariksha", "boundary", "--root"], set()),
+                (["pariksha", "boundary", "--root", "$x"], set()),
+                (["pariksha", "boundary", "--root", "-a"], set()),
+                (["pariksha", "boundary", "--root", "a", "--deny", "-b"], set()),
+                (["pariksha", "boundary", "--root", "-a", "--deny", "b"], set()),
+                (["pariksha", "boundary", "--config", "a"], set()),
+                (["pariksha", "boundary", "--root", "a", "--root"], set()),
+            ):
+                with self.subTest(words=words):
+                    self.assertEqual(MODULE.pariksha_read_values(words, root), frozenset(values))
+
+    def test_generic_mutation_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sub = root / "sub"
+            sub.mkdir()
+            for name, args, kwargs, expected in (
+                # The selected folder's words, and the selector's own.
+                ("pnpm", ["--dir=./sub", "exec", "./tool", "a/b"], {}, [sub, sub / "tool", sub / "a/b"]),
+                ("pnpm", ["--dir", "sub", "exec", "--", "pariksha", "boundary", "--root", ".."], {}, []),
+                ("pnpm", ["--dir", "sub", "exec", "pariksha", "boundary", "--root", ".."], {}, []),
+                ("pnpm", ["--dir", "sub", "exec", "+x", "pariksha", "boundary", "--root", ".."], {}, [root]),
+                ("pnpm", ["--dir", "sub", "exec", "--", "+x", "pariksha", "boundary", "--root", ".."], {}, [root]),
+                ("pnpm", ["--dir", "sub", "run", "pariksha", "boundary", "--root", ".."], {}, [root]),
+                ("pnpm", ["--dir", "sub", "run", "x"], {}, []),
+                ("pnpm", ["--dir", "sub", "pack"], {}, [sub]),
+                ("pnpm", ["--dir", "sub", "exec"], {}, []),
+                ("pnpm", ["--dir", "sub", "exec", "--"], {}, []),
+                ("pnpm", ["--dir", "sub", "exec", "-w"], {}, None),
+                ("pnpm", ["--dir", "sub", "exec", "./a/$x"], {}, None),
+                # Only pnpm selects a folder.
+                ("yarn", ["--dir", "sub", "exec", "x/y"], {}, [root / "x/y"]),
+                ("npm", ["--dir", "sub", "exec", "x/y"], {}, [root / "x/y"]),
+                ("pnpm", ["pack", "--dir", "x"], {}, None),
+                ("yarn", ["pack", "--dir", "x"], {}, []),
+                ("npm", ["pack", "--dir", "x"], {}, []),
+                # Turbo's filters, under `turbo run` and `pnpm turbo run` only.
+                ("turbo", ["run", "build", "--filter=./a"], {}, []),
+                ("turbo", ["run", "--filter=./a", "./b"], {}, [root / "b"]),
+                ("turbo", ["run", "./x"], {}, [root / "x"]),
+                ("turbo", ["build", "--filter=./a"], {}, [root / "a"]),
+                ("turbo", ["zz", "--filter=./a"], {}, [root / "a"]),
+                ("turbo", ["a", "--filter=./x"], {}, [root / "x"]),
+                ("yarn", ["run", "--filter=./a"], {}, [root / "a"]),
+                ("npm", ["run", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["run", "x", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["turbo", "run", "--filter=./a"], {}, []),
+                ("pnpm", ["turbo", "run", "x", "--filter=./a", "./b"], {}, [root / "b"]),
+                ("npm", ["turbo", "run", "--filter=./a"], {}, [root / "a"]),
+                ("yarn", ["turbo", "run", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["x", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["turbo", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["turbo", "zz", "--filter=./a"], {}, [root / "a"]),
+                ("pnpm", ["turbo", "a", "--filter=./x"], {}, [root / "x"]),
+                # A reading pariksha check's values; the program word.
+                ("pnpm", ["exec", "pariksha", "boundary", "--root", "a/b", "--deny", "c/d"], {}, []),
+                ("pnpm", ["exec", "./tool", "a/b"], {}, [root / "a/b"]),
+                ("x", ["./tool", "a/b"], {}, [root / "tool", root / "a/b"]),
+                # Expansions and attached options.
+                ("x", ["--x=$y"], {}, None),
+                ("x", ["$y"], {}, None),
+                ("x", ["-$y"], {}, []),
+                ("x", ["-o/tmp/x"], {}, None),
+                ("x", ["--o=./x"], {}, [root / "x"]),
+                ("x", ["a/~b"], {"read_namespaces": (root,)}, None),
+                ("x", ["a/~b"], {}, None),
+                ("x", ["./a", "./b/c"], {"read_namespaces": (root / "b",)}, [root / "a"]),
+                ("x", ["./a", "./b/c"], {}, [root / "a", root / "b/c"]),
+            ):
+                with self.subTest(name=name, args=args):
+                    self.assertEqual(MODULE.generic_mutation_paths(name, args, root, **kwargs), expected)
+
+    def test_runner_runs_shell_program(self) -> None:
+        for name, args, shell in (
+            ("foo", ["x"], False),
+            ("foo", ["sh", "-c", "x"], True),
+            ("npm", ["exec", "-c", "x"], True),
+            ("npm", ["-y", "exec", "-c", "x"], True),
+            ("npm", ["run", "-c", "y"], False),
+            ("npm", ["x", "-c", "y"], True),
+            ("pnpm", ["exec", "-c", "x"], True),
+            ("pnpm", ["dlx", "x"], False),
+            ("yarn", ["exec", "x"], True),
+            ("yarn", ["x"], False),
+            ("npx", [], False),
+            ("npx", ["--", "-c"], False),
+            ("npx", ["vitest", "-c", "f"], False),
+            ("npx", ["-c", "x"], True),
+            # `-` alone is a bare word; one sorting below `--` is an option.
+            ("npx", ["-"], False),
+            ("npx", ["-!"], True),
+            ("mise", ["exec", "-", "-c", "x"], True),
+            ("mise", ["exec", "node@20", "-c", "x"], True),
+            ("mise", ["exec", "node@20"], False),
+            # Values, spaced and attached.
+            ("npx", ["--package"], False),
+            ("npx", ["--package", "-c"], False),
+            ("npx", ["--package", "x", "-c", "y"], True),
+            ("npx", ["--package=x", "-c", "y"], True),
+            ("npx", ["--package=x"], False),
+            # Flags and clusters of them.
+            ("npx", ["-y", "-c", "x"], True),
+            ("npx", ["-y"], False),
+            ("npx", ["-x"], True),
+            ("npx", ["-z"], True),
+            ("npx", ["-zy"], True),
+            ("npx", ["-yz"], True),
+            ("npx", ["-yy"], False),
+            ("npx", ["-yy", "-c", "x"], True),
+            ("npx", ["-=x"], True),
+            ("npx", ["--yy"], True),
+            ("npx", ["-y-"], True),
+            ("pnpm", ["exec", "-rw", "x"], False),
+            ("pnpm", ["exec", "-rw", "-c", "x"], True),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIs(MODULE.runner_runs_shell_program(name, args), shell)
+
+    def test_runner_interpreter_and_verb(self) -> None:
+        node, python = MODULE.NODE_OPTIONS, MODULE.PYTHON_OPTIONS
+        for word, table in (
+            ("node", node),
+            ("node@20", node),
+            ("/usr/bin/node", node),
+            ("@x/node", node),
+            ("tsx@4", node),
+            ("python3.12", python),
+            ("python@3", python),
+            ("", None),
+            ("x/", None),
+            ("@node", None),
+            ("n@ode", None),
+            ("nodex", None),
+            ("onode", None),
+        ):
+            with self.subTest(word=word):
+                self.assertIs(MODULE.runner_interpreter(word), table)
+        for name, args, verb in (
+            ("pnpm", ["--dir", "x", "add"], 2),
+            ("yarn", ["--dir", "x", "add"], None),
+            ("bun", ["--dir", "x", "add"], None),
+            ("yarn", ["add"], 0),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(MODULE.runner_verb_index(name, args), verb)
+
+
+class AwkProgramAndGhTest(CompilesCleanly):
+    def test_awk_programs(self) -> None:
+        for program, read_only in (
+            ("", True),
+            ("NR==1", True),
+            ('"a"', True),
+            ('"a\\"b"', True),
+            ('"a\\\nb"', True),
+            ('"a\nb"', False),
+            ('"a', False),
+            ('"a\\', False),
+            ("# c > x\nNR", True),
+            ("x # c", True),
+            (" \t\rNR", True),
+            ("/a/", True),
+            ("/a\\/b/", True),
+            ("/[/]/", True),
+            ("/[]/]/", True),
+            ("/[/", False),
+            ("/a\nb/", False),
+            ("/a", False),
+            ("a / b / c", True),
+            ("(a) / b", True),
+            ("x[1] / 2", True),
+            ("print /a/", True),
+            ("system(\"ls\")", False),
+            ("systemx", True),
+            ("_x", True),
+            ("x2y", True),
+            ("1.5e3", True),
+            (".5", True),
+            ("a.b", True),
+            ("@load", False),
+            ("`", False),
+            ("\\", False),
+            ("a || b", True),
+            ("a | b", False),
+            ("a|", False),
+            ("print 1 > \"f\"", False),
+            ("print 1 >> \"f\"", False),
+            ("printf \"%s\" > \"f\"", False),
+            ("{print 1} {x > 1}", True),
+            ("print 1; x > 1", True),
+            ("print 1\nx > 1", True),
+            ("x > 1", True),
+            ("x++ / 2", True),
+            ("++x / 2 /", True),
+            ("x-- / 2", True),
+            ("a - -b", True),
+            ("(a)", True),
+            ("((a)", False),
+            ("(a))", False),
+            (")(", False),
+            ("{a}", True),
+            ("{{a}", False),
+            ("{a}}", False),
+            ("}{", False),
+            ("print (1 > 2)", False),
+        ):
+            with self.subTest(program=program):
+                self.assertIs(MODULE.awk_program_is_read_only(program), read_only)
+
+    def test_gh(self) -> None:
+        for args, read_only in (
+            (["--version"], True),
+            (["auth", "status"], True),
+            (["status"], True),
+            (["issue", "view"], True),
+            (["issue", "view", "1"], True),
+            (["issue", "create"], False),
+            (["issue"], False),
+            (["issue", "view", "--web"], False),
+            (["pr", "list", "-w"], False),
+            (["abc", "x"], False),
+            (["api", "x"], True),
+            (["zzz", "x"], False),
+        ):
+            with self.subTest(gh=args):
+                self.assertIs(MODULE.gh_is_read_only(args), read_only)
+        for args, read_only in (
+            (["repos/o/r"], True),
+            ([], False),
+            (["a", "b"], False),
+            (["-H", "x", "repos/o/r"], True),
+            (["-H"], False),
+            (["--header=x", "repos/o/r"], True),
+            (["--bogus=x", "repos/o/r"], False),
+            (["--paginate", "repos/o/r"], True),
+            (["-X", "GET", "repos/o/r"], True),
+            (["-X", "get", "repos/o/r"], True),
+            (["-X", "POST", "repos/o/r"], False),
+            (["-X", "DELETE", "repos/o/r"], False),
+            (["-X"], False),
+            (["--method=GET", "repos/o/r"], True),
+            (["--method=PATCH", "repos/o/r"], False),
+            (["--method", "GET", "repos/o/r"], True),
+            (["-f", "a=1", "repos/o/r"], False),
+            (["-f"], False),
+            (["-x", "repos/o/r"], False),
+            (["graphql", "-f", "query=query"], True),
+            (["graphql", "-F", "query=query", "-F", "n=1"], True),
+            (["graphql", "-f", "query=mutation { x }"], False),
+            (["graphql", "-f", "query={ x }", "-f", "query={ y }"], False),
+            (["graphql", "-f", "n=1"], False),
+        ):
+            with self.subTest(api=args):
+                self.assertIs(MODULE.gh_api_is_read_only(args), read_only)
+
+    def test_awk_tokens_after_operands(self) -> None:
+        for program, read_only in (
+            ('"a" / 2', True),
+            ("# c\nsystem", False),
+            ("/a/ / 2", True),
+            ("x |1", False),
+            ("(1", False),
+            ("a|~b", False),
+            ("a||(b)", True),
+            ("a || /)/", True),
+            ("print 1;; x > 1", True),
+            ("a +/)/", True),
+            ("a - /)/", True),
+            ("((a))", True),
+            ("{{a}}", True),
+            ("{print 1} x > 1", True),
+        ):
+            with self.subTest(program=program):
+                self.assertIs(MODULE.awk_program_is_read_only(program), read_only)
+        self.assertIs(MODULE.gh_api_is_read_only(["-f", "query=query x", "graphql"]), True)
+
+
+class MutationDirectoriesAndReadInputTest(CompilesCleanly):
+    """`mutation_directories` and `read_input`, issue #536."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        (self.root / "sub").mkdir()
+        (self.root / "repo").mkdir()
+        git(self.root / "repo", "init", "-q")
+
+    def directories(self, command: str, cwd: str = "", **options) -> list[str] | None:
+        """The folders, relative to the temporary root."""
+
+        found = MODULE.mutation_directories(command, self.root / cwd, **options)
+        if found is None:
+            return None
+        return [path.relative_to(self.root).as_posix() for path in found]
+
+    def test_where_each_segment_writes(self) -> None:
+        for command, cwd, expected in (
+            ("touch f", "", [".", "f"]),
+            ("cat f || true", "", []),
+            # The program's own folder must be its name: `x/` sorts after it.
+            ("x/touch f", "", None),
+            # A loop navigates under the fail-closed rule, its word quoted too.
+            ("while 'true'; do cd sub; done", "", None),
+            ("while true; do cd sub; done", "", None),
+            # A shell under `-n` runs nothing; the line goes on after it.
+            ("bash -n y && touch f", "", [".", "f"]),
+            ("bash -c 'touch f'", "", [".", "f"]),
+            # A loop's value reads `git log $b` as `git log main`.
+            ("for b in main; do git log $b; done", "repo", []),
+            # Read-only `ls` passes through a link made before it; `cd` does not.
+            ("ln -s sub link && ls link", "", [".", "link", "link/sub", "sub"]),
+            ("ln -s sub link && cat link/x", "", [".", "link", "link/sub", "sub"]),
+            ("ln -s sub link && cd link", "", None),
+            # A `git -C` after the first word, for names below and above `git`;
+            # git itself and wrapped commands are judged elsewhere.
+            ("cp git -C d", "repo", None),
+            ("touch git -C x", "repo", None),
+            ("git add git -C x", "repo", ["repo"]),
+            ("env touch git -C x", "repo", ["repo", "repo/git", "repo/x"]),
+            # `cd <dir>` and `cd -- <dir>` move; every other form fails closed.
+            ("cd sub && touch f", "", ["sub", "sub/f"]),
+            ("cd -- sub && touch f", "", ["sub", "sub/f"]),
+            ("cd +x && touch f", "", ["+x", "+x/f"]),
+            ("cd -- -- && touch f", "", ["--", "--/f"]),
+            ("cd && touch f", "", None),
+            ("cd -- && touch f", "", None),
+            ("cd a b && touch f", "", None),
+            ("cd + b && touch f", "", None),
+            ("cd -- a b && touch f", "", None),
+            # git with no verb, before and after `-C`.
+            ("git", "", []),
+            ("git -C sub", "", []),
+            # Only the program word's markers fail closed here.
+            ('git commit -m "a$x"', "repo", ["repo"]),
+            # A wrapped read-only command is still read-only, unless it is adb.
+            ("env [ -f x ]", "", []),
+            ("env adb devices", "", ["."]),
+            ("TMPDIR=sub adb devices", "", ["sub", "."]),
+            ("TMPDIR=sub touch f", "", [".", "f"]),
+            # What cannot be read or placed fails closed.
+            ("touch 'f", "", None),
+            ("TMPDIR=", "", None),
+            ("git rebase -x 'touch f'", "", None),
+            ("git rebase -x 'cd a b'", "repo", None),
+            ("cp x~ y", "", None),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.directories(command, cwd), expected)
+
+    def test_nesting_depth(self) -> None:
+        once = "bash -c 'touch f'"
+        twice = "bash -c \"bash -c 'touch f'\""
+        rebase = "git rebase -x 'touch f'"
+        rebase_twice = "git rebase -x \"git rebase -x 'touch f'\""
+        for command, cwd, depth, expected in (
+            ("touch f", "", 8, [".", "f"]),
+            ("touch f", "", 9, None),
+            (once, "", 7, [".", "f"]),
+            (once, "", 8, None),
+            (twice, "", 6, [".", "f"]),
+            (twice, "", 7, None),
+            (rebase, "repo", 7, ["repo", "repo/f", "repo"]),
+            (rebase, "repo", 8, None),
+            (rebase_twice, "repo", 6, ["repo", "repo/f", "repo", "repo"]),
+            (rebase_twice, "repo", 7, None),
+        ):
+            with self.subTest(command=command, depth=depth):
+                self.assertEqual(
+                    self.directories(command, cwd, nested_depth=depth), expected
+                )
+
+    def test_push_order(self) -> None:
+        for command, expected in (
+            ("ls | cat", {"wrote": False, "pushed": False, "unordered": True}),
+            ("touch f", {"wrote": True, "pushed": False, "unordered": False}),
+            ("git push", {"wrote": False, "pushed": True, "unordered": False}),
+        ):
+            with self.subTest(command=command):
+                order = {"wrote": False, "pushed": False, "unordered": False}
+                self.directories(command, push_order=order)
+                self.assertEqual(order, expected)
+        # A write passes after a push, and not beside one (`git push & touch f`).
+        for unordered, expected in ((False, [".", "f"]), (True, None)):
+            with self.subTest(unordered=unordered):
+                order = {"wrote": False, "pushed": True, "unordered": unordered}
+                self.assertEqual(self.directories("touch f", push_order=order), expected)
+
+    def test_collected_segments(self) -> None:
+        repo = self.root / "repo"
+        for command, cwd, expected in (
+            ("X=1 touch a b", "", [(("touch", "a", "b"), self.root, ("X=1",), True)]),
+            (
+                "touch a; touch b",
+                "",
+                [
+                    (("touch", "a"), self.root, (), False),
+                    (("touch", "b"), self.root, (), False),
+                ],
+            ),
+            (
+                "git rebase -x 'touch f'",
+                "repo",
+                [
+                    (("touch", "f"), repo, (), False),
+                    (("git", "rebase", "-x", "touch f"), repo, (), True),
+                ],
+            ),
+        ):
+            with self.subTest(command=command):
+                collected: list = []
+                self.directories(command, cwd, collected=collected)
+                self.assertEqual(collected, expected)
+
+    def test_read_input_checks_each_field(self) -> None:
+        for payload, denied in (
+            ({"cwd": "/x", "tool_name": "Bash", "tool_input": {}}, False),
+            ({}, False),
+            ({"cwd": 1}, True),
+            ({"tool_name": 1}, True),
+            ({"tool_input": "x"}, True),
+        ):
+            with self.subTest(payload=payload):
+                stdin = io.StringIO(json.dumps(payload))
+                with mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stderr(
+                    io.StringIO()
+                ):
+                    if denied:
+                        with self.assertRaises(SystemExit):
+                            MODULE.read_input()
+                    else:
+                        self.assertEqual(MODULE.read_input(), payload)
+
+
+class ShellBindingsAndPositionalsTest(CompilesCleanly):
+    @staticmethod
+    def words(text: str) -> list[str]:
+        segments = MODULE.split_commands(text)
+        assert segments is not None
+        return segments[0]
+
+    def test_gh_api_graphql(self) -> None:
+        def quoted(text: str) -> str:
+            # Quoted braces are no brace expansion.
+            return self.words(f"x '{text}'")[1]
+
+        for args, read_only in (
+            (["-H", "x"], False),
+            (["a", "-f", "query=query viewer"], False),
+            (["zzz", "-f", "query=query viewer"], False),
+            (["graphql", "-f", "query=query viewer"], True),
+            (["graphql", "-f", quoted("query={ viewer }")], True),
+            (["graphql", "-f", quoted("query=  { viewer }")], True),
+            (["graphql", "-f", quoted("query={ viewer }"), "-f", "n=1"], True),
+            (["graphql", "-f", "query=viewer"], False),
+            (["graphql", "-f", quoted("query={ viewer }=mutation")], False),
+            (["graphql", "-f", quoted("query={ subscription }")], False),
+            (["graphql", "-f", "query=query viewer", "-f", "1=2"], False),
+            (["graphql", "-f", "query=query viewer", "-f", "n=$x"], False),
+            (["graphql", "-f", "query=query viewer($x)"], False),
+            (["graphql", "-f", "n=1"], False),
+            (["graphql", "-f", "query=query a", "-f", "query=query b"], False),
+        ):
+            with self.subTest(api=args):
+                self.assertIs(MODULE.gh_api_is_read_only(args), read_only)
+
+    def test_shell_is_read_only(self) -> None:
+        def nest(levels: int) -> str:
+            command = "echo x"
+            for _ in range(levels):
+                command = f"echo $({command})"
+            return command
+
+        for command, read_only in (
+            (nest(8), True),
+            (nest(9), False),
+            ("echo curl", True),
+            ("echo curl HOME=x", False),
+            ("echo claude", True),
+            ("echo claude BUN_OPTIONS=x", False),
+        ):
+            with self.subTest(command=command):
+                self.assertIs(MODULE.shell_is_read_only(command), read_only)
+
+    def test_without_control_words(self) -> None:
+        self.assertEqual(MODULE.without_control_words([""]), [""])
+        self.assertEqual(MODULE.without_control_words([]), [])
+        self.assertIsNone(MODULE.without_control_words(["!", "x"]))
+        self.assertEqual(MODULE.without_control_words(self.words("! x")), ["x"])
+        self.assertEqual(MODULE.without_control_words(self.words("do then x y")), ["x", "y"])
+        self.assertIsNone(MODULE.without_control_words(self.words('"do" x')))
+
+    def test_update_bindings(self) -> None:
+        for text, before, after in (
+            ("read x in a", {"REPLY": ("a",)}, {}),
+            ("echo x in a", {}, {}),
+            ("zzz", {"REPLY": ("a",)}, {"REPLY": ("a",)}),
+            ("echo read", {"REPLY": ("a",)}, {"REPLY": ("a",)}),
+            ("read", {"REPLY": ("a",)}, {}),
+            ("x=1 echo", {"x": ("a",)}, {}),
+            ("unset x", {"x": ("a",), "y": ("b",)}, {"y": ("b",)}),
+            ("for x in a b", {}, {"x": ("a", "b")}),
+            ("for x in", {"x": ("a",)}, {}),
+            ("for x", {"x": ("a",)}, {}),
+            ("for x in a $y", {"x": ("a",)}, {}),
+            ("for x in 'a b'", {"x": ("a",)}, {}),
+        ):
+            with self.subTest(text=text):
+                bindings = dict(before)
+                MODULE.update_bindings(self.words(text), bindings)
+                self.assertEqual(bindings, after)
+        bindings = {"x": ("a",)}
+        MODULE.update_bindings([], bindings)
+        self.assertEqual(bindings, {"x": ("a",)})
+
+    def test_bound_variants(self) -> None:
+        word = MODULE.ShellWord
+        self.assertEqual(MODULE.bound_variants(["$x"], {}), [["$x"]])
+        self.assertEqual(MODULE.bound_variants(["$y"], {"x": ("a",)}), [["$y"]])
+        self.assertEqual(
+            MODULE.bound_variants(["$y $x"], {"x": ("a", "b")}), [["$y $x"], ["$y $x"]]
+        )
+        (variant,) = MODULE.bound_variants([word("$y$x", (False,) * 4)], {"x": ("a",)})
+        self.assertEqual(variant, ["$ya"])
+        self.assertEqual(variant[0].protected, (False, False, True))
+        (variant,) = MODULE.bound_variants([word("${x}.", (False,) * 5)], {"x": ("ab",)})
+        self.assertEqual(variant, ["ab."])
+        self.assertEqual(variant[0].protected, (True, True, False))
+        self.assertEqual(
+            MODULE.bound_variants([word("$x", (True, False))], {"x": ("a",)}), [["$x"]]
+        )
+        eight = tuple("abcdefgh")
+        self.assertEqual(len(MODULE.bound_variants(["$a$b"], {"a": eight, "b": eight})), 64)
+        self.assertIsNone(
+            MODULE.bound_variants(["$a$b"], {"a": tuple("abcde"), "b": tuple("abcdefghijklm")})
+        )
+
+    def test_expansion_risk_and_globs(self) -> None:
+        word = MODULE.ShellWord
+        for value, risk in (
+            ("x", None),
+            ("$x", "split"),
+            (word("$x", (False, True)), "quoted"),
+            (word("$x#", (False, True, False)), "split"),
+            (word("$x!", (False, True, True)), "quoted"),
+        ):
+            with self.subTest(word=value):
+                self.assertEqual(MODULE.expansion_risk(value), risk)
+        for value, keeps in (
+            ("a*", False),
+            (word("", ()), False),
+            (word("+*", (False, False)), True),
+            (word("-*", (False, False)), False),
+            (word("*x*", (True, False, False)), True),
+            (word("*x", (False, False)), False),
+            (word("a$x", (False, False, False)), False),
+        ):
+            with self.subTest(glob=value):
+                self.assertIs(MODULE.glob_keeps_its_prefix(value), keeps)
+
+    def test_expansions_are_inert(self) -> None:
+        word = MODULE.ShellWord
+        for name, args, inert in (
+            ("adb", ["x"], True),
+            ("adb", ["$x"], False),
+            ("git", ["x"], True),
+            ("git", ["+", "$x"], False),
+            ("git", ["--", "$x"], True),
+            ("cp", ["--", "$x"], False),
+            ("git", [word("--", (True, True)), "$x"], True),
+            ("git", [word("$x", (False, True))], False),
+            ("git", [word("a$x", (True, False, True))], True),
+            ("git", [word("a*", (False, False))], True),
+            ("git", [word("$x", (False, False))], False),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIs(MODULE.expansions_are_inert(name, args), inert)
+
+    def test_command_positionals(self) -> None:
+        def parse(args: list[str]) -> tuple[list[str], str | None] | None:
+            return MODULE.command_positionals(
+                args,
+                value_options={"-S", "--suffix"},
+                target_options={"-t", "--target-directory"},
+            )
+
+        for args, parsed in (
+            ([], ([], None)),
+            (["a", "b"], (["a", "b"], None)),
+            (["+x", "a"], (["+x", "a"], None)),
+            (["--", "--", "-x"], (["--", "-x"], None)),
+            (["-t", "d", "a"], (["a"], "d")),
+            (["a", "-t", "d"], (["a"], "d")),
+            (["-t", "--"], ([], "--")),
+            (["-t"], None),
+            (["--target-directory", "d"], ([], "d")),
+            (["--target-directory=d", "a"], (["a"], "d")),
+            (["-t=d"], ([], "d")),
+            (["-tdir", "a"], (["a"], "dir")),
+            (["--target-directoryX", "a"], (["a"], None)),
+            (["-x", "a"], (["a"], None)),
+            (["-", "a"], (["a"], None)),
+            (["-S", "s", "a"], (["a"], None)),
+            (["--suffix", "s", "a"], (["a"], None)),
+            (["-S"], None),
+            (["-Ss", "a"], (["a"], None)),
+            (["--suffix=s", "a"], (["a"], None)),
+            (["-S=1", "a"], (["a"], None)),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(parse(args), parsed)
+        self.assertEqual(MODULE.command_positionals(["-t", "a"]), (["a"], None))
+        self.assertEqual(
+            MODULE.command_positionals(["-t", "a"], value_options={"-t"}), ([], None)
+        )
+        self.assertEqual(
+            MODULE.command_positionals(["-t", "a"], target_options={"-t"}), ([], "a")
+        )
+        protected = MODULE.ShellWord("-td", (False, False, True))
+        (_, target) = MODULE.command_positionals([protected], target_options={"-t"})
+        self.assertEqual(target.protected, (True,))
+
+
+class OptionWordsAndLinksTest(CompilesCleanly):
+    """`option_words`, `link_location`, `abbreviates`, `link_modes`,
+    `link_sources`, `relinked_locations`, `goes_through` and
+    `bun_run_is_package_script`, called directly."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.cwd = Path(temporary.name).resolve()
+
+    def test_option_words(self) -> None:
+        for args, parsed in (
+            ([], (set(), [])),
+            (["x", "-a"], ({"a"}, [])),
+            (["-a", "--"], ({"a"}, [])),
+            (["-a", "-b"], ({"a", "b"}, [])),
+            (["-ab"], ({"a", "b"}, [])),
+            # `--` ends the options; `+` and `-` are no options.
+            (["--", "-x"], (set(), [])),
+            (["+", "-x"], ({"x"}, [])),
+            (["+x", "-y"], ({"y"}, [])),
+            (["-", "-x"], ({"x"}, [])),
+            # A long value option takes the next word unless `=` gives it.
+            (["--suffix", "-x"], (set(), ["--suffix"])),
+            (["--suffix"], (set(), ["--suffix"])),
+            (["--suffix", "v", "-x"], ({"x"}, ["--suffix"])),
+            (["--suffix=s", "-x"], ({"x"}, ["--suffix"])),
+            (["--other", "-x"], ({"x"}, ["--other"])),
+            (["--other=a=b", "-x"], ({"x"}, ["--other"])),
+            (["--=a", "-x"], ({"x"}, ["--"])),
+            # A short value option takes the rest of its word, or the next.
+            (["-S"], ({"S"}, [])),
+            (["-S", "-x"], ({"S"}, [])),
+            (["-S", "v", "-x"], ({"S", "x"}, [])),
+            (["-Sbak", "-x"], ({"S", "x"}, [])),
+            (["-Sv", "-x"], ({"S", "x"}, [])),
+            (["-aS", "-x"], ({"a", "S"}, [])),
+            (["-aSv", "-x"], ({"a", "S", "x"}, [])),
+            (["-abS", "-x"], ({"a", "b", "S"}, [])),
+            (["-abSv", "-x"], ({"a", "b", "S", "x"}, [])),
+            (["-abcS", "-x"], ({"a", "b", "c", "S"}, [])),
+            (["-t", "-x", "y"], ({"t"}, [])),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(MODULE.option_words(args, MODULE.LINK_VALUE_OPTIONS), parsed)
+
+    def test_link_location(self) -> None:
+        cwd = self.cwd
+        for raw, place in (
+            ("x", cwd / "x"),
+            ("a/b", cwd / "a" / "b"),
+            ("a/../b", cwd / "b"),
+            ("/x", Path("/x").resolve()),
+            (".", MODULE.NOT_AN_ENTRY),
+            ("..", MODULE.NOT_AN_ENTRY),
+            ("a/..", MODULE.NOT_AN_ENTRY),
+            ("/", MODULE.NOT_AN_ENTRY),
+            ("", MODULE.NOT_AN_ENTRY),
+            ("x~", None),
+            ("$x", None),
+            ("a*", None),
+            ("-/x", None),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(MODULE.link_location(raw, cwd), place)
+
+    def test_abbreviates(self) -> None:
+        for longs, named in (
+            ([], False),
+            (["--"], False),
+            (["--s"], True),
+            (["--sy"], True),
+            (["--symbolic"], True),
+            (["--x"], False),
+            (["--x", "--sym"], True),
+        ):
+            with self.subTest(longs=longs):
+                self.assertIs(MODULE.abbreviates(longs, "--symbolic"), named)
+
+    def test_link_modes(self) -> None:
+        for name, args, modes in (
+            ("ln", [], {"hard"}),
+            ("ln", ["-s"], {"symbolic"}),
+            ("ln", ["-l"], {"hard"}),
+            ("ln", ["--rel"], {"hard", "relative"}),
+            ("ln", ["-r", "--sym"], {"symbolic", "relative"}),
+            ("cp", [], set()),
+            ("cp", ["-r"], set()),
+            ("cp", ["-s"], {"symbolic"}),
+            ("cp", ["-l"], {"hard"}),
+            ("cp", ["--link", "--symbolic-link"], {"hard", "symbolic"}),
+            ("mv", ["-s"], set()),
+            ("lz", ["-s"], set()),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(MODULE.link_modes(name, args), modes)
+
+    def test_link_sources(self) -> None:
+        cwd = self.cwd
+        for positionals, target, modes, sources in (
+            # The last operand is the link, unless `-t` names its folder.
+            (["a", "b", "c"], None, {"hard"}, [cwd / "a", cwd / "b"]),
+            (["a", "b"], None, {"hard"}, [cwd / "a"]),
+            (["a"], None, {"hard"}, [cwd / "a"]),
+            (["a", "b"], "d", {"hard"}, [cwd / "a", cwd / "b"]),
+            (["a", "b", "c"], "d", {"hard"}, [cwd / "a", cwd / "b", cwd / "c"]),
+            ([], None, {"hard"}, []),
+            (["a"], None, set(), []),
+            # A symbolic link's operand reads from where the link lands.
+            (
+                ["a", "b", "d"],
+                None,
+                {"symbolic"},
+                [cwd / "d" / "a", cwd / "a", cwd / "d" / "b", cwd / "b"],
+            ),
+            (["a", "d"], None, {"symbolic"}, [cwd / "d" / "a", cwd / "a"]),
+            (["a"], None, {"symbolic"}, [cwd / "a"]),
+            (["a"], ".", {"symbolic"}, [cwd / "a"]),
+            (["a"], "sub/d", {"symbolic"}, [cwd / "sub" / "d" / "a", cwd / "sub" / "a"]),
+            (["a", "b"], "sub/d", {"symbolic"}, [
+                cwd / "sub" / "d" / "a", cwd / "sub" / "a", cwd / "sub" / "d" / "b", cwd / "sub" / "b",
+            ]),
+            (["a"], "-", {"symbolic"}, None),
+            (["a", "-"], None, {"symbolic"}, None),
+            (["a", "x~"], None, {"symbolic"}, None),
+            (["$a", "d"], None, {"hard"}, None),
+            ([""], None, {"hard"}, None),
+            (["a", "d"], None, {"hard", "symbolic"}, [cwd / "a", cwd / "d" / "a"]),
+        ):
+            with self.subTest(positionals=positionals, target=target, modes=modes):
+                self.assertEqual(MODULE.link_sources(positionals, target, cwd, modes), sources)
+
+    def test_relinked_locations(self) -> None:
+        cwd = self.cwd
+        (cwd / "f").write_text("x", encoding="utf-8")
+        (cwd / "dir").mkdir()
+        (cwd / "link").symlink_to("f")
+        for words, locations in (
+            (["rm", "a"], []),
+            # `ln` always counts: the last operand, and each name in it.
+            (["ln", "a"], [cwd / "a"]),
+            (["ln", "a", "b"], [cwd / "b", cwd / "b" / "a"]),
+            (["/bin/ln", "a", "b"], [cwd / "b", cwd / "b" / "a"]),
+            (["ln", "a", "b", "c"], [cwd / "c", cwd / "c" / "a", cwd / "c" / "b"]),
+            (["ln", "-t", "d", "a"], [cwd / "d" / "a"]),
+            (["ln", "-t", "d", "a", "b"], [cwd / "d" / "a", cwd / "d" / "b"]),
+            (["ln", "-s", ".."], []),
+            (["ln", "x", "."], [cwd / "x"]),
+            (["ln", "-t"], None),
+            (["ln", "a", "x~"], None),
+            # `cp` counts when it links, copies a tree or keeps links.
+            (["cp", "f", "g"], []),
+            (["cp", "-R", "f", "g"], [cwd / "g", cwd / "g" / "f"]),
+            (["cp", "-l", "f", "g"], [cwd / "g", cwd / "g" / "f"]),
+            (["cp", "--rec", "f", "g"], [cwd / "g", cwd / "g" / "f"]),
+            (["cp", "--x", "f", "g"], []),
+            # `mv` and `cp` count when a source is a symlink or a folder.
+            (["mv", "f", "g"], []),
+            (["mv", "-d", "f", "g"], []),
+            (["mv", "-R", "f", "g"], []),
+            (["mv", "--rec", "f", "g"], []),
+            (["mv", "/", "g"], []),
+            (["mv", "a", "g"], []),
+            (["mv", "dir", "g"], [cwd / "g", cwd / "g" / "dir"]),
+            (["mv", "link", "g"], [cwd / "g", cwd / "g" / "link"]),
+            (["cp", "link", "g"], [cwd / "g", cwd / "g" / "link"]),
+            (["mv", "f", "dir", "g"], [cwd / "g", cwd / "g" / "f", cwd / "g" / "dir"]),
+            (["mv", "x~", "g"], None),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(MODULE.relinked_locations(words, cwd), locations)
+
+    def test_goes_through(self) -> None:
+        cwd = self.cwd
+        for words, relinked, through in (
+            (["touch", "a/x"], [cwd / "a"], True),
+            (["touch", "a"], [cwd / "a"], True),
+            (["touch", "b/x"], [cwd / "a"], False),
+            (["touch", "x/../a/y"], [cwd / "a"], True),
+            (["touch", ""], [cwd / "a"], False),
+            (["touch"], [cwd / "a"], False),
+            # The program's own name is no path.
+            (["a", "x"], [cwd / "a"], False),
+            # An option's value after `=`, only for a word that starts `-`.
+            (["touch", "--o=a/x"], [cwd / "a"], True),
+            (["touch", "k=a/x"], [cwd / "a"], False),
+            (["touch", "--o=a=b/x"], [cwd / "a"], False),
+            (["touch", "--o=a=b/x"], [cwd / "a=b"], True),
+            # A root is never an entry.
+            (["touch", "/"], [Path("/")], False),
+            (["touch", "/abs/x"], [Path("/abs")], True),
+            (["touch", "$x/a"], [cwd / "a"], False),
+        ):
+            with self.subTest(words=words, relinked=relinked):
+                self.assertIs(MODULE.goes_through(words, cwd, relinked), through)
+
+    def test_bun_run_is_package_script(self) -> None:
+        cwd = self.cwd
+        names = ("s", "+x", "-x", ".x", "a/b", "a\\b", "-")
+        scripts = {name: "true" for name in names}
+        scripts["k"] = 1
+        (cwd / "package.json").write_text(json.dumps({"scripts": scripts}), encoding="utf-8")
+        for words, script in (
+            (["bun", "run", "s"], True),
+            (["bun", "run", "s", "x"], True),
+            (["bun", "run", "+x"], True),
+            (["bun", "run"], False),
+            (["bun"], False),
+            (["bun", "a", "s"], False),
+            (["bun", "x", "s"], False),
+            (["npm", "run", "s"], False),
+            (["bun", "run", "-"], False),
+            (["bun", "run", "-x"], False),
+            (["bun", "run", ".x"], False),
+            (["bun", "run", "a/b"], False),
+            (["bun", "run", "a\\b"], False),
+            (["bun", "run", "k"], False),
+            (["bun", "run", "missing"], False),
+        ):
+            with self.subTest(words=words):
+                self.assertIs(MODULE.bun_run_is_package_script(words, cwd), script)
+
+    def test_bun_run_reads_only_a_plain_manifest(self) -> None:
+        manifest = json.dumps({"scripts": {"s": "true"}})
+        for name, write in (
+            ("missing", lambda folder: None),
+            ("bytes", lambda folder: (folder / "package.json").write_bytes(b'{"\xff": 1}')),
+            ("json", lambda folder: (folder / "package.json").write_text("{", encoding="utf-8")),
+            ("list", lambda folder: (folder / "package.json").write_text("[]", encoding="utf-8")),
+            (
+                "symlink",
+                lambda folder: (
+                    (folder / "real.json").write_text(manifest, encoding="utf-8"),
+                    (folder / "package.json").symlink_to("real.json"),
+                ),
+            ),
+        ):
+            with self.subTest(manifest=name), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary).resolve()
+                write(folder)
+                self.assertIs(MODULE.bun_run_is_package_script(["bun", "run", "s"], folder), False)
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary).resolve()
+            (folder / "package.json").write_text(manifest, encoding="utf-8")
+            self.assertIs(MODULE.bun_run_is_package_script(["bun", "run", "s"], folder), True)
+
+
+class InlineProgramsReviewedLinesAndInstallOptionsTest(CompilesCleanly):
+    """`has_inline_interpreter_program` through `install_long_options_are_unambiguous`."""
+
+    class Entry:
+        def __init__(self, **fields: object) -> None:
+            self.__dict__.update(fields)
+
+    def test_python_inline_program(self) -> None:
+        for args, inline in (
+            ([], False),
+            (["-c", "x"], True),
+            (["-Ic", "x"], True),
+            (["-+c"], True),
+            (["-b"], False),
+            (["-u"], False),
+            (["-"], False),
+            (["-", "-c"], True),
+            (["--", "-c"], False),
+            (["x", "-c"], False),
+            (["c"], False),
+            (["-W", "ignore", "-c", "x"], True),
+            (["-X", "dev", "-c"], True),
+            (["-W", "-c"], False),
+            (["-W"], False),
+            (["-Wc"], False),
+            (["-Xc"], False),
+            (["-IWc"], False),
+            (["-Wdefault", "-c"], True),
+            (["-Xdev", "-c"], True),
+            (["--config"], False),
+            (["--foo", "-c"], True),
+        ):
+            for name in ("python", "python3", "python3.12"):
+                with self.subTest(name=name, args=args):
+                    self.assertIs(MODULE.has_inline_interpreter_program(name, args), inline)
+
+    def test_other_inline_programs(self) -> None:
+        for name, args, inline in (
+            ("node", [], False),
+            ("node", ["-e", "x"], True),
+            ("node", ["-p"], True),
+            ("node", ["-x"], False),
+            ("node", ["-"], False),
+            ("node", ["-+e"], True),
+            ("node", ["-ex"], True),
+            ("node", ["-xe"], True),
+            ("node", ["-xye"], True),
+            ("node", ["-xy"], False),
+            ("node", ["--", "-e"], False),
+            ("node", ["x", "-e"], False),
+            ("node", ["--eval", "x"], True),
+            ("node", ["--eval=1"], True),
+            ("node", ["--evalx"], False),
+            ("node", ["--inspect"], False),
+            ("node", ["--inspect", "-e"], True),
+            ("nodejs", ["--eval"], True),
+            ("bun", ["--print"], True),
+            ("perl", ["--eval"], False),
+            ("perl", ["-E"], True),
+            ("ruby", ["-e"], True),
+            ("php", ["-r"], True),
+            ("php", ["-e"], False),
+            ("lua", ["-e"], True),
+            ("pwsh", ["-Command", "x"], True),
+            ("git", ["-c", "x"], False),
+            ("npm", ["-e"], False),
+            ("cat", [], False),
+            ("rm", [], False),
+            ("cd", [], False),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertIs(MODULE.has_inline_interpreter_program(name, args), inline)
+
+    def test_trusted_and_read_only_requests_run_from_the_root(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            root = base / "root"
+            root.mkdir()
+            (root / "s.py").write_text("", encoding="utf-8")
+            (root / "b.py").write_text("", encoding="utf-8")
+            (root / "a.py").symlink_to(root / "b.py")
+            script = self.Entry(script="s.py", pattern=re.compile(r"python3 s\.py"))
+            linked = self.Entry(script="a.py", pattern=re.compile(r"python3 a\.py"))
+            for command, cwd, entries, trusted in (
+                ("python3 s.py", root, [script], True),
+                ("python3 s.py", base, [script], False),
+                ("python3 s.py", root / "sub", [script], False),
+                ("python3 a.py", root, [linked], False),
+                ("python3 s.py", root, [linked, script], True),
+                ("python3 s.py", root, [], False),
+            ):
+                with self.subTest(command=command, cwd=cwd):
+                    self.assertIs(MODULE.trusted_request(command, cwd, root, entries), trusted)
+            reader = self.Entry(pattern=re.compile("cat x"), env=())
+            for cwd, entries, admitted in (
+                (root, [reader], True),
+                (base, [reader], False),
+                (root / "sub", [reader], False),
+                (root, [], False),
+            ):
+                with self.subTest(cwd=cwd, entries=entries):
+                    self.assertIs(
+                        MODULE.read_only_request("cat x", cwd, root, entries, {}), admitted
+                    )
+
+    def test_reviewed_cli_words(self) -> None:
+        for command, words in (
+            ("", []),
+            ("  ", []),
+            ("a b", ["a", "b"]),
+            ("a\tb  c ", ["a", "b", "c"]),
+            ("x", ["x"]),
+            ("-x", ["-x"]),
+            ("%", ["%"]),
+            ("a=b", ["a=b"]),
+            ("=a", None),
+            ("a =b", None),
+            ("''=a", ["=a"]),
+            ("'=a'", ["=a"]),
+            ("a 'b c' d", ["a", "b c", "d"]),
+            ("'a b'", ["a b"]),
+            ("'a'", ["a"]),
+            ("'!'", ["!"]),
+            ("''", [""]),
+            ("x''y", ["xy"]),
+            ("'$x'", ["$x"]),
+            ("'a\"b'", ['a"b']),
+            ("'a", None),
+            ("'", None),
+            ("a 'b", None),
+            ('"a b"', ["a b"]),
+            ('"a"', ["a"]),
+            ('"!"', ["!"]),
+            ('""', [""]),
+            ('"a\'b"', ["a'b"]),
+            ('"a', None),
+            ('"$x"', None),
+            ('"a`b"', None),
+            ('"a\\b"', None),
+            ('"$', None),
+            ("'a'b\"c\"d", ["abcd"]),
+            ('!x"', None),
+            ("a;b", None),
+            ("a\nb", None),
+            ("a\\b", None),
+            ("*", None),
+            ("~", None),
+            ("#", None),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(MODULE.reviewed_cli_words(command), words)
+
+    def test_judged_here(self) -> None:
+        for name, judged in (
+            ("pwd", True),
+            ("printf", True),
+            ("npm", True),
+            ("bash", True),
+            ("env", True),
+            ("if", True),
+            ("cd", True),
+            ("rm", True),
+            ("git", True),
+            ("node", True),
+            ("python3", True),
+            ("mytool", False),
+        ):
+            with self.subTest(name=name):
+                self.assertIs(MODULE.judged_here(name), judged)
+
+    def test_declared_path_values(self) -> None:
+        options = self.Entry(words=(), path_options=("-o", "--out"), path_operands=False)
+        operands = self.Entry(words=(), path_options=("-o", "--out"), path_operands=True)
+        for subcommand, args, values in (
+            (options, [], []),
+            (options, ["-o", "p"], ["p"]),
+            (options, ["-o"], None),
+            (options, ["--out", "p", "x"], ["p"]),
+            (options, ["-o", "p", "-o", "q"], ["p", "q"]),
+            (operands, ["-o", "p", "a"], ["p", "a"]),
+            (options, ["--out=p"], ["p"]),
+            (options, ["-op"], ["p"]),
+            (options, ["-o=p"], ["p"]),
+            (options, ["--outx"], []),
+            (options, ["x", "-v"], []),
+            (options, ["--", "--out", "x"], []),
+            (options, ["+x", "-o", "p"], ["p"]),
+            (operands, ["a", "-v", "-"], ["a", "-v", "-"]),
+            (operands, ["--", "-o", "p"], ["-o", "p"]),
+            (operands, ["-", "-o", "p"], ["-", "p"]),
+            (operands, ["-ox", "a"], ["x", "a"]),
+            (operands, ["-o", "--"], ["--"]),
+        ):
+            with self.subTest(operands=subcommand.path_operands, args=args):
+                self.assertEqual(MODULE.declared_path_values(args, subcommand), values)
+
+    def test_reviewed_cli_paths_and_name(self) -> None:
+        other = self.Entry(
+            program="other",
+            subcommands=(self.Entry(words=("x",), path_options=(), path_operands=True),),
+        )
+        tool = self.Entry(
+            program="mytool",
+            subcommands=(
+                self.Entry(words=("x",), path_options=("-o",), path_operands=False),
+                self.Entry(words=("x",), path_options=(), path_operands=True),
+            ),
+        )
+        judged = self.Entry(program="cat", subcommands=tool.subcommands)
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            root = base / "root"
+            root.mkdir()
+            for command, cwd, entries, paths in (
+                ("mytool x -o", root, [other, tool], [root / "-o"]),
+                ("mytool x -o=", root, [other, tool], [root / "-o="]),
+                ("mytool x -o p", root, [other, tool], [root / "p"]),
+                ("mytool x a /abs", root, [tool], []),
+                ("mytool x -o", base, [tool], None),
+                ("mytool x -o", root / "sub", [tool], None),
+                ("mytool x -o", root, [], None),
+                ("mytool y -o", root, [tool], None),
+                ("cat x -o", root, [judged], None),
+                ("", root, [tool], None),
+                ("mytool x 'a", root, [tool], None),
+            ):
+                with self.subTest(command=command, cwd=cwd):
+                    self.assertEqual(
+                        MODULE.reviewed_cli_paths(command, cwd, root, entries), paths
+                    )
+        for command, named in (
+            ("mytool x", tool),
+            ("  mytool", tool),
+            ("other x y", other),
+            ("", None),
+            ("   ", None),
+            ("mytoolx", None),
+            ("x mytool", None),
+            ("cat x", None),
+        ):
+            with self.subTest(command=command):
+                self.assertIs(MODULE.reviewed_cli_named(command, [other, tool, judged]), named)
+
+    def test_install_options(self) -> None:
+        for args, directory in (
+            ([], False),
+            (["-d"], True),
+            (["--directory"], True),
+            (["--", "-d"], False),
+            (["+x", "-d"], True),
+            (["-", "-d"], True),
+            (["-"], False),
+            (["--backup"], False),
+            (["--dir"], False),
+            (["ad"], False),
+            (["x", "-d"], True),
+            (["-m", "d"], False),
+            (["-md"], False),
+            (["-vd"], True),
+            (["-a"], False),
+            (["-v"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.install_uses_directory_mode(args), directory)
+        for args, unambiguous in (
+            ([], True),
+            (["a"], True),
+            (["--", "--bogus"], True),
+            (["+x", "--bogus"], False),
+            (["-", "--bogus"], False),
+            (["-a", "--bogus"], False),
+            (["--bogus"], False),
+            (["--verb"], False),
+            (["--verbose"], True),
+            (["--verbose", "--bogus"], False),
+            (["--verbose=x"], False),
+            (["--backup"], True),
+            (["--backup=x"], True),
+            (["--backup="], False),
+            (["--context=x"], True),
+            (["--mode=1"], True),
+            (["--mode=1", "--bogus"], False),
+            (["--mode="], False),
+            (["--mode"], False),
+            (["--mode", "1"], True),
+            (["--mode", "--bogus"], True),
+            (["--mode", "1", "--bogus"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.install_long_options_are_unambiguous(args), unambiguous)
+
+
+class SedFindMutationPathsTest(CompilesCleanly):
+    """``install``'s option values, and the files ``sed -i`` and ``find``
+    write, read off their words."""
+
+    def paths(
+        self, function: Callable[[list[str], Path], list[Path] | None], args: list[str]
+    ) -> list[str] | None:
+        """The function's paths relative to a folder holding the file ``p``."""
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "p").write_text("", encoding="utf-8")
+            found = function(args, root)
+        if found is None:
+            return None
+        return [path.relative_to(root).as_posix() for path in found]
+
+    def test_install_long_option_takes_its_value(self) -> None:
+        for args, unambiguous in (
+            (["--mode"], False),
+            (["--mode", "644"], True),
+            (["x", "--mode"], False),
+            (["x", "--mode", "644"], True),
+            (["x", "y", "--mode"], False),
+            (["x", "y", "z", "--mode", "644"], True),
+            # The value is skipped whatever it looks like.
+            (["--mode", "--bogus"], True),
+            (["--mode", "644", "--bogus"], False),
+            (["--mode", "644", "x", "--bogus"], False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(MODULE.install_long_options_are_unambiguous(args), unambiguous)
+
+    def test_sed_files(self) -> None:
+        for args, files in (
+            ([], []),
+            (["s/a/b/"], []),
+            (["s/a/b/", "f"], ["f"]),
+            # Without `-i ''`, an existing first positional is the program.
+            (["p", "f"], ["f"]),
+            (["p", "f", "-i"], ["f"]),
+            (["-n", "s", "f"], ["f"]),
+            (["-n", "-s", "s", "f", "g"], ["f", "g"]),
+            # A program from an option makes every positional a file.
+            (["-e", "s", "f"], ["f"]),
+            (["-e", "s", "p", "f"], ["p", "f"]),
+            (["f", "-e", "s"], ["f"]),
+            (["-e", "--", "f"], ["f"]),
+            (["-e", "-n", "p"], ["p"]),
+            (["--expression", "s", "f"], ["f"]),
+            (["-f", "script", "f"], ["f"]),
+            (["--file", "script", "f"], ["f"]),
+            (["-e"], None),
+            (["f", "-e"], None),
+            (["f", "--file"], None),
+            (["-es", "f"], ["f"]),
+            (["-fscript", "f"], ["f"]),
+            (["--expression=s", "f"], ["f"]),
+            (["--file=script", "f"], ["f"]),
+            (["--expression=s", "-n", "f"], ["f"]),
+            # `--` ends the options.
+            (["--", "s", "f"], ["f"]),
+            (["--", "-x", "f"], ["f"]),
+            (["--", "s", "-e", "f"], ["-e", "f"]),
+            (["--", "s", "-n", "f"], ["-n", "f"]),
+            (["--", "s", "--", "f"], ["--", "f"]),
+            (["--", "-i", "", "f"], None),
+            # `-i ''`: BSD's program is the next positional, kept only when
+            # it exists as a file.
+            (["-i", "", "s", "f"], ["f"]),
+            (["-i", "", "p", "f"], ["p", "f"]),
+            (["-i", "", "p"], ["p"]),
+            (["-i", "", "q"], []),
+            (["-i", "", "", "f"], None),
+            (["-i", "", "-n", "s", "f"], ["f"]),
+            (["-i", "", "-e", "s", "q"], ["q"]),
+            (["-n", "-i", "", "s", "f", "g"], ["f", "g"]),
+            # `-i` with a suffix, or before a non-empty word.
+            (["-i", "x", "s", "f"], ["s", "f"]),
+            (["-i", "-n", ""], []),
+            (["-i", "-n", "", "f"], ["f"]),
+            (["-i", "-n", "s", ""], None),
+            (["-i", "x", "", "f"], None),
+            (["-i"], []),
+            # A word other than `-i` before `''` takes no suffix.
+            (["-n", "", "q"], ["q"]),
+            (["-E", "", "q"], ["q"]),
+            (["-ix", "", "q"], ["q"]),
+            (["s", "", "q"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(self.paths(MODULE.sed_mutation_paths, args), files)
+
+    def test_find_destinations(self) -> None:
+        for args, destinations in (
+            ([], []),
+            (["a"], []),
+            # A test or action before any root reads as an unknown option.
+            (["-delete"], None),
+            (["-name", "x", "-fprint", "out"], None),
+            (["a", "-delete"], ["a"]),
+            (["a", "b", "-delete"], ["a", "b"]),
+            (["a", "-name", "x", "-delete"], ["a"]),
+            # Leading options before the roots.
+            (["-H"], []),
+            (["-H", "a", "-delete"], ["a"]),
+            (["-H", "-L", "-P", "a", "-delete"], ["a"]),
+            (["-L", "-delete"], None),
+            (["-L", "--", "-delete"], ["."]),
+            (["-P", "-H", "a", "b", "-delete"], ["a", "b"]),
+            (["-D", "tree", "a", "-delete"], ["a"]),
+            (["-H", "-D", "tree", "a", "-delete"], ["a"]),
+            (["-D", "tree", "-delete"], None),
+            (["-D", "tree", "--", "-delete"], ["."]),
+            (["-D", "tree"], []),
+            (["-D"], None),
+            (["-H", "-D"], None),
+            (["-D", "tree", "-H", "a", "-delete"], None),
+            (["-O3", "a", "-delete"], ["a"]),
+            (["-O3"], []),
+            (["-O", "a", "-delete"], None),
+            (["-D", "tree", "-O1", "a", "-delete"], ["a"]),
+            (["-O1", "-O1", "a", "-delete"], None),
+            (["--", "a", "-delete"], ["a"]),
+            (["--"], []),
+            (["--", "-a", "-delete"], ["."]),
+            (["-O2", "--", "a", "-delete"], ["a"]),
+            (["-H", "--", "-delete"], ["."]),
+            (["-x", "a", "-delete"], None),
+            (["-H", "-x", "a", "-delete"], None),
+            (["--", "--", "a", "-delete"], ["."]),
+            # Roots end at an operator or a test.
+            (["a", "!", "-name", "x", "-delete"], ["a"]),
+            (["a", "(", "-name", "x", ")", "-delete"], ["a"]),
+            (["a", ")", "-delete"], ["a"]),
+            (["a", ",", "-delete"], ["a"]),
+            (["a", "-delete", "b"], ["a"]),
+            (["a", "-name", "b", "-delete"], ["a"]),
+            (["!", "a", "-delete"], ["."]),
+            (["b", "c", "-print"], []),
+            # Nested commands fail closed.
+            (["a", "-exec", "rm", ";"], None),
+            (["a", "-execdir", "rm", ";"], None),
+            (["a", "-ok", "rm", ";"], None),
+            (["a", "-okdir", "rm", ";"], None),
+            # Output actions name the files they write.
+            (["a", "-fprint", "out"], ["out"]),
+            (["a", "-fprint0", "out"], ["out"]),
+            (["a", "-fls", "out"], ["out"]),
+            (["a", "-fprintf", "out", "%p"], ["out"]),
+            (["a", "-fprint"], None),
+            (["a", "-fprint0"], None),
+            (["a", "-fls"], None),
+            (["a", "-fprintf", "out"], None),
+            (["a", "-fprintf"], None),
+            (["a", "-fls", "one", "-fprint0", "two"], ["one", "two"]),
+            (["a", "-fls", "one", "-name", "x", "-fprint", "two"], ["one", "two"]),
+            (["a", "-name", "x", "-fprint", "out"], ["out"]),
+            (["--", "-fprint", "out"], ["out"]),
+            (["a", "-fls", "-fprint", "out"], ["-fprint"]),
+            (["a", "-fprint", "-fls", "out"], ["-fls"]),
+            (["a", "-fprintf", "one", "-fprint", "two"], ["one"]),
+            (["a", "-fprintf", "one", "%p", "-fprint", "two"], ["one", "two"]),
+            (["a", "-fprintf", "one", "%p", "-fls"], None),
+            (["a", "-delete", "-fprint", "out"], ["a", "out"]),
+            (["a", "-fprint", "$out"], None),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(self.paths(MODULE.find_mutation_paths, args), destinations)
 
 
 if __name__ == "__main__":

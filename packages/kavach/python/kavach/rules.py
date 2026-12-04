@@ -24,7 +24,12 @@ The rules (README, "Rules that hold a lesson"):
   in no git repository refuses even on trial: from there the worktree guard
   runs reads only. From a checkout no session can own (another repository, or
   a main checkout other than the ``worktree.ownCheckout`` clone), the ``cd``
-  back into one a session can own passes (veda#339).
+  back into one a session can own passes (veda#339). Where the desktop app's
+  record names the session's worktree, a ``cd`` into it passes from anywhere,
+  another session's worktree included, and a finding names it (veda#362).
+  Where it names a main checkout instead (a scheduled task's), a ``cd`` out
+  of a worktree another live record names passes to that main checkout or
+  to a managed worktree of it no other live record names (veda#641).
 - ``stryker-inplace``: ``stryker run --inPlace``, or a Stryker config written
   with ``inPlace: true``, mutates the real files and restores them only after
   a run that finishes.
@@ -56,7 +61,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 def parse(command: str) -> list[Any]:
     """git_safety.py's reading of a script, loaded only when a rule needs it:
@@ -80,6 +85,9 @@ class Call:
     cwd: str
     # The consumer's settings, which ``judge`` hands every detector.
     settings: Any = field(default=None, compare=False)
+    # The payload's ``session_id``, which names the desktop app's record of
+    # the session (``boundary.session_worktree``).
+    session_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -136,25 +144,24 @@ def git_subcommand(words: Sequence[Any], cwd: str) -> tuple[str, list[Any], str]
 
     if not words or program(words[0]) != "git":
         return None
-    index, where = 1, cwd
-    while index < len(words):
-        text = literal(words[index])
+    where = cwd
+    # Words are taken off the front, a value with its option: every pass
+    # takes a word, so no mutant can make the loop spin.
+    rest = list(words[1:])
+    while rest:
+        text = literal(rest.pop(0))
         if text is None:
             return None
         if text in GIT_VALUE_OPTIONS:
-            if index + 1 >= len(words):
+            if not rest:
                 return None
+            value = literal(rest.pop(0))
             if text == "-C":
-                value = literal(words[index + 1])
                 if value is None:
                     return None
                 where = posixpath.normpath(posixpath.join(where, value))
-            index += 2
-            continue
-        if text.startswith("-"):
-            index += 1
-            continue
-        return text, list(words[index + 1 :]), where
+        elif not text.startswith("-"):
+            return text, rest, where
     return None
 
 
@@ -182,11 +189,10 @@ def steps(command: str, cwd: str) -> list[Step]:
     commands = parse(command)
     found: list[Step] = []
     where = cwd
-    for index, item in enumerate(commands):
-        following = commands[index + 1] if index + 1 < len(commands) else None
+    for item, following in zip(commands, [*commands[1:], None]):
         pipes_on = following is not None and following.piped_from is item
         found.append(Step(item, where, pipes_on))
-        if item.depth == 0 and not pipes_on and item.piped_from is None:
+        if not item.depth and not pipes_on and item.piped_from is None:
             moved = cd_target(item, where)
             if moved is not None:
                 where = moved
@@ -198,15 +204,15 @@ def cd_target(command: Any, cwd: str) -> str | None:
     computed target, an option it does not read)."""
 
     words = command.words
-    if not words or words[0].dynamic or words[0].text not in ("cd", "pushd"):
+    if not words or words[0].text not in ("cd", "pushd"):
         return None
-    if any(word.dynamic for word in words[1:]):
+    if any(word.dynamic for word in words):
         return None
     # `cd -P x` and `cd -L x` still move to x; `cd -` and `pushd +1` go
     # where the directory stack says, which this reading does not know.
-    operands = [word.text for word in words[1:] if word.text == "-" or not word.text.startswith("-")]
+    operands = [word.text for word in words[1:] if not word.text.startswith("-") or not word.text[1:]]
     if not operands:
-        return os.path.expanduser("~") if words[0].text == "cd" else None
+        return os.path.expanduser("~") if words[0].text in {"cd"} else None
     target = operands[0]
     if target == "-" or target.startswith("+"):
         return None
@@ -238,10 +244,13 @@ def pipe_masks_exit(call: Call) -> str | None:
     for index, step in enumerate(walked):
         if not pushes(step.command, step.cwd):
             continue
-        back = index
-        while back > 0 and walked[back].command.follows == "&&":
-            back -= 1
-            earlier = walked[back].command
+        # Back along the `&&` chain that leads to the push, one pair of
+        # neighbours at a time.
+        chain = walked[: index + 1]
+        for later, before in zip(chain[::-1], chain[-2::-1]):
+            if later.command.follows != "&&":
+                break
+            earlier = before.command
             if earlier.piped_from is not None and program(earlier.words[0] if earlier.words else None) in ("tail", "head"):
                 return (
                     f"`... | {program(earlier.words[0])} && git push` pushes even when the command before the "
@@ -259,7 +268,6 @@ def git_toplevel(cwd: str) -> str | None:
             capture_output=True,
             text=True,
             timeout=5,
-            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -280,7 +288,7 @@ def session_checkout(cwd: str) -> str | None:
         if top is None or not os.path.isdir(os.path.join(top, ".git")):
             return top
         outer = git_toplevel(os.path.dirname(top))
-        if outer is None or outer == top:
+        if outer is None:
             return top
         top = outer
     return top
@@ -300,7 +308,6 @@ def peer_worktree(target: str, root: str) -> str | None:
             capture_output=True,
             text=True,
             timeout=5,
-            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -323,15 +330,87 @@ def ownable(folder: str, settings: Any) -> bool:
     return boundary.ownable_checkout(Path(folder), own, os.environ) is not None
 
 
+def recorded_worktree(call: Call) -> str | None:
+    """The worktree the desktop app's record names as this session's
+    (``boundary.session_worktree``), or ``None`` with no record that fits."""
+
+    if __package__:
+        from . import boundary
+    else:
+        import boundary  # type: ignore[no-redef]
+    own = getattr(call.settings, "own_checkout", None)
+    found = boundary.session_worktree(call.session_id, own, os.environ)
+    return str(found) if found is not None else None
+
+
+def recorded_main_checkout(call: Call) -> Optional[str]:
+    """The main checkout the desktop app's record names as this session's
+    (``boundary.session_main_checkout``: a scheduled task's, veda#641), or
+    ``None``."""
+
+    if __package__:
+        from . import boundary
+    else:
+        import boundary  # type: ignore[no-redef]
+    own = getattr(call.settings, "own_checkout", None)
+    found = boundary.session_main_checkout(call.session_id, own, os.environ)
+    return str(found) if found is not None else None
+
+
+def main_checkout_way_out(target: str, root: str, started: str) -> Optional[tuple[str, bool]]:
+    """Where a ``cd`` to ``target`` leads a session whose record names the
+    main checkout ``started``, when it is the way out of worktree ``root``
+    (veda#641), and whether the session owns it there; else ``None``.
+
+    Only from a worktree another live record names (``boundary.
+    worktree_owners``), where rule ``other-sessions-worktree`` refuses this
+    session's writes, so the ``cd`` out is all that is left. It leads to the
+    main checkout itself, or to a managed worktree of it whose scan finds no
+    live owner: one the session made, or an ``agent-*`` one. A scan of
+    ``root`` that fails finds no owner, so the write rule lets writes through
+    there and the ``cd`` is judged as before."""
+
+    if __package__:
+        from . import boundary
+    else:
+        import boundary  # type: ignore[no-redef]
+    host = os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", "")
+    if not boundary.worktree_owners(Path(root), host).owners:
+        return None
+    top = session_checkout(target)
+    if top is None:
+        return None
+    main = Path(started).resolve()
+    if Path(top).resolve() == main:
+        # No session owns the main checkout: the worktree guard refuses
+        # writes there.
+        return started, False
+    state = boundary.checkout_state(Path(top))
+    if state is None:
+        return None
+    tree, linked, primary = state
+    if not linked or primary.resolve() != main or not boundary.is_claude_managed(tree, primary):
+        return None
+    owners = boundary.worktree_owners(tree, host).owners
+    if owners is None or owners:
+        return None
+    return top, True
+
+
+# Not yet read: ``recorded_worktree`` runs at most once per call.
+UNREAD = object()
+
+
 def cd_out_of_worktree(call: Call) -> str | None:
     script = bash_command(call)
     if not re.search(r"\b(?:cd|pushd)\b", script):
         return None
     root: str | None = None
     owned: bool | None = None
+    recorded: Any = UNREAD
     for step in steps(script, call.cwd):
         command = step.command
-        if command.depth != 0 or step.pipes_on or command.piped_from is not None:
+        if command.depth or step.pipes_on or command.piped_from is not None:
             continue
         target = cd_target(command, step.cwd)
         if target is None:
@@ -354,9 +433,34 @@ def cd_out_of_worktree(call: Call) -> str | None:
             # cd in the same command is judged from the checkout it entered.
             root, owned = session_checkout(target) or target, True
             continue
+        if recorded is UNREAD:
+            # The desktop app's record names the session's worktree where the
+            # hook input does not: from another session's worktree, which
+            # looks ownable, the cd back is told apart (veda#362).
+            recorded = recorded_worktree(call)
+        if recorded is not None and inside(target, recorded):
+            root, owned = recorded, True
+            continue
+        if recorded is None and owned:
+            # A record naming a main checkout (a scheduled task's) names no
+            # worktree to come back to: from a live peer's worktree, the way
+            # out is the main checkout or a worktree no one else works in
+            # (veda#641).
+            started = recorded_main_checkout(call)
+            way = None if started is None else main_checkout_way_out(target, root, started)
+            if way is not None:
+                root, owned = way
+                continue
         moves =f"`{command.words[0].text} {target}` moves the shell"
-        whose = "this session's" if owned else "its"
-        if owned:
+        elsewhere = recorded is not None and not inside(root, recorded)
+        whose = "this session's" if owned and not elsewhere else "its"
+        if elsewhere:
+            # The shell's checkout is not the one the record names: name that
+            # one as the session's, and the way back to it.
+            mine = f" (the shell is in {root}; {recorded} is this session's)"
+            back = f"`cd {recorded}` brings it back"
+            stay = "Read elsewhere with absolute paths, `git -C <dir>` or `ls <dir>`."
+        elif owned:
             mine = f" ({root} is this session's)"
             back = f"`cd {root}` brings it back"
             stay = "Stay in the checkout: read elsewhere with absolute paths, `git -C <dir>` or `ls <dir>`."
@@ -441,9 +545,15 @@ def stryker_inplace_command(call: Call) -> str | None:
     return None
 
 
+# The unmerged states of `git status` (git help status, "Short Format").
+UNMERGED = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+
+
 def uncommitted(paths: Sequence[str], cwd: str) -> list[str]:
-    """Which of ``paths`` hold uncommitted changes (staged, unstaged or in
-    conflict), by ``git status``. Raises when git cannot say."""
+    """Which of ``paths`` hold uncommitted changes (staged or unstaged), by
+    ``git status``. A path in conflict is left out: overwriting it with one
+    side or a ref is how a conflict is resolved, and git refuses the other
+    forms over it. Raises when git cannot say."""
 
     done = subprocess.run(
         ["git", "-C", cwd, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--", *paths],
@@ -454,7 +564,7 @@ def uncommitted(paths: Sequence[str], cwd: str) -> list[str]:
     )
     if done.returncode != 0:
         raise RuntimeError("git status failed")
-    return [entry[3:] for entry in done.stdout.split("\0") if len(entry) > 3]
+    return [path for entry in done.stdout.split("\0") if (path := entry[3:]) and entry[:2] not in UNMERGED]
 
 
 def checkout_discards_uncommitted(call: Call) -> str | None:
@@ -475,7 +585,7 @@ def checkout_discards_uncommitted(call: Call) -> str | None:
             split = words.index("--")
             options, paths = words[:split], words[split + 1 :]
         else:
-            if sub == "checkout" and sided is None:
+            if sub in {"checkout"} and sided is None:
                 continue  # a branch switch: git itself refuses to overwrite local changes
             options, paths, skip = [], [], False
             for text in words:
@@ -486,7 +596,7 @@ def checkout_discards_uncommitted(call: Call) -> str | None:
                     skip = text in ("-s", "--source")
                 else:
                     paths.append(text)
-        if sub == "restore" and any(text in ("--staged", "-S") for text in options) and not any(
+        if sub in {"restore"} and any(text in ("--staged", "-S") for text in options) and not any(
             text in ("--worktree", "-W") for text in options
         ):
             continue  # only the index changes; the files keep their changes
@@ -499,10 +609,10 @@ def checkout_discards_uncommitted(call: Call) -> str | None:
         how = f"`git {sub} {sided}`" if sided else f"`git {sub}`"
         return (
             f"{how} overwrites the whole of each file it names, and {shown} holds uncommitted changes "
-            "that would be lost (with --ours or --theirs, the other side's changes to the file). Resolve "
-            "a conflict hunk by hunk in the file itself; to throw local work away, first keep it: commit "
-            "it (a WIP commit), or `git stash push -m <tag> -- <path>` where stash runs (kavach refuses "
-            "it in a cloud session's own clone), after which the path is clean and this passes."
+            "that would be lost. A path in a merge conflict passes, so to resolve one name only the "
+            "conflicted paths; to throw local work away, first keep it: commit it (a WIP commit), or "
+            "`git stash push -m <tag> -- <path>` where stash runs (kavach refuses it in a cloud session's "
+            "own clone), after which the path is clean and this passes."
         )
     return None
 
@@ -513,20 +623,18 @@ SHORT_VALUE_OPTIONS = set("mFCctS")
 def commit_messages(args: Sequence[Any], cwd: str) -> list[str] | None:
     """The message paragraphs a ``git commit`` gives on its command line
     (``-m``, in order; a computed one as a blank) or the text of its ``-F``
-    file; None when the file is computed at run time or cannot be read."""
+    file; None when the file is computed at run time or cannot be read, or
+    when git writes the subject itself (``--fixup``, ``--squash``)."""
 
     found: list[str] = []
-    index = 0
 
     def take(value: str | None, kind: str) -> bool:
-        if kind == "m":
+        if kind in {"m"}:
             # A computed paragraph keeps its place, as a blank: the lines
             # around it are still the title and the body they were.
             found.append("" if value is None else value)
             return True
-        if value is None:
-            return False
-        if value == "-":
+        if value in (None, "-"):
             return False
         path = posixpath.join(cwd, tilde(value))
         try:
@@ -536,35 +644,35 @@ def commit_messages(args: Sequence[Any], cwd: str) -> list[str] | None:
             return False
         return True
 
-    while index < len(args):
-        word = args[index]
-        text = literal(word)
-        index += 1
+    # Words are taken off the front, a value with its option: every pass
+    # takes a word, so no mutant can make the loop spin.
+    rest = list(args)
+    while rest:
+        text = literal(rest.pop(0))
         if text is None:
             continue
         if text == "--":
             break
+        if text in ("--fixup", "--squash") or text.startswith(("--fixup=", "--squash=")):
+            return None
         if text in ("-m", "--message", "-F", "--file"):
-            if index >= len(args) or not take(literal(args[index]), "m" if text in ("-m", "--message") else "F"):
+            if not rest or not take(literal(rest.pop(0)), "m" if text in ("-m", "--message") else "F"):
                 return None
-            index += 1
             continue
         if text.startswith(("--message=", "--file=")):
-            option, value = text.split("=", 1)
-            if not take(value, "m" if option == "--message" else "F"):
+            option, _, value = text.partition("=")
+            if not take(value, "m" if option in {"--message"} else "F"):
                 return None
             continue
-        if text.startswith("-") and not text.startswith("--") and len(text) > 1:
+        if text.startswith("-") and not text.startswith("--"):
+            # Short options run together (`-am x`, `-mx`); `-` alone has no letters.
             for at, letter in enumerate(text[1:], start=1):
                 if letter in SHORT_VALUE_OPTIONS:
-                    rest = text[at + 1 :]
-                    if rest:
-                        value: str | None = rest
-                    elif index < len(args):
-                        value = literal(args[index])
-                        index += 1
-                    else:
-                        return None
+                    value: str | None = text[at + 1 :]
+                    if not value:
+                        if not rest:
+                            return None
+                        value = literal(rest.pop(0))
                     if letter in "mF" and not take(value, letter):
                         return None
                     break
@@ -572,6 +680,46 @@ def commit_messages(args: Sequence[Any], cwd: str) -> list[str] | None:
 
 
 REFERENCE = re.compile(r"#[0-9]+")
+
+# commitlint's own exemptions, ported from the release veda installs (20.5):
+# the URL exemption of @commitlint/ensure's max-line-length, and the default
+# `ignores` of @commitlint/is-ignored (lib/defaults.js), each of which skips
+# the whole message. Each keeps its JavaScript flags: the two Merge patterns
+# are /m, so they match at any line; the others anchor at the message start.
+COMMITLINT_URL = re.compile(r"\bhttps?://\S+", re.ASCII)
+COMMITLINT_IGNORED = (
+    re.compile(r"^((Merge pull request)|(Merge (.*?) into (.*?)|(Merge branch (.*?)))(?:\r?\n)*$)", re.M),
+    re.compile(r"^(Merge tag (.*?))(?:\r?\n)*$", re.M),
+    re.compile(r"\A(R|r)evert (.*)"),
+    re.compile(r"\A(R|r)eapply (.*)"),
+    re.compile(r"\A(amend|fixup|squash)!"),
+    re.compile(r"\A(Merged (.*?)(in|into) (.*)|Merged PR (.*): (.*))"),
+    re.compile(r"\AMerge remote-tracking branch(\s*)(.*)"),
+    re.compile(r"\AAutomatic merge(.*)"),
+    re.compile(r"\AAuto-merged (.*?) into (.*)"),
+)
+# semver's FULL version (internal/re.js), which `semver.valid` matches.
+SEMVER_PART = r"(?:\d*[a-zA-Z-][a-zA-Z0-9-]*|0|[1-9]\d*)"
+SEMVER = re.compile(
+    rf"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-{SEMVER_PART}(?:\.{SEMVER_PART})*)?"
+    r"(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?",
+    re.ASCII,
+)
+
+
+def semver_subject(message: str) -> bool:
+    """commitlint's ``isSemver``: the first line, without a ``chore:`` type
+    and a skip-ci tag, is a valid semver version."""
+
+    subject = re.sub(r"^chore(\([^)]+\))?:", "", message.split("\n")[0])
+    subject = re.sub(r"\[(skip|ci)(-|\s)(ci|skip)\]", "", subject, count=1, flags=re.I)
+    subject = re.sub(r"\((skip|ci)(-|\s)(ci|skip)\)", "", subject, count=1, flags=re.I).strip()
+    found = SEMVER.fullmatch(subject) if len(subject) <= 256 else None
+    return found is not None and all(int(number) < 2**53 for number in found.groups())
+
+
+def commitlint_ignores(message: str) -> bool:
+    return semver_subject(message) or any(pattern.search(message) for pattern in COMMITLINT_IGNORED)
 
 
 def commit_body_ref_line_length(call: Call) -> str | None:
@@ -585,16 +733,18 @@ def commit_body_ref_line_length(call: Call) -> str | None:
         messages = commit_messages(found[1], found[2])
         if not messages:
             continue
-        lines = "\n\n".join(messages).split("\n")[1:]
-        for line in lines:
+        message = "\n\n".join(messages)
+        if commitlint_ignores(message):
+            continue
+        for line in message.split("\n")[1:]:
             if line.startswith("#"):
                 continue  # a comment, which git strips
-            if len(line) > 100 and REFERENCE.search(line):
+            if len(line) > 100 and REFERENCE.search(line) and not COMMITLINT_URL.search(line):
                 return (
                     f"this commit message has a body line of {len(line)} characters holding "
                     f"`{REFERENCE.search(line).group(0)}`; commitlint reads such a line as a footer and fails "
                     "footer-max-line-length (100), after every other hook has run. Wrap body lines well under "
-                    "100 characters and keep issue references off long lines."
+                    "100 characters and keep issue references off long lines (a line holding a URL passes)."
                 )
     return None
 
@@ -657,7 +807,7 @@ SYNC_WAY_OUT = 'Pass `base: "main"` (or another branch that exists on origin).'
 
 def sync_base_on_origin(call: Call) -> str | None:
     base = call.tool_input.get("base")
-    if base is None or base == "":
+    if base in (None, ""):
         return (
             "the sync-with-base-branch tool with no `base` merges the branch this worktree was first cut "
             "from, which in a reused worktree may since have been deleted, and the sync then fails at "
@@ -673,7 +823,6 @@ def sync_base_on_origin(call: Call) -> str | None:
         capture_output=True,
         text=True,
         timeout=5,
-        check=False,
     )
     if done.returncode == 0:
         return None
@@ -714,7 +863,6 @@ def main_checkout(top: str) -> str | None:
         capture_output=True,
         text=True,
         timeout=5,
-        check=False,
     )
     common = done.stdout.strip()
     return os.path.dirname(common) if done.returncode == 0 and common else None
@@ -732,8 +880,9 @@ def workflow_name_in_worktree(call: Call) -> str | None:
     if top is None or not os.path.isfile(os.path.join(top, ".git")):
         return None  # not a linked worktree: the name resolves where the session is
     main = main_checkout(top)
-    if main is None or os.path.realpath(main) == os.path.realpath(top):
+    if main is None:
         return None
+    # Where the main checkout is this one, both reads below give the same files.
     mine, theirs = workflow_files(top, name), workflow_files(main, name)
     if not mine or mine == theirs:
         return None
@@ -758,7 +907,7 @@ RULES: tuple[Rule, ...] = (
 )
 
 # The tools the tool guard reads: give its hook this matcher.
-TOOL_MATCHER = "|".join(dict.fromkeys(tool for rule in RULES for tool in rule.tools if tool != "Bash"))
+TOOL_MATCHER = "|".join(dict.fromkeys(tool for rule in RULES for tool in rule.tools if tool not in {"Bash"}))
 
 
 # ---------------------------------------------------------------------------
@@ -781,7 +930,7 @@ def judge(call: Call, settings: Any, fired: Callable[[str, str, str], None] | No
         try:
             message = rule.detect(call)
         except Exception as error:
-            if mode == "refuse":
+            if mode in {"refuse"}:
                 raise
             if fired is not None:
                 fired(
@@ -798,7 +947,7 @@ def judge(call: Call, settings: Any, fired: Callable[[str, str, str], None] | No
         if fired is not None:
             fired(rule.id, mode, message)
         fire = Fire(rule.id, mode, message, refuses_from)
-        (outcome.refusals if mode == "refuse" else outcome.warnings).append(fire)
+        (outcome.refusals if mode in {"refuse"} else outcome.warnings).append(fire)
     return outcome
 
 
@@ -841,4 +990,10 @@ def read_call(raw: str) -> Call | None:
     tool, tool_input, cwd = data.get("tool_name"), data.get("tool_input"), data.get("cwd")
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
         return None
-    return Call(tool, tool_input, cwd if isinstance(cwd, str) and os.path.isabs(cwd) else os.getcwd())
+    session = data.get("session_id")
+    return Call(
+        tool,
+        tool_input,
+        cwd if isinstance(cwd, str) and os.path.isabs(cwd) else os.getcwd(),
+        session_id=session if isinstance(session, str) else None,
+    )

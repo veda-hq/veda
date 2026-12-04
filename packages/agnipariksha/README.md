@@ -6,7 +6,7 @@ lane by lane, and blocks the push on a mutant no test kills. Part of
 [Veda](https://github.com/veda-hq/veda).
 
 ```sh
-npx @veda-hq/agnipariksha@0.7.9 [--base <ref>] [--files a,b] [--lane <name>]... [--tracked-only] [--no-reuse]
+npx @veda-hq/agnipariksha@0.8.13 [--base <ref>] [--files a,b] [--lane <name>]... [--tracked-only] [--pushed-refs] [--no-reuse]
 ```
 
 Exit 0 when every judged mutant is caught, 1 on a blocking mutant, and 2 when
@@ -24,14 +24,34 @@ runs the repository's own `node_modules/.bin/stryker`.
   exit 2, before the machine lock: the working tree would be judged against
   the merge-base, so its verdict would say nothing about the branch. The
   refusal names the merge; commit it or abort it, then run again.
+- **Only what the push carries, under `--pushed-refs`.** Stryker mutates
+  the files on disk, so the gate judges the checked-out `HEAD` and its
+  working tree. To judge only what a push carries, a pre-push hook has to
+  pass `--pushed-refs` and git's ref lines
+  (`<local ref> <local sha> <remote ref> <remote sha>`) on stdin itself, as
+  in `agnipariksha --tracked-only --pushed-refs --base "$base" <<< "$refs"`,
+  where `$refs` holds the hook's own stdin. With it, the gate refuses with exit 2, before the machine lock and judging
+  nothing, when a pushed sha is not `HEAD` (an annotated tag at `HEAD`
+  passes), naming the ref: check it out and push again. It refuses too when
+  a tracked file differs from `HEAD`, staged or not, naming the files:
+  commit or stash the change and push again. A line whose local sha is all
+  zeros is a deletion and is skipped. A push that carries no commit, with
+  deletions only or no lines at all (git runs the hook with none for an
+  up-to-date push), judges nothing and exits 0. A line not in git's shape
+  refuses. With every pushed ref at `HEAD` and a clean tracked tree, the run
+  is the same as without the flag.
 - **The files.** Those changed since the merge-base of `HEAD` with `--base`
   (default: the config's `upstream`), deletions left out, plus untracked
   files unless `--tracked-only` is given. A pre-push hook passes it, because
   a push carries no untracked file; a run by hand judges them.
   `--files` names the files instead. A file whose change touches only
   comments and blank lines is not judged (untracked and `--files` ones always
-  are), nor one with no colocated suite (`a.ts` → `a.test.ts` or
-  `a.test.tsx` beside it).
+  are), nor one with no colocated suite beside it. The suite that owns a
+  source shares its name less the extension, and the first that exists
+  wins: `a.test.tsx`, then `a.test.ts`, then `a.test.mjs` for `a.tsx`;
+  `a.test.ts`, then `a.test.tsx`, then `a.test.mjs` for any other source
+  (`a.ts`, `a.js`, `a.mjs`). So `a.mjs` with only `a.test.mjs` beside it is
+  judged, and a source with a TypeScript suite keeps it.
 - **Each lane** is one Stryker config. The lane's files are mutated whole, in
   one `stryker run` from the lane's `cwd`, through a wrapper config that moves
   the JSON report into `reports/agnipariksha/`.
@@ -72,16 +92,58 @@ runs the repository's own `node_modules/.bin/stryker`.
   whose `fallbackEnv` does),
   only those suites run. When a file judged there has blocking mutants and a
   suite beside it does not own it (`a-cases.test.ts`, or a qualified
-  `a.integration.test.ts`, with no source of its own), the gate says so once
+  `a.integration.test.ts`, or their `.test.tsx` and `.test.mjs` forms, with
+  no source of its own), the gate says so once
   for the file: `a-cases.test.ts is not the owner, so it did not run; only
   a.test.ts kills mutants of a.ts here`. Under a related filter any suite
   that imports the file runs, a sibling included, so there it says nothing.
-- **A timed-out mutant** is rerun once alone, with concurrency 1 and a
-  three-minute timeout; one that times out again counts as caught. The retry
-  pass refuses once it has run 15 minutes, or when a retry's dry run times
-  out: the machine is busy. A retry whose dry run fails on a test refuses as
-  flaky, naming the tests Stryker printed: the lane's own run had passed
-  them.
+- **A timed-out mutant** is retried once, four at a time and with a
+  three-minute timeout; one that times out again counts as caught. Four
+  side by side make five real hangs cost two three-minute rows, not five
+  (veda#726). The
+  retries run in rounds: one Stryker run per round, whose `--mutate` lists
+  every span it retries, so a round pays the initial test run once for all
+  its mutants (a run per mutant once spent 8 of 17 minutes repeating it,
+  veda#706). Stryker's `--mutate` range takes in every mutant nested inside
+  a retried one (a BlockStatement's range holds every mutant in its block),
+  so the round loads an ignorer of its own, `agnipariksha-retry`, that drops
+  what lies inside a retried span of the same file. A mutant whose place holds
+  another retried one waits for a later round, so the ignorer never drops a
+  retried node. The round leaves out the mutators none of its mutants use in
+  its files. What still runs beside the retried mutants is each one's own
+  mutator's other replacements at its node (`>` to `>=` and to `<=`), and
+  where a round retries two mutators in one file, each one's replacements at
+  the other's nodes. Only the retried mutants' statuses count. The lane's own
+  plugins, reporters, ignorers and exclusions stay. A round writes its own
+  report, `<lane>.retry.json`, so the lane's `<lane>.json` keeps its whole
+  run. A retry that reports its mutant Ignored refuses: the verdict would not
+  count it.
+- **What a round prints.** A reporter of its own, `agnipariksha-retry-log`,
+  prints a line as Stryker finishes each mutant and writes it to
+  `<lane>.retry-events.jsonl`. The gate then prints one line for each retried
+  mutant, with its status and seconds (`retry 2 of 3: src/a.ts:12:9
+  EqualityOperator (">="): Killed after 6.0 s`). At the end of the pass, it
+  names each mutant that timed out again. That mutant is caught, but every
+  run pays a whole retry for it, so the suite that owns its file should kill
+  it fast.
+- **The 15-minute budget is a wall** from the pass's start. A round starts
+  only before it, and the gate stops a round's Stryker at it. A stopped round
+  keeps every status its events had recorded. The pass then refuses once,
+  naming every mutant it left unretried and where its time went: Stryker's
+  start and initial test runs, the mutants that timed out again, and the
+  rest. It leads with the largest. For hangs it names them and says a re-run
+  will not pass. For the initial test runs it says to make the owning suites
+  start faster. Only a dry run that times out says the machine is busy. A
+  round's Stryker is its own process group, and a stop, at the wall or when
+  the gate exits, signals the whole group: signalled alone, Stryker leaves
+  its workers and their test runs behind. Every other Stryker run stays in
+  the gate's group, so it ends with whatever ends the gate's. A stopped
+  Stryker leaves its sandbox in `.stryker-tmp/`.
+- **A round that cannot run** refuses its mutants, and the next round runs.
+  A round whose dry run times out finds the machine busy; that stops the
+  pass, which refuses once and names every mutant it left unretried. A round
+  whose dry run fails on a test refuses as flaky, naming the tests Stryker
+  printed: the lane's own run had passed them.
 - **A failed test in the dry run** is named in the gate's own line. A lane
   with no `fallbackEnv` reruns such a dry run once with the same variables.
   If it passes, the gate says the test is flaky and that run's results
@@ -97,8 +159,15 @@ runs the repository's own `node_modules/.bin/stryker`.
   its dry run fails because no related test was found or one failed, and
   reruns in it any file whose every mutant was `NoCoverage`.
 - **One run per machine.** A lock in the git common directory, which every
-  worktree shares, holds a second run until the first ends, and refuses after
-  30 minutes. A lock whose process is gone is taken over.
+  worktree shares, holds a second run until the first ends. It refuses after
+  30 minutes of its own wait, however many runs held the lock in turn, and
+  says how many did and which held it last. A lock whose process is gone is
+  taken over. The gate plans every lane before the lock. A run whose plan
+  gives Stryker no file (every lane has nothing to judge, or is over its
+  cut-off and left to CI) prints its lines and exits 0 without waiting. Any
+  other run takes the lock and plans again under it, since the tree can
+  change while it waits. It judges that second plan, which may give Stryker
+  nothing, and then it releases the lock having run none.
 
 ## `agnipariksha.json`
 
@@ -183,3 +252,23 @@ flags, inline style values and colour tables. A repository whose own code has
 arid nodes writes its own ignorer and lists it beside this one, as in
 `ignorers: ['agnipariksha-arid-nodes', 'my-arid-nodes']`. Stryker skips a node
 if any listed ignorer says to.
+
+## Sandbox exclusions
+
+```js
+// stryker.config.mjs
+import { MUTATION_IGNORE_PATTERNS } from '@veda-hq/agnipariksha/sandbox-ignore';
+
+export default {
+  ignorePatterns: [...MUTATION_IGNORE_PATTERNS, 'my-cache'],
+};
+```
+
+Stryker copies the working tree into one sandbox per run.
+`MUTATION_IGNORE_PATTERNS` lists the trees that copy never needs: build output
+(`dist`, `build`, `.next`), `coverage`, `node_modules`, the native trees of a
+mobile app (`ios`, `android`), and Stryker's own `.stryker-tmp`, `reports` and
+`.tmp`. It is `RECOVERED_IGNORE_PATTERNS` (the first seven) followed by
+`SANDBOX_IGNORE_PATTERNS` (the last three). Each list is frozen: spread it into
+your own array and add what your tree needs. Like `arid-nodes`, it is plain
+JavaScript and ships no type declarations.

@@ -32,12 +32,44 @@ export interface ProofReason {
   readonly previousExecutionMs: number | null;
 }
 
+/** A check keep-going mode held or skipped, and why (keep-going.sh). */
+export interface NotRun {
+  readonly check: string;
+  readonly reason: string;
+}
+
+/** One heavy-work turn a stage asked for (`dvara turn`). */
+export interface Turn {
+  /** The hook stage it was asked in; empty when none had been marked. */
+  readonly stage: string;
+  readonly label: string;
+  readonly class: string;
+  /** `shared` or `exclusive`. */
+  readonly width: string;
+  /** `record` or `enforce`. */
+  readonly mode: string;
+  /** How long the command waited before it started. */
+  readonly waitedMs: number | null;
+  /** When it would have been granted, from its asking; null when it never was while it ran. */
+  readonly wouldWaitMs: number | null;
+  /** It waited the bound and ran anyway. */
+  readonly ranAnyway: boolean;
+  /** It ran inside a turn already held, without asking again. */
+  readonly nested: boolean;
+}
+
 export interface Records {
   /** null: the hook wrote no records file at all. */
   readonly pushed: Pushed | null;
   readonly declared: Map<string, Input>;
   readonly proof: Proof[];
   readonly proofDiagnostics: ProofReason[];
+  /** The stage of each refusal keep-going mode carried on past, in order. */
+  readonly failed: string[];
+  readonly held: NotRun[];
+  readonly skipped: NotRun[];
+  /** Each heavy-work turn the hook's stages asked for, in order. */
+  readonly turns: Turn[];
 }
 
 /**
@@ -53,17 +85,30 @@ export const recordedMs = (text: string | undefined): number | null => {
 /**
  * Records, one tab-separated line each: `refs-source <stdin|none>`,
  * `ref <local> <remote>`, `stage-input <stage> <kind> <digest>`,
- * `proof <check> <outcome> <ms>`, and
- * `proof-reason <check> <reason> <waitMs> <executionMs> <previousExecutionMs>`.
- * Anything else is ignored.
+ * `proof <check> <outcome> <ms>`,
+ * `proof-reason <check> <reason> <waitMs> <executionMs> <previousExecutionMs>`,
+ * keep-going mode's `failed <stage>`, `held <check> <reason>` and
+ * `skipped <check> <reason>`, whose reason is free text: a tab in it stays,
+ * and `dvara turn`'s `turn <stage> <label> <class> <width> <mode> <waitedMs>
+ * <wouldWaitMs> <ranAnyway 0|1> <nested 0|1>`. Anything else is ignored.
  */
 export const parseRecords = (text: string | null): Records => {
   const declared = new Map<string, Input>();
   const proof: Proof[] = [];
   const proofDiagnostics: ProofReason[] = [];
-  if (text === null) return { pushed: null, declared, proof, proofDiagnostics };
+  const failed: string[] = [];
+  const held: NotRun[] = [];
+  const skipped: NotRun[] = [];
+  const turns: Turn[] = [];
+  const lists = { proof, proofDiagnostics, failed, held, skipped, turns };
+  if (text === null) return { pushed: null, declared, ...lists };
   const pushed: Pushed = { source: "none", refs: [] };
-  for (const line of text.split("\n").filter(Boolean)) {
+  const notRun = ([check = "", ...reason]: string[]): NotRun => ({
+    check,
+    reason: reason.join("\t"),
+  });
+  // A blank line's type is empty, which no record has: it is ignored.
+  for (const line of text.split("\n")) {
     const [type, ...f] = line.split("\t");
     if (type === "refs-source") pushed.source = f[0] ?? "";
     else if (type === "ref")
@@ -85,8 +130,23 @@ export const parseRecords = (text: string | null): Records => {
         executionMs: recordedMs(f[3]),
         previousExecutionMs: recordedMs(f[4]),
       });
+    else if (type === "failed") failed.push(f[0] ?? "");
+    else if (type === "held") held.push(notRun(f));
+    else if (type === "skipped") skipped.push(notRun(f));
+    else if (type === "turn")
+      turns.push({
+        stage: f[0] ?? "",
+        label: f[1] ?? "",
+        class: f[2] ?? "",
+        width: f[3] ?? "",
+        mode: f[4] ?? "",
+        waitedMs: recordedMs(f[5]),
+        wouldWaitMs: recordedMs(f[6]),
+        ranAnyway: f[7] === "1",
+        nested: f[8] === "1",
+      });
   }
-  return { pushed, declared, proof, proofDiagnostics };
+  return { pushed, declared, ...lists };
 };
 
 /**
@@ -121,17 +181,18 @@ export const treeUsage = (
   table: string,
   rootPid: number,
 ): { rssKiB: number; processes: number } => {
+  // Splitting yields at least one field, so every row has a pid; a blank row
+  // reads as pid 0 with no parent and no memory, which adds nothing.
   const rows = table
-    .trim()
     .split("\n")
-    .map((row) => row.trim().split(/\s+/).map(Number));
+    .map(
+      (row) => row.trim().split(/\s+/).map(Number) as [number, ...number[]],
+    );
   const ids = new Set([rootPid]);
   // A Set visits what is added while iterating it: a breadth-first walk.
   for (const id of ids)
-    for (const [pid, ppid] of rows)
-      if (ppid === id && pid !== undefined) ids.add(pid);
+    for (const [pid, ppid] of rows) if (ppid === id) ids.add(pid);
   let rssKiB = 0;
-  for (const [pid, , rss] of rows)
-    if (pid !== undefined && ids.has(pid)) rssKiB += rss ?? 0;
+  for (const [pid, , rss] of rows) if (ids.has(pid)) rssKiB += rss ?? 0;
   return { rssKiB, processes: ids.size };
 };

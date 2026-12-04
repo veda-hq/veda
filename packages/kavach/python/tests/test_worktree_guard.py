@@ -21,6 +21,9 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
+from kavach import refusal_log
+
+from .outside import outside
 from .test_boundary import (
     ADAPTER,
     ADAPTER_PATH,
@@ -236,6 +239,7 @@ class AdapterTest(BoundaryFixture):
         missing_input = subprocess.run(
             [sys.executable, str(ADAPTER_PATH)],
             input=json.dumps({"cwd": str(self.claude), "tool_name": "Bash"}),
+            cwd=outside(self),
             capture_output=True,
             text=True,
             check=False,
@@ -586,7 +590,11 @@ class AdapterTest(BoundaryFixture):
         )
 
     def test_unusable_settings_refuse_every_event(self) -> None:
-        """A guard that misread what it trusts must not allow, a read included."""
+        """A guard that misread what it trusts must not allow, a read included.
+
+        It refuses before it reads the event, so its refusal log takes the
+        repository from the child's own cwd, which is this suite's: the log
+        is off, or each run adds rows to the running repository's (#368)."""
 
         cases = (
             ("unreadable", None, "cannot be read"),
@@ -604,6 +612,7 @@ class AdapterTest(BoundaryFixture):
                 environment["KAVACH_CONFIG"] = str(self.external / "absent.json")
             else:
                 environment = self.settings_env(document)
+            environment[refusal_log.OFF_VAR] = "1"
             for event in (
                 {"tool_name": "Bash", "tool_input": {"command": "ls"}},
                 {"tool_name": "Write", "tool_input": {"file_path": str(self.claude / "new.txt")}},
@@ -1474,10 +1483,9 @@ PROTECTED = "a path worktree.protectedPaths keeps from agent sessions"
 WORKTREE_WAY_OUT = "this session's own worktree does not open it"
 
 
-class ProtectedPathsTest(BoundaryFixture):
-    """`worktree.protectedPaths`: the files a repository's own git hooks run
-    stay refused inside a session's own worktree (veda#235), which holds its
-    own copy of them."""
+class ProtectedFixture(BoundaryFixture):
+    """A worktree whose hooks folder, a script and `node_modules` are
+    `protectedPaths`, and the adapter's verdict there. No tests of its own."""
 
     settings_env = AdapterTest.settings_env
 
@@ -1509,6 +1517,12 @@ class ProtectedPathsTest(BoundaryFixture):
 
     def bash(self, command: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         return self.claude_bash(self.claude if cwd is None else cwd, command, self.env)
+
+
+class ProtectedPathsTest(ProtectedFixture):
+    """`worktree.protectedPaths`: the files a repository's own git hooks run
+    stay refused inside a session's own worktree (veda#235), which holds its
+    own copy of them."""
 
     def test_a_runners_program_from_the_root_does_not_name_the_root(self) -> None:
         # #256 reads the program a runner starts as a line of its own; the
@@ -1800,6 +1814,296 @@ class ProtectedPathsTest(BoundaryFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+PARIKSHA_MANIFEST = json.dumps({"name": "@veda-hq/pariksha", "bin": {"pariksha": "dist/cli.js"}})
+UNRESOLVED = "mutation targets could not be resolved"
+NAMES_ROOT = "the checkout's root, as what it writes"
+UNPLACED_FOLDER = "`pnpm` with a folder the guard cannot place"
+
+
+class ReportedFalseRefusalsTest(ProtectedFixture):
+    """Commands refused on 2026-11-21/22 while releasing pariksha 0.7.20,
+    each writing nothing or only inside the session's own worktree, now run;
+    each one's write-shaped neighbour stays refused (veda#404). Through the
+    adapter as sarathi runs it, with `protectedPaths` set as veda's are.
+
+    The fourth, a plugin CLI's `agent wait`, stays refused: kavach cannot
+    bind that name to code it has read, so the plugin's router changes
+    instead (veda#404)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for checkout in (self.main, self.claude):
+            (checkout / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n", encoding="utf-8")
+            for name, manifest in (("pariksha", PARIKSHA_MANIFEST), ("other", json.dumps({"name": "other"}))):
+                package = checkout / "packages" / name
+                (package / "src").mkdir(parents=True)
+                (package / "dist").mkdir()
+                (package / "package.json").write_text(manifest, encoding="utf-8")
+                (package / "src" / "cli.ts").write_text("// cli\n", encoding="utf-8")
+                (package / "dist" / "cli.js").write_text("// cli\n", encoding="utf-8")
+            (checkout / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+            (checkout / "node_modules" / ".bin" / "pariksha").write_text("#!/bin/sh\n", encoding="utf-8")
+            (checkout / "docs").mkdir()
+            (checkout / ".tmp").mkdir()
+
+    def runs(self, *commands: str) -> None:
+        for command in commands:
+            with self.subTest(command=command):
+                result = self.bash(command)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def refuses(self, expected: str, *commands: str, cwd: Path | None = None) -> None:
+        for command in commands:
+            with self.subTest(command=command):
+                self.refused(self.bash(command, cwd), expected)
+
+    def test_pnpm_pack_reads_its_paths_from_its_dir(self) -> None:
+        # The reported line: kavach 0.7.19 read `../../.tmp/pack` from the
+        # root, two folders above the worktree. pnpm 12.9 wrote the tarball
+        # under `--dir` (`--pack-destination` and `--out` alike).
+        self.runs(
+            "pnpm --dir packages/pariksha pack --pack-destination ../../.tmp/pack",
+            "pnpm --dir packages/pariksha pack --pack-destination=../../.tmp/pack",
+            "pnpm -C packages/pariksha pack --out ../../.tmp/pack/%s.tgz",
+            "pnpm --dir packages/pariksha pack --dry-run --json",
+        )
+        self.refuses(
+            "is outside this session's Claude worktree",
+            "pnpm --dir packages/pariksha pack --pack-destination ../../../x",
+            f"pnpm --dir packages/pariksha pack --pack-destination {self.external}",
+            f"pnpm --dir {self.external} pack",
+        )
+        # Into a protected folder, named or by default: the tarball lands
+        # in the `--dir` folder unless told otherwise.
+        self.refuses(
+            PROTECTED,
+            "pnpm --dir packages/pariksha pack --pack-destination ../../.githooks",
+            "pnpm --dir .githooks pack",
+        )
+        # pnpm reads `--dir` anywhere on a `pack` line, the last one winning,
+        # and `--store-dir` from the workspace root: unresolved, saying how
+        # to name the folder. A `--dir` after `pack`, or two before it,
+        # passed in 0.7.19, read as no target: `.githooks` is no path shape.
+        self.refuses(
+            UNPLACED_FOLDER,
+            "pnpm --dir packages/pariksha pack --dir . --pack-destination .githooks",
+            "pnpm --dir packages/pariksha pack --pack-destination .githooks -C .",
+            "pnpm --dir packages/pariksha pack --store-dir ../x",
+            "pnpm --dir packages/pariksha pack -r",
+            "pnpm --dir packages/pariksha pack --unknown-option x",
+            "pnpm pack --dir .githooks",
+            "pnpm pack -C .githooks",
+            "pnpm pack --dir=.githooks",
+            "pnpm --dir docs --dir .githooks pack",
+        )
+
+    def test_a_second_folder_in_pnpms_slot_is_unresolved(self) -> None:
+        # kavach 0.7.19 read these from the first `--dir`, and passed them;
+        # pnpm 12.9 ran the program in the second (`pnpm --dir A exec
+        # --dir B pwd` printed B, read from the shell's folder), so `touch`
+        # wrote the protected hook.
+        self.refuses(
+            UNPLACED_FOLDER,
+            "pnpm --dir docs exec --dir . touch .githooks/pre-push",
+            "pnpm --dir docs exec --dir=. touch .githooks/pre-push",
+            "pnpm --dir docs exec -C . touch .githooks/pre-push",
+            "pnpm --dir docs exec --reporter silent --dir . touch .githooks/pre-push",
+            "pnpm --dir docs run --dir . check",
+            "pnpm --dir packages/other exec -w touch .githooks/pre-push",
+            "pnpm --dir docs run --unlisted check",
+        )
+        # One folder, before the subcommand or in its slot, still reads as
+        # before; an option after the program or script is its own.
+        self.runs(
+            "pnpm --dir packages/other exec --reporter silent touch ../../.tmp/x",
+            "pnpm exec --dir docs touch x",
+            "pnpm --dir packages/pariksha run --if-present check",
+            "pnpm --dir packages/pariksha run check --dir .",
+        )
+
+    def test_a_reading_pariksha_checks_root_is_not_a_target(self) -> None:
+        # The reported line, and the same check through the installed bin:
+        # kavach 0.7.19 read `--root <root>` as naming the root as written,
+        # relative or absolute. `boundary` reads its deny list and the
+        # tracked files there; `own-provenance` its settings and lockfile.
+        self.runs(
+            "pnpm --dir packages/pariksha exec node src/cli.ts boundary --root ../..",
+            f"pnpm --dir packages/pariksha exec node src/cli.ts boundary --root {self.claude}",
+            "pnpm --dir packages/pariksha exec node dist/cli.js own-provenance --config ../../.tmp/p.json --root ../..",
+            "pnpm --filter @veda-hq/pariksha exec node src/cli.ts boundary --root ../..",
+            "pnpm exec node packages/pariksha/src/cli.ts boundary --root .",
+            "pnpm exec pariksha boundary --root .",
+            "pnpm exec -- pariksha boundary --root . --deny .tmp/deny.txt",
+        )
+        # A check that writes under `--root`, another program, another
+        # package's file, or a line outside the check's grammar still names
+        # the root as written.
+        self.refuses(
+            NAMES_ROOT,
+            "pnpm --dir packages/pariksha exec node src/cli.ts codeql-baseline --root ../..",
+            "pnpm --dir packages/pariksha exec node src/cli.ts doc-references --write-baseline --root ../..",
+            "pnpm exec pariksha codeql-baseline --root .",
+            "pnpm --dir packages/pariksha exec node src/cli.ts boundary --root ../.. .",
+            "pnpm --dir packages/pariksha exec node src/cli.ts boundary --root=../..",
+            "pnpm --dir packages/pariksha exec node src/cli.ts boundary --root ../.. --fix x",
+            "pnpm --dir packages/pariksha exec node --import x src/cli.ts boundary --root ../..",
+            "pnpm --dir packages/other exec node src/cli.ts boundary --root ../..",
+            "pnpm exec node .tmp/cli.ts boundary --root .",
+            "pnpm exec .tmp/node packages/pariksha/src/cli.ts boundary --root .",
+            "pnpm exec prettier --write .",
+            "rm -rf .",
+        )
+        # A `pariksha` that is no installed bin is not pariksha's: the runner
+        # reads it as a program of its own, which it cannot prove.
+        (self.claude / "node_modules" / ".bin" / "pariksha").unlink()
+        self.refused(self.bash("pnpm exec pariksha boundary --root ."), "a bin that is not installed")
+        (self.claude / "node_modules" / ".bin" / "pariksha").write_text("#!/bin/sh\n", encoding="utf-8")
+        # Still a program's line, run in its folder: from the main checkout,
+        # which this session does not own, it is refused.
+        for command in (
+            "pnpm exec pariksha boundary --root .",
+            "pnpm --dir packages/pariksha exec node src/cli.ts boundary --root ../..",
+        ):
+            with self.subTest(command=command, cwd="main"):
+                self.refused(self.bash(command, self.main), NOT_OWNED)
+
+    def test_a_plugin_clis_agent_wait_stays_refused(self) -> None:
+        # The fourth: a plugin's CLI on PATH, its result file outside every
+        # checkout. Its name is a stand-in (the real one is on this
+        # repository's deny list); kavach reads any program it does not know
+        # the same way, from a Bash call or a Monitor command alike.
+        results = self.external / "agents" / "results"
+        results.mkdir(parents=True)
+        for command in (
+            f"plugin-cli agent wait --out {results}/run.json",
+            f"plugin-cli agent wait --out '{results}/run.json' --timeout 60",
+        ):
+            with self.subTest(command=command):
+                self.refused(self.bash(command), UNRESOLVED, "a program whose writes the guard does not know")
+        # The wait the plugin's router can give instead already passes.
+        self.runs(f"until [ -e {results}/run.json ] || [ ! -e {results}/run.json.running ]; do sleep 1; done")
+
+    def test_git_log_and_show_take_their_search_options(self) -> None:
+        # The reported line: kavach 0.7.19 knew no `-i`. The exact-name
+        # list stays, since some options run programs (`--ext-diff`,
+        # `--textconv`, `--show-signature`) or write objects
+        # (`--remerge-diff`). git 2.54 refused `--outp=` on log, show, diff
+        # and shortlog; an abbreviation stays unresolved all the same.
+        self.runs(
+            "git log origin/main --oneline -i --grep=kavach -5",
+            "git log --regexp-ignore-case --grep=x --all-match --invert-grep",
+            "git log -E --grep=a.b --committer=someone --merges --min-parents=2",
+            "git log --notes=commits --abbrev-commit -l5 -M -C --branches=main",
+            "git show -i HEAD",
+            "git show --word-diff=color --color-moved HEAD",
+            "git shortlog -sn -i --grep=x",
+            "git log --output=.tmp/log.txt",
+            "git shortlog --output=.tmp/log.txt",
+        )
+        self.refuses(
+            "is outside this session's Claude worktree",
+            f"git log -i --output={self.external}/x",
+            f"git show --output={self.external}/x HEAD",
+            f"git shortlog -i --output={self.external}/x",
+        )
+        self.refuses(PROTECTED, "git log -i --output=.githooks/pre-push")
+        self.refuses(
+            UNRESOLVED,
+            "git log --outp=.tmp/x",
+            "git log --out=x",
+            "git shortlog --outp=x",
+            "git log --ext-diff -p",
+            "git show --textconv HEAD",
+            "git log --show-signature",
+            "git log --remerge-diff",
+            "git log --diff-merges=remerge",
+        )
+
+
+class GitConfigReadUnderCTest(ProtectedFixture):
+    """A `git config` read writes nothing, wherever `-C` points (veda#436).
+
+    kavach 0.8.3 read `git -C <dir> config --get-all core.hooksPath` as a
+    write to <dir>: refused for the main checkout, which holds the session's
+    protected `.githooks/`, and for another worktree, which is not the
+    session's. Every write form under `-C` stays refused."""
+
+    READS = (
+        "config --show-scope --show-origin --get-all core.hooksPath",
+        "config --get core.hooksPath",
+        "config --get-all core.hooksPath",
+        "config --get-regexp '^core\\.'",
+        "config --list",
+        "config -l --show-origin",
+        "config --list --name-only -z",
+        "config --worktree --list",
+        "config --local --get remote.origin.url",
+        "config --global --get user.name",
+        "config --type=bool --get core.bare",
+        "config --type bool --default false --get core.bare",
+        "config --file .gitmodules --get-regexp path",
+        "config --includes --get-urlmatch http.proxy https://example.com",
+        "config --get-color color.diff.new green",
+        "config core.hooksPath",
+        "config get --show-origin --all core.hooksPath",
+        "config get --value=x --fixed-value core.hooksPath",
+        "config list --show-scope",
+    )
+    WRITES = (
+        "config --unset core.hooksPath",
+        "config --unset-all core.hooksPath",
+        "config --worktree --unset-all core.hooksPath",
+        "config --add core.hooksPath /dev/null",
+        "config --replace-all core.hooksPath /dev/null",
+        "config --remove-section core",
+        "config --rename-section core other",
+        "config core.hooksPath /dev/null",
+        "config user.name corpus",
+        "config set core.hooksPath /dev/null",
+        "config unset core.hooksPath",
+        "config --edit",
+        "config -e",
+        "config edit",
+        # Not reads as written: `--` makes `--list` a value, `--get-al` is
+        # git's abbreviation, `-le` a cluster holding --edit, and a value
+        # option given an option instead of its value.
+        "config -- core.hooksPath --list",
+        "config --get-al core.hooksPath",
+        "config -le",
+        "config --file --unset core.hooksPath",
+    )
+
+    def test_a_read_passes_against_the_main_checkout_and_another_worktree(self) -> None:
+        for folder in (self.main, self.manual, self.claude):
+            for read in self.READS:
+                command = f"git -C {folder} {read}"
+                with self.subTest(command=command):
+                    result = self.bash(command)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_write_under_c_stays_refused(self) -> None:
+        for folder in (self.main, self.manual):
+            for write in self.WRITES:
+                command = f"git -C {folder} {write}"
+                with self.subTest(command=command):
+                    result = self.bash(command)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("BLOCKED", result.stderr)
+
+    def test_the_reads_options_are_what_keeps_it_a_read(self) -> None:
+        # A computed word could be --unset; a global option before the
+        # subcommand could select another repository or configuration.
+        for command in (
+            f"git -C {self.main} config --get $KEY",
+            f"git -C {self.main} config --get core.*",
+            f"git --git-dir={self.main}/.git config --get core.hooksPath",
+            f"git -c core.pager=x -C {self.main} config --get core.hooksPath",
+        ):
+            with self.subTest(command=command):
+                result = self.bash(command)
+                self.assertEqual(result.returncode, 2, result.stderr)
+
+
 class ReviewedCLIWordsTest(unittest.TestCase):
     """`reviewed_cli_words` and `reviewed_cli_paths` need no settings module."""
 
@@ -1934,6 +2238,7 @@ class ClaudeAgentMemoryTest(GuardFixture):
             input=json.dumps(
                 {"cwd": str(cwd), "tool_name": tool_name, "tool_input": tool_input}
             ),
+            cwd=outside(self),
             capture_output=True,
             text=True,
             check=False,
@@ -2226,6 +2531,7 @@ class SessionFoldersTest(GuardFixture):
         return subprocess.run(
             [sys.executable, str(ADAPTER_PATH)],
             input=json.dumps(payload),
+            cwd=outside(self),
             capture_output=True,
             text=True,
             check=False,
@@ -2426,6 +2732,609 @@ class SessionFoldersTest(GuardFixture):
         self.assertIn(str(self.notes / STARTER), note.stderr)
 
 
+class OtherSessionsWorktreeTest(GuardFixture):
+    """Rule other-sessions-worktree (veda#363): a write from inside another
+    live session's managed worktree warns on trial and refuses once set to.
+
+    It fires only when this session's own record names a different worktree
+    and another record, not archived, names the shell's. Every other case is
+    judged exactly as before: no record, a record that does not match, a
+    worktree no other record names (one the session made, a subagent's
+    ``agent-*``), a shared worktree, and reads.
+    """
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        temp = Path(self.temporary.name).resolve()
+        self.main = temp / "main"
+        self.make_repository(self.main)
+        worktrees = self.main / ".claude" / "worktrees"
+        worktrees.mkdir(parents=True)
+        self.mine = worktrees / "mine-task"
+        self.theirs = worktrees / "their-task"
+        self.made = worktrees / "made-here"
+        self.agent = worktrees / "agent-a1b2c3"
+        for folder in (self.mine, self.theirs, self.made, self.agent):
+            git(self.main, "worktree", "add", "-qb", folder.name, str(folder))
+        self.home = temp / "home"
+        self.records = (
+            self.home / "Library" / "Application Support" / "Claude" / "claude-code-sessions" / "acct" / "org"
+        )
+        self.records.mkdir(parents=True)
+        self.outside = temp / "outside"
+        self.outside.mkdir()
+        self.log = self.main / ".git" / "kavach" / "refusals.jsonl"
+        self.write_record(HOST, SESSION, self.mine)
+        self.write_record(STARTER, OTHER_SESSION, self.theirs)
+
+    def write_record(self, host: str, cli: str, cwd: Path | str, **fields: object) -> Path:
+        record: dict[str, object] = {
+            "sessionId": host,
+            "cliSessionId": cli,
+            "cwd": str(cwd),
+            "isArchived": False,
+            **fields,
+        }
+        path = self.records / f"{host}.json"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return path
+
+    def guard(
+        self,
+        cwd: Path,
+        tool_input: dict[str, str] | None = None,
+        tool: str = "Bash",
+        session: str | None = SESSION,
+        settings: object | None = None,
+        **changes: str | None,
+    ) -> subprocess.CompletedProcess[str]:
+        payload: dict[str, object] = {
+            "cwd": str(cwd),
+            "tool_name": tool,
+            "tool_input": tool_input or {"command": "touch new.txt"},
+        }
+        if session is not None:
+            payload["session_id"] = session
+        environment = hermetic_git_env()
+        environment.update(
+            {
+                "HOME": str(self.home),
+                "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
+                "CLAUDE_CODE_HOST_SESSION_ID": HOST,
+            }
+        )
+        environment.pop("KAVACH_REFUSAL_LOG_OFF", None)
+        if settings is not None:
+            path = self.outside / "kavach.json"
+            path.write_text(json.dumps(settings), encoding="utf-8")
+            environment["KAVACH_CONFIG"] = str(path)
+        for name, value in changes.items():
+            if value is None:
+                environment.pop(name, None)
+            else:
+                environment[name] = value
+        return subprocess.run(
+            [sys.executable, str(ADAPTER_PATH)],
+            input=json.dumps(payload),
+            cwd=outside(self),
+            capture_output=True,
+            text=True,
+            check=False,
+            env=environment,
+        )
+
+    def assert_warns(self, result: subprocess.CompletedProcess[str]) -> str:
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answer = json.loads(result.stdout)
+        context = answer["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(answer["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+        self.assertIn("kavach warning, rule other-sessions-worktree (refuses after its trial)", context)
+        return context
+
+    def assert_silent(self, result: subprocess.CompletedProcess[str]) -> None:
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    REFUSE = {"rules": {"other-sessions-worktree": "refuse"}}
+
+    def test_a_write_in_another_live_sessions_worktree_warns(self) -> None:
+        context = self.assert_warns(self.guard(self.theirs))
+        self.assertIn(
+            "the shell is in worktree their-task, which another live session works in; "
+            "this session's is mine-task.",
+            context,
+        )
+        self.assertIn(f"Run `cd {self.mine}` alone to return", context)
+        self.assertTrue(context.endswith("This call still runs while the rule is on trial."))
+        for tool, values in (
+            ("Write", {"file_path": str(self.theirs / "a.txt"), "content": "x"}),
+            ("Edit", {"file_path": str(self.theirs / "tracked.txt"), "old_string": "a", "new_string": "b"}),
+            ("NotebookEdit", {"notebook_path": str(self.theirs / "n.ipynb"), "new_source": "x"}),
+        ):
+            with self.subTest(tool=tool):
+                self.assert_warns(self.guard(self.theirs, values, tool))
+
+    def test_the_warning_is_a_log_row_naming_the_rule(self) -> None:
+        self.assert_warns(self.guard(self.theirs))
+        rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["rule"], rows[0]["mode"], rows[0]["guard"]), ("other-sessions-worktree", "warn", "worktree"))
+        self.assertTrue(rows[0]["reason"].startswith("WARNING: the shell is in worktree their-task"))
+
+    def test_refuse_blocks_it(self) -> None:
+        result = self.guard(self.theirs, settings=self.REFUSE)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("BLOCKED: the shell is in worktree their-task", result.stderr)
+        self.assertIn("(kavach rule other-sessions-worktree)", result.stderr)
+        self.assertEqual(result.stdout, "")
+        row = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual((row["rule"], row["mode"]), ("other-sessions-worktree", "refuse"))
+
+    def test_reviewed_and_trusted_commands_are_judged_too(self) -> None:
+        for folder in (self.mine, self.theirs):
+            (folder / "scripts").mkdir()
+            (folder / WORKTREE_SCRIPT).write_text("", encoding="utf-8")
+        settings = {"worktree": {**WORKTREE_SETTINGS["worktree"], **REVIEWED_SETTINGS["worktree"]}}
+        for command in ("niyam pr-signals 12", f"python3 {WORKTREE_SCRIPT} status"):
+            with self.subTest(command=command):
+                values = {"command": command}
+                # Each returns early, and warns as it does.
+                self.assert_warns(self.guard(self.theirs, values, settings=settings))
+                refused = self.guard(self.theirs, values, settings={**settings, **self.REFUSE})
+                self.assertEqual(refused.returncode, 2, refused.stderr)
+                self.assertIn("(kavach rule other-sessions-worktree)", refused.stderr)
+                self.assert_silent(self.guard(self.mine, values, settings={**settings, **self.REFUSE}))
+
+    def test_an_error_in_the_check_allows_on_trial_and_refuses_once_it_refuses(self) -> None:
+        data = {"session_id": SESSION, "cwd": str(self.theirs), "tool_name": "Bash", "tool_input": {}}
+        failing = mock.patch.object(ADAPTER, "other_sessions_worktree", side_effect=RuntimeError("boom"))
+        with failing, mock.patch.object(ADAPTER.refusal_log, "record") as record:
+            self.assertIsNone(ADAPTER.judge_other_sessions_worktree(data, self.theirs, ADAPTER.config.parse({}), {}))
+        reason = record.call_args.args[2]
+        self.assertIn("the other-sessions-worktree check failed (RuntimeError)", reason)
+        self.assertEqual(record.call_args.kwargs, {"rule": "other-sessions-worktree", "mode": "warn"})
+        with failing, self.assertRaises(RuntimeError):
+            ADAPTER.judge_other_sessions_worktree(data, self.theirs, ADAPTER.config.parse(self.REFUSE), {})
+
+    def test_a_refusesfrom_day_is_shown(self) -> None:
+        settings = {"rules": {"other-sessions-worktree": {"mode": "warn", "refusesFrom": "2026-12-01"}}}
+        result = self.guard(self.theirs, settings=settings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("(refuses from 2026-12-01)", result.stdout)
+
+    def test_its_own_worktree_sorting_after_the_shells_still_fires(self) -> None:
+        # Only the same worktree passes, not one that sorts after it.
+        later = self.main / ".claude" / "worktrees" / "zz-mine"
+        git(self.main, "worktree", "add", "-qb", later.name, str(later))
+        self.write_record(HOST, SESSION, later)
+        self.assertIn("this session's is zz-mine.", self.assert_warns(self.guard(self.theirs)))
+        self.assert_silent(self.guard(later, settings=self.REFUSE))
+
+    def test_several_owners_are_counted(self) -> None:
+        self.write_record(STRANGER, "77777777-7777-4777-8777-777777777777", self.theirs)
+        self.assertIn("which 2 other live sessions work in", self.assert_warns(self.guard(self.theirs)))
+
+    def test_everything_else_is_judged_as_before(self) -> None:
+        # Each case runs under refuse: silence there is the proof.
+        touch = {"command": "touch new.txt"}
+        cases: list[tuple[str, Path, dict[str, str], str | None, dict[str, str | None]]] = [
+            ("this session's own worktree", self.mine, touch, SESSION, {}),
+            ("a worktree the session made itself", self.made, touch, SESSION, {}),
+            ("a subagent's isolated worktree", self.agent, touch, SESSION, {}),
+            ("no host session", self.theirs, touch, SESSION, {"CLAUDE_CODE_HOST_SESSION_ID": None}),
+            ("a malformed host session", self.theirs, touch, SESSION, {"CLAUDE_CODE_HOST_SESSION_ID": "local_../x"}),
+            ("no session id in the payload", self.theirs, touch, None, {}),
+            ("a record of another CLI session", self.theirs, touch, OTHER_SESSION, {}),
+            ("a read", self.theirs, {"command": "cat tracked.txt"}, SESSION, {}),
+        ]
+        for name, cwd, values, session, changes in cases:
+            with self.subTest(name):
+                self.assert_silent(self.guard(cwd, values, session=session, settings=self.REFUSE, **changes))
+        # And none of them logs a row, a scan-failed one included.
+        self.assertFalse(self.log.exists())
+
+    def test_a_shared_worktree_passes(self) -> None:
+        # A side session started in its starter's worktree records it as its own.
+        self.write_record(HOST, SESSION, self.theirs)
+        self.assert_silent(self.guard(self.theirs, settings=self.REFUSE))
+
+    def test_a_record_naming_no_worktree_keeps_todays_behaviour(self) -> None:
+        for named in (self.mine / "sub", "relative/path", self.outside / "gone"):
+            with self.subTest(named=named):
+                self.write_record(HOST, SESSION, named)
+                self.assert_silent(self.guard(self.theirs, settings=self.REFUSE))
+
+    # A record naming the main checkout: a scheduled task's, which makes its
+    # own worktree later (veda#641).
+
+    def test_a_main_checkout_record_in_a_worktree_it_made_passes(self) -> None:
+        self.write_record(HOST, SESSION, self.main)
+        for cwd in (self.made, self.agent):
+            with self.subTest(cwd=cwd.name):
+                self.assert_silent(self.guard(cwd, settings=self.REFUSE))
+        self.assertFalse(self.log.exists())
+
+    def test_a_main_checkout_record_in_a_live_peers_worktree_warns(self) -> None:
+        self.write_record(HOST, SESSION, self.main)
+        context = self.assert_warns(self.guard(self.theirs))
+        self.assertIn(
+            "the shell is in worktree their-task, which another live session works in; "
+            f"this session started in the main checkout {self.main}, so its own worktree is one it made. "
+            "A write here changes that session's files and branch. "
+            "Run `cd <the worktree this session made>` alone to return, then retry "
+            f"(the shell is in {self.theirs}).",
+            context,
+        )
+        # No `cd` to the main checkout, where writes are refused.
+        self.assertNotIn(f"cd {self.main}", context)
+        self.assertTrue(context.endswith("This call still runs while the rule is on trial."))
+        row = self.rows()[-1]
+        self.assertEqual((row["rule"], row["mode"]), ("other-sessions-worktree", "warn"))
+
+    def test_a_main_checkout_record_in_a_live_peers_worktree_refuses(self) -> None:
+        self.write_record(HOST, SESSION, self.main)
+        for tool, values in (
+            ("Bash", {"command": "touch new.txt"}),
+            ("Write", {"file_path": str(self.theirs / "a.txt"), "content": "x"}),
+        ):
+            with self.subTest(tool=tool):
+                result = self.guard(self.theirs, values, tool, settings=self.REFUSE)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("BLOCKED: the shell is in worktree their-task", result.stderr)
+                self.assertIn("this session started in the main checkout", result.stderr)
+                self.assertIn("(kavach rule other-sessions-worktree)", result.stderr)
+                self.assertEqual(self.rows()[-1]["mode"], "refuse")
+        # Two owners are counted as for a worktree session.
+        self.write_record(STRANGER, "77777777-7777-4777-8777-777777777777", self.theirs)
+        self.assertIn("which 2 other live sessions work in", self.assert_warns(self.guard(self.theirs)))
+
+    def test_a_main_checkout_record_still_reads_and_leaves_a_peers_worktree(self) -> None:
+        self.write_record(HOST, SESSION, self.main)
+        for command in ("cat tracked.txt", f"cd {self.made}", f"cd {self.main}"):
+            with self.subTest(command=command):
+                self.assert_silent(self.guard(self.theirs, {"command": command}, settings=self.REFUSE))
+        self.assertFalse(self.log.exists())
+
+    def test_a_main_checkout_records_failed_scan_allows(self) -> None:
+        self.write_record(HOST, SESSION, self.main)
+        moved = self.outside / "records"
+        shutil.move(str(self.records.parent.parent), str(moved))
+        self.records.parent.parent.symlink_to(moved)
+        self.assert_silent(self.guard(self.theirs, settings=self.REFUSE))
+        row = self.rows()[-1]
+        self.assertEqual((row["rule"], row["mode"]), ("other-sessions-worktree", "scan-failed"))
+        self.assertTrue(row["reason"].endswith("so it found no owner; this rule let the call through."))
+
+    def test_session_main_checkout(self) -> None:
+        environ = {"CLAUDE_CODE_HOST_SESSION_ID": HOST}
+        own = ADAPTER.config.parse({"worktree": {"ownCheckout": OWN_CHECKOUT}}).own_checkout
+        link = self.outside / "main-link"
+        link.symlink_to(self.main)
+        (self.main / "sub").mkdir()
+        found = MODULE.session_main_checkout
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            self.write_record(HOST, SESSION, self.main)
+            self.assertEqual(found(SESSION, None, environ), self.main)
+            # The plain clone `ownCheckout` names is ownable, so no main checkout here.
+            owned = {**environ, "AGENT_REMOTE": "true", "CLAUDE_PROJECT_DIR": str(self.main)}
+            self.assertIsNone(found(SESSION, own, owned))
+            # Outside that environment, or for another project, it is one again.
+            self.assertEqual(found(SESSION, own, {**environ, "CLAUDE_PROJECT_DIR": str(self.main)}), self.main)
+            self.assertEqual(found(SESSION, own, {**owned, "CLAUDE_PROJECT_DIR": str(self.outside)}), self.main)
+            # A record that does not match names nothing.
+            self.assertIsNone(found(OTHER_SESSION, None, environ))
+            self.assertIsNone(found("x", None, environ))
+            self.assertIsNone(found(SESSION, None, {}))
+            self.assertIsNone(found(SESSION, None, {"CLAUDE_CODE_HOST_SESSION_ID": STARTER}))
+            # A malformed session id is refused even where the record carries it.
+            self.write_record(HOST, "x", self.main)
+            self.assertIsNone(found("x", None, environ))
+            # So is a records folder reached through a symlink.
+            app = self.home / "Library" / "Application Support" / "Claude"
+            self.write_record(HOST, SESSION, self.main)
+            with mock.patch.object(MODULE, "claude_app_root", return_value=self.outside / "app-link"):
+                (self.outside / "app-link").symlink_to(app)
+                self.assertIsNone(found(SESSION, None, environ))
+            # Nor does a folder that is not a main checkout's root.
+            for named in (self.mine, self.main / "sub", link, "relative/path", self.outside, self.outside / "gone"):
+                with self.subTest(named=named):
+                    self.write_record(HOST, SESSION, named)
+                    self.assertIsNone(found(SESSION, None, environ))
+            # A path that is no string names nothing either.
+            self.write_record(HOST, SESSION, self.main, worktreePath=3)
+            self.assertIsNone(found(SESSION, None, environ))
+            # A relative path names nothing, even one that is a main checkout
+            # from the hook's own folder.
+            self.write_record(HOST, SESSION, self.main.name)
+            here = os.getcwd()
+            os.chdir(self.main.parent)
+            self.addCleanup(os.chdir, here)
+            self.assertIsNone(found(SESSION, None, environ))
+            self.assertIsNone(MODULE.session_worktree(SESSION, None, environ))
+            os.chdir(here)
+            # `worktreePath` comes before `cwd`, as for a worktree.
+            self.write_record(HOST, SESSION, self.mine, worktreePath=str(self.main))
+            self.assertEqual(found(SESSION, None, environ), self.main)
+            self.assertIsNone(MODULE.session_worktree(SESSION, None, environ))
+            # And it never raises.
+            with mock.patch.object(MODULE, "checkout_state", side_effect=RuntimeError("boom")):
+                self.assertIsNone(found(SESSION, None, environ))
+        # A record naming a worktree keeps `session_worktree`'s answer.
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            self.write_record(HOST, SESSION, self.mine)
+            self.assertEqual(MODULE.session_worktree(SESSION, None, environ), self.mine)
+            self.assertIsNone(found(SESSION, None, environ))
+            # And `session_worktree` never raises either.
+            with mock.patch.object(MODULE, "ownable_checkout", side_effect=RuntimeError("boom")):
+                self.assertIsNone(MODULE.session_worktree(SESSION, None, environ))
+
+    def test_the_main_checkout_is_asked_only_without_a_worktree(self) -> None:
+        # A worktree session pays nothing new.
+        asked = mock.patch.object(ADAPTER.boundary, "session_main_checkout", side_effect=AssertionError("asked"))
+        mine = mock.patch.object(ADAPTER.boundary, "session_worktree", return_value=self.mine)
+        none = mock.patch.object(ADAPTER.boundary, "worktree_owners", return_value=ADAPTER.boundary.OwnerScan(()))
+        with asked, mine, none:
+            finding = ADAPTER.other_sessions_worktree(SESSION, self.theirs, ADAPTER.config.parse({}), {})
+        self.assertEqual(finding, ADAPTER.OtherSessionsFinding(None))
+        # Without either record, no scan runs.
+        scanned = mock.patch.object(ADAPTER.boundary, "worktree_owners", side_effect=AssertionError("scanned"))
+        no_worktree = mock.patch.object(ADAPTER.boundary, "session_worktree", return_value=None)
+        no_main = mock.patch.object(ADAPTER.boundary, "session_main_checkout", return_value=None)
+        with scanned, no_worktree, no_main:
+            finding = ADAPTER.other_sessions_worktree(SESSION, self.theirs, ADAPTER.config.parse({}), {})
+        self.assertEqual(finding, ADAPTER.OtherSessionsFinding(None))
+
+    def test_owners_that_do_not_count(self) -> None:
+        cases: list[tuple[str, Callable[[], None]]] = [
+            ("archived", lambda: self.write_record(STARTER, OTHER_SESSION, self.theirs, isArchived=True)),
+            ("unreadable", lambda: (self.records / f"{STARTER}.json").write_text("{not json", encoding="utf-8")),
+            ("not an object", lambda: (self.records / f"{STARTER}.json").write_text(f'["{self.theirs}"]', encoding="utf-8")),
+            ("a relative cwd", lambda: self.write_record(STARTER, OTHER_SESSION, ".claude/worktrees/their-task")),
+            ("a malformed session id", lambda: self.write_record(STARTER, OTHER_SESSION, self.theirs, sessionId="x/their-task")),
+            ("a subfolder as cwd", lambda: self.write_record(STARTER, OTHER_SESSION, self.theirs / "their-task")),
+        ]
+        for name, change in cases:
+            with self.subTest(name):
+                change()
+                self.assert_silent(self.guard(self.theirs, settings=self.REFUSE))
+        # A record that is a symlink to a real owner's names nobody either.
+        real = self.outside / "owner.json"
+        real.write_text(json.dumps({"sessionId": STARTER, "cliSessionId": OTHER_SESSION, "cwd": str(self.theirs)}), encoding="utf-8")
+        (self.records / f"{STARTER}.json").unlink()
+        (self.records / f"{STARTER}.json").symlink_to(real)
+        self.assert_silent(self.guard(self.theirs, settings=self.REFUSE))
+        # And the plain record fires again.
+        (self.records / f"{STARTER}.json").unlink()
+        self.write_record(STARTER, OTHER_SESSION, self.theirs)
+        self.assertEqual(self.guard(self.theirs, settings=self.REFUSE).returncode, 2)
+
+    def test_a_cwd_past_the_head_still_counts(self) -> None:
+        # The head is read first; a record whose `cwd` lies past it is read whole.
+        record = {"padding": "x" * (2 * MODULE.RECORD_HEAD), "sessionId": STARTER, "cwd": str(self.theirs), "isArchived": False}
+        (self.records / f"{STARTER}.json").write_text(json.dumps(record), encoding="utf-8")
+        self.assert_warns(self.guard(self.theirs))
+        # And one whose head names another folder is skipped unread.
+        record = {"sessionId": STARTER, "cwd": str(self.made), "note": str(self.theirs), "isArchived": False}
+        (self.records / f"{STARTER}.json").write_text(json.dumps(record), encoding="utf-8")
+        self.assert_silent(self.guard(self.theirs))
+
+    def test_a_nested_cwd_in_the_head_is_no_skip(self) -> None:
+        record = {"folderPlace": {"cwd": str(self.made)}, "sessionId": STARTER, "cwd": str(self.theirs), "isArchived": False}
+        (self.records / f"{STARTER}.json").write_text(json.dumps(record), encoding="utf-8")
+        self.assert_warns(self.guard(self.theirs))
+
+    def test_a_non_ascii_worktree_name_is_found(self) -> None:
+        named = self.main / ".claude" / "worktrees" / "über-task"
+        git(self.main, "worktree", "add", "-qb", "uber-task", str(named))
+        # The app writes JSON as JavaScript does, non-ASCII unescaped, and
+        # pads the record so the cwd lies past the head.
+        record = {"padding": "x" * (2 * MODULE.RECORD_HEAD), "sessionId": STARTER, "cwd": str(named), "isArchived": False}
+        (self.records / f"{STARTER}.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        self.assertIn("worktree über-task, which", self.assert_warns(self.guard(named)))
+
+    def test_top_level_string(self) -> None:
+        for text, found in (
+            ('{"a": 1, "cwd": "/x/y", "b": 2}', "/x/y"),
+            ('  {"cwd" : "/x\\"q"}', '/x\\"q'),
+            ('{"o": {"cwd": "/nested"}, "cwd": "/top"}', "/top"),
+            ('{"l": ["cwd", {"cwd": "/n"}], "cwd": "/top"}', "/top"),
+            ('{"note": "\\"cwd\\": \\"/fake\\"", "cwd": "/top"}', "/top"),
+            ('{"o": {"cwd": "/nested"}}', None),
+            ('{"cwd": 3}', None),
+            ('{"cwd": "/cut', None),
+            ('{"a": "x", "c', None),
+            ('["cwd", "/x"]', None),
+            ("", None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(MODULE.top_level_string(text, "cwd"), found)
+
+    def test_this_sessions_own_record_is_no_owner(self) -> None:
+        # Only another record makes a worktree another session's.
+        (self.records / f"{STARTER}.json").unlink()
+        self.write_record(HOST, SESSION, self.mine)
+        self.assert_silent(self.guard(self.theirs, settings=self.REFUSE))
+
+    def test_worktree_owners_never_raises(self) -> None:
+        scan = MODULE.OwnerScan
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            self.assertEqual(MODULE.worktree_owners(self.theirs, HOST), scan((STARTER,)))
+            self.assertEqual(MODULE.worktree_owners(self.mine, HOST), scan(()))
+            self.assertEqual(MODULE.worktree_owners(self.mine, STARTER), scan((HOST,)))
+            # A failed scan is told apart from "no owner" (veda#588).
+            with mock.patch.object(MODULE.Path, "glob", side_effect=RuntimeError("boom")):
+                self.assertEqual(MODULE.worktree_owners(self.theirs, HOST), scan(None, failure="RuntimeError"))
+        with mock.patch.dict(os.environ, {"HOME": str(self.outside)}):
+            self.assertEqual(
+                MODULE.worktree_owners(self.theirs, HOST), scan(None, failure="the app's records folder is missing")
+            )
+
+    def write_cut_record(self) -> None:
+        # A record the app is part way through writing: it names the worktree
+        # but does not parse.
+        cut = f'{{"sessionId": "{STRANGER}", "cwd": "{self.theirs}", "isArch'
+        (self.records / f"{STRANGER}.json").write_text(cut, encoding="utf-8")
+
+    def test_records_it_cannot_read_are_counted(self) -> None:
+        self.write_cut_record()
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            self.assertEqual(MODULE.worktree_owners(self.theirs, HOST), MODULE.OwnerScan((STARTER,), 1))
+            # One that cannot name the worktree is never parsed, so it is not counted.
+            (self.records / f"{STRANGER}.json").write_text("{not json", encoding="utf-8")
+            self.assertEqual(MODULE.worktree_owners(self.theirs, HOST), MODULE.OwnerScan((STARTER,)))
+            self.write_cut_record()
+            # A record over the limit that could name the worktree is counted,
+            # and names nobody; one whose head names another folder (this
+            # session's own, naming mine-task) is not counted.
+            with mock.patch.object(MODULE, "RECORD_LIMIT", 10):
+                self.assertEqual(MODULE.worktree_owners(self.theirs, HOST), MODULE.OwnerScan((), 2))
+            # A cwd that cannot be resolved skips that record, not the whole scan.
+            looped = f"{self.made}/../their-task"
+            self.write_record(STRANGER, "77777777-7777-4777-8777-777777777777", looped)
+            real = MODULE.Path.resolve
+
+            def resolve(path: Path, *args: object, **kwargs: object) -> Path:
+                if str(path) == looped:
+                    raise RuntimeError("symlink loop")
+                return real(path, *args, **kwargs)
+
+            with mock.patch.object(MODULE.Path, "resolve", resolve):
+                # In the head: its check skips the record.
+                self.assertEqual(MODULE.worktree_owners(self.theirs, HOST), MODULE.OwnerScan((STARTER,), 1))
+                # Past the head: the owner check after the parse skips it.
+                record = {"padding": "x" * (2 * MODULE.RECORD_HEAD), "sessionId": STRANGER, "cwd": looped, "isArchived": False}
+                (self.records / f"{STRANGER}.json").write_text(json.dumps(record), encoding="utf-8")
+                self.assertEqual(MODULE.worktree_owners(self.theirs, HOST), MODULE.OwnerScan((STARTER,), 1))
+        # A symlinked record is refused on purpose, not counted.
+        (self.records / f"{STRANGER}.json").unlink()
+        (self.records / f"{STRANGER}.json").symlink_to(self.records / f"{STARTER}.json")
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            self.assertEqual(MODULE.worktree_owners(self.theirs, HOST), MODULE.OwnerScan((STARTER,)))
+
+    EARLY = "local_11111111-1111-4111-8111-111111111111"
+
+    def test_each_record_check_skips_only_its_record(self) -> None:
+        # Each record sorts before the live owner's, so a check that stopped
+        # the scan instead of skipping one record would lose that owner.
+        early = self.records / "local_1111.json"
+        pad = "x" * (2 * MODULE.RECORD_HEAD)
+        theirs, live = str(self.theirs), MODULE.OwnerScan((STARTER,))
+        cases: list[tuple[str, object, object]] = [
+            ("not an object", [theirs], live),
+            ("a malformed session id", {"sessionId": "x", "cwd": theirs}, live),
+            ("archived", {"sessionId": self.EARLY, "cwd": theirs, "isArchived": True}, live),
+            ("a relative cwd past the head", {"padding": pad, "sessionId": self.EARLY, "cwd": "relative/their-task"}, live),
+            ("a cwd that is no string", {"padding": pad, "sessionId": self.EARLY, "cwd": 3, "note": "their-task"}, live),
+            ("another worktree past the head", {"padding": pad, "sessionId": self.EARLY, "cwd": str(self.made), "note": "their-task"}, live),
+            ("a later name past the head", {"padding": pad, "sessionId": self.EARLY, "cwd": str(self.theirs.parent / "zz-later"), "note": "their-task"}, live),
+            # Only `isArchived` true archives a record: 1 or none does not.
+            ("isArchived 1", {"sessionId": self.EARLY, "cwd": theirs, "isArchived": 1}, MODULE.OwnerScan((self.EARLY, STARTER))),
+            ("no isArchived", {"sessionId": self.EARLY, "cwd": theirs}, MODULE.OwnerScan((self.EARLY, STARTER))),
+        ]
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            for name, record, found in cases:
+                with self.subTest(name):
+                    early.write_text(json.dumps(record), encoding="utf-8")
+                    self.assertEqual(MODULE.worktree_owners(self.theirs, HOST), found)
+            early.unlink()
+            # A record exactly at the limit is read.
+            size = (self.records / f"{STARTER}.json").stat().st_size
+            with mock.patch.object(MODULE, "RECORD_LIMIT", size):
+                self.assertEqual(MODULE.worktree_owners(self.theirs, HOST), live)
+
+    def test_the_scan_is_said_in_the_finding(self) -> None:
+        own = mock.patch.object(ADAPTER.boundary, "session_worktree", return_value=self.mine)
+        for scan, said in (
+            (ADAPTER.boundary.OwnerScan(()), None),
+            (ADAPTER.boundary.OwnerScan((), 1), "could not read 1 session record, which names no owner"),
+            (ADAPTER.boundary.OwnerScan((), 2), "could not read 2 session records, which name no owner"),
+            (ADAPTER.boundary.OwnerScan(None, failure="OSError"), "failed (OSError), so it found no owner"),
+        ):
+            with self.subTest(said=said), own, mock.patch.object(ADAPTER.boundary, "worktree_owners", return_value=scan):
+                self.assertEqual(
+                    ADAPTER.other_sessions_worktree(SESSION, self.theirs, ADAPTER.config.parse({}), {}),
+                    ADAPTER.OtherSessionsFinding(None, said),
+                )
+
+    def test_the_scan_row_says_what_this_rule_decided(self) -> None:
+        data = {"session_id": SESSION, "cwd": str(self.theirs), "tool_name": "Bash", "tool_input": {}}
+        cases = (
+            ("warn", "fires", "let the call through", {}),
+            ("refuse", "fires", "refused the call", self.REFUSE),
+            ("refuse", None, "let the call through", self.REFUSE),
+        )
+        for mode, message, outcome, settings in cases:
+            for scan in ("skipped x", None):
+                found = ADAPTER.OtherSessionsFinding(message, scan)
+                with self.subTest(mode=mode, message=message, scan=scan):
+                    with mock.patch.object(ADAPTER, "other_sessions_worktree", return_value=found), mock.patch.object(
+                        ADAPTER.refusal_log, "record"
+                    ) as record, contextlib.redirect_stderr(io.StringIO()):
+                        try:
+                            ADAPTER.judge_other_sessions_worktree(data, self.theirs, ADAPTER.config.parse(settings), {})
+                        except SystemExit as exit:
+                            self.assertEqual((mode, exit.code), ("refuse", 2))
+                    rows = [call for call in record.call_args_list if call.kwargs.get("mode") == "scan-failed"]
+                    if scan is None:
+                        self.assertEqual(rows, [])
+                    else:
+                        self.assertEqual(len(rows), 1)
+                        self.assertEqual(
+                            rows[0].args[2], f"WARNING: the other-sessions-worktree record scan skipped x; this rule {outcome}."
+                        )
+
+    def rows(self) -> list[dict[str, str]]:
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def test_a_failed_scan_allows_and_logs_in_either_mode(self) -> None:
+        # A symlinked records folder: this session's own record still reads
+        # through it, but the owners' scan refuses it and fails (veda#588).
+        moved = self.outside / "records"
+        shutil.move(str(self.records.parent.parent), str(moved))
+        self.records.parent.parent.symlink_to(moved)
+        for settings in (None, self.REFUSE):
+            with self.subTest(settings=settings):
+                self.assert_silent(self.guard(self.theirs, settings=settings))
+                row = self.rows()[-1]
+                self.assertEqual((row["rule"], row["mode"], row["guard"]), ("other-sessions-worktree", "scan-failed", "worktree"))
+                self.assertEqual(
+                    row["reason"],
+                    "WARNING: the other-sessions-worktree record scan failed (the app's records folder is a symlink), "
+                    "so it found no owner; this rule let the call through.",
+                )
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_a_record_it_cannot_read_is_logged_and_the_rest_still_judge(self) -> None:
+        self.write_cut_record()
+        self.assert_warns(self.guard(self.theirs))
+        scan, fire = self.rows()
+        self.assertEqual((scan["mode"], fire["mode"]), ("scan-failed", "warn"))
+        self.assertEqual(
+            scan["reason"],
+            "WARNING: the other-sessions-worktree record scan could not read 1 session record, which names no owner; "
+            "this rule let the call through.",
+        )
+        refused = self.guard(self.theirs, settings=self.REFUSE)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertTrue(self.rows()[2]["reason"].endswith("which names no owner; this rule refused the call."))
+        self.assertEqual(self.rows()[3]["mode"], "refuse")
+        # With no live owner left, the unreadable record alone allows the call.
+        (self.records / f"{STARTER}.json").unlink()
+        self.assert_silent(self.guard(self.theirs, settings=self.REFUSE))
+        self.assertTrue(self.rows()[-1]["reason"].endswith("this rule let the call through."))
+
+    def test_a_failed_scan_is_no_error_of_the_check(self) -> None:
+        data = {"session_id": SESSION, "cwd": str(self.theirs), "tool_name": "Bash", "tool_input": {}}
+        failed = mock.patch.object(ADAPTER.boundary, "worktree_owners", return_value=ADAPTER.boundary.OwnerScan(None, failure="OSError"))
+        mine = mock.patch.object(ADAPTER.boundary, "session_worktree", return_value=self.mine)
+        with failed, mine, mock.patch.object(ADAPTER.refusal_log, "record") as record:
+            self.assertIsNone(ADAPTER.judge_other_sessions_worktree(data, self.theirs, ADAPTER.config.parse(self.REFUSE), {}))
+        self.assertEqual(record.call_args.kwargs, {"rule": "other-sessions-worktree", "mode": "scan-failed"})
+        self.assertIn("record scan failed (OSError), so it found no owner; this rule let the call through.", record.call_args.args[2])
+
+
 class ClaudeHarnessStateTest(GuardFixture):
     """The read-namespace that lets a report read a worktree run's transcripts.
 
@@ -2465,6 +3374,7 @@ class ClaudeHarnessStateTest(GuardFixture):
             input=json.dumps(
                 {"cwd": str(cwd), "tool_name": tool_name, "tool_input": tool_input}
             ),
+            cwd=outside(self),
             capture_output=True,
             text=True,
             check=False,
@@ -2674,6 +3584,7 @@ class ClaudeHarnessStateTest(GuardFixture):
                     },
                 }
             ),
+            cwd=outside(self),
             capture_output=True,
             text=True,
             check=False,

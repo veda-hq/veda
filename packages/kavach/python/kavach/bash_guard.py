@@ -4,7 +4,7 @@
 # on stdin, so Python keeps its compiled cache instead of recompiling it on
 # every call. Any error it raises also blocks: the entry turns it into exit 2.
 
-import json, os, re, sys
+import itertools, json, os, re, sys
 
 # The consumer's settings (config.py). command_guard.py has already loaded
 # them once and refused on a ConfigError; should this second reading fail
@@ -87,9 +87,9 @@ def ansi_c(body):
             # it as no character rather than fail on it.
             code = int(s[1:], 16)
             return chr(code) if code <= 0x10FFFF else "�"
-        if s[0] == "c":
+        if s.startswith("c"):
             return chr(ord(s[1]) & 0x1F)
-        if s[0].isdigit():
+        if s.isdigit():
             return chr(int(s, 8) & 0xFF)
         return ANSI_C.get(s, "\\" + s)
 
@@ -223,7 +223,7 @@ for word in re.findall(r"(?<!\S)--no-ve[a-z]*", cmd):
 # `git commit -n` is an alias for --no-verify (also catch bundled flags like -an)
 if re.search(r"git\s+commit[^;&|\n]*\s-[a-zA-Z]*n([a-zA-Z]*)?(\s|$)", cmd):
     flags = re.findall(r"\s(-[a-zA-Z]+)(?=\s|$)", re.search(r"git\s+commit[^;&|\n]*", cmd).group(0))
-    if any("n" in f[1:] for f in flags):
+    if any("n" in f for f in flags):
         block(NO_VERIFY_ALIAS)
 
 # Force pushes: EVERY form is blocked, including --force-with-lease.
@@ -246,8 +246,8 @@ import shlex
 
 # `;;`, `;&` and `;;&` end a case arm, and end its command like `;` does.
 CASE_ENDS = {";;", ";&", ";;&"}
-TERMINATORS = {";", "\n"} | CASE_ENDS
-SEPARATORS = {"&&", "||", "|", "|&", "&", "(", ")"} | TERMINATORS
+TERMINATORS = {";", "\n", *CASE_ENDS}
+SEPARATORS = {"&&", "||", "|", "|&", "&", "(", ")", *TERMINATORS}
 PUNCTUATION = "();<>|&\n"
 # shlex groups a run of operator characters into one token (`)&&`, `;\n`);
 # split it into the operators bash reads, longest first.
@@ -263,8 +263,8 @@ GIT_GLOBAL_VALUE_OPTS = {
 
 # Operator characters inside quotes travel as private-use placeholders through
 # shlex and are restored afterwards, so only UNQUOTED ones become operators.
-HIDE_OPS = str.maketrans({c: chr(0xE000 + n) for n, c in enumerate(";&|<>()")})
-SHOW_OPS = str.maketrans({chr(0xE000 + n): c for n, c in enumerate(";&|<>()")})
+HIDE_OPS = str.maketrans(";&|<>()", "")
+SHOW_OPS = str.maketrans("", ";&|<>()")
 
 
 def strip_comments(text):
@@ -306,8 +306,8 @@ def strip_comments(text):
         elif ch in "'\"":
             quote = ch
         elif ch == "#" and (i == 0 or text[i - 1] in " \t\n;&|()"):
-            while i < len(text) and text[i] != "\n":
-                i += 1
+            # To the newline, which stays.
+            i = re.compile(r"[^\n]*").match(text, i).end()
             continue
         elif ch.isdigit() and (i == 0 or text[i - 1] in " \t\n;&|()"):
             j = i
@@ -317,7 +317,7 @@ def strip_comments(text):
                 i = j
                 continue
         out.append(ch)
-        i += 1
+        i += len(ch)  # one character, a placeholder for one if hidden
     return "".join(out)
 
 
@@ -338,7 +338,7 @@ def tokenize(text):
         for tok in lex:
             if set(tok) <= set(PUNCTUATION):
                 tokens += OPERATOR.findall(tok)
-            elif tok.translate(SHOW_OPS) == tok or not set(tok.translate(SHOW_OPS)) <= set(PUNCTUATION):
+            elif not set(tok.translate(SHOW_OPS)) <= set(PUNCTUATION):
                 tokens.append(tok.translate(SHOW_OPS))
             else:
                 # A word made only of quoted operator characters (`'>'`, `';'`)
@@ -357,7 +357,7 @@ DANGEROUS_LONG = ("--force", "--force-with-lease", "--mirror")
 
 
 def is_dangerous_long(arg):
-    base = arg.split("=", 1)[0]
+    base = arg.partition("=")[0]
     if not base.startswith("--") or len(base) < 3:
         return None
     for full in DANGEROUS_LONG:
@@ -473,12 +473,12 @@ GitCall = namedtuple("GitCall", "sub args cwd git_dir work_tree env overrides po
 # Variables that move git to another repository or index without any flag.
 GIT_REPO_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}
 # Tracked through exports too: CDPATH decides where a relative `cd` lands.
-TRACKED_ENV = GIT_REPO_ENV | {"CDPATH"}
+TRACKED_ENV = {*GIT_REPO_ENV, "CDPATH"}
 ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z_0-9]*)=(.*)$", re.S)
 # Words after which the next token is again a command name. `builtin cd` and
 # `command cd` are still the shell's own cd.
-COMMAND_LEADERS = SEPARATORS | {
-    "if", "then", "else", "elif", "do", "while", "until", "{", "!", "time",
+COMMAND_LEADERS = {
+    *SEPARATORS, "if", "then", "else", "elif", "do", "while", "until", "{", "!", "time",
     "builtin", "command",
 }
 CD_OPTS = {"-L", "-P", "-e", "-@"}
@@ -534,10 +534,10 @@ class Branches:
 def command_head(tokens, i):
     """Index just before the command at `i`, skipping `CDPATH= cd`-style
     assignments and `builtin`/`command` wrappers."""
-    k = i - 1
-    while k >= 0 and (tokens[k] in ("builtin", "command") or ENV_ASSIGN.match(tokens[k])):
-        k -= 1
-    return k
+    for k in reversed(range(i)):
+        if tokens[k] not in ("builtin", "command") and not ENV_ASSIGN.match(tokens[k]):
+            return k
+    return -1
 
 
 def at_command_start(tokens, i):
@@ -547,28 +547,25 @@ def at_command_start(tokens, i):
 
 def assignment_only(tokens, i):
     """True for `NAME=value` with no command after it: a shell assignment."""
-    j = i
-    while j < len(tokens) and ENV_ASSIGN.match(tokens[j]):
-        j += 1
-    return j > i and (j == len(tokens) or tokens[j] in SEPARATORS)
+    j = next(
+        (j for j in range(i, len(tokens)) if not ENV_ASSIGN.match(tokens[j])), len(tokens)
+    )
+    return bool(tokens[i:j]) and all(word in SEPARATORS for word in tokens[j:j + 1])
 
 
 # Commands that print or search their arguments: a `git` among them is a word,
 # not a command (`echo git commit`). Anything else that takes `git` as an
 # argument (env, nohup, xargs, sudo…) may run it, so it is still checked.
 INERT_COMMANDS = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "man", "type", "which"}
-WORD_STARTS = (COMMAND_LEADERS | {"if", "while", "until"}) - {"builtin", "command", "time", "!"}
+WORD_STARTS = {word for word in COMMAND_LEADERS if word not in ("builtin", "command", "time", "!")}
 
 
 def is_argument(tokens, i):
     """True if tokens[i] is an argument of an INERT_COMMANDS command."""
-    k = i - 1
-    while k >= 0 and tokens[k] not in WORD_STARTS:
-        k -= 1
-    k += 1
-    while k < i and ENV_ASSIGN.match(tokens[k]):
-        k += 1
-    return k < i and tokens[k] in INERT_COMMANDS
+    start = next((k + 1 for k in reversed(range(i)) if tokens[k] in WORD_STARTS), 0)
+    # The command's words before tokens[i], past its own assignments.
+    words = list(itertools.dropwhile(ENV_ASSIGN.match, tokens[start:i]))
+    return bool(words) and words[0] in INERT_COMMANDS
 
 
 PIPES = {"|", "|&"}
@@ -581,22 +578,22 @@ def in_pipeline(tokens, i, j):
     k = command_head(tokens, i)
     if k >= 0 and tokens[k] in PIPES:
         return True
-    while j < len(tokens) and tokens[j] not in SEPARATORS:
-        j += 1
-    return j < len(tokens) and tokens[j] in PIPES
+    # The separator ending the command, if any.
+    after = next((tok for tok in tokens[j:] if tok in SEPARATORS), None)
+    return after in PIPES
 
 
-LIST_ENDS = TERMINATORS | {"&", "(", ")"}
+LIST_ENDS = {*TERMINATORS, "&", "(", ")"}
 
 
 def runs_conditionally(tokens, i):
     """True if the command at tokens[i] follows `&&` or `||` in its list, so
     the shell may skip it (`false && cd x`)."""
-    k = command_head(tokens, i)
-    while k >= 0 and tokens[k] not in LIST_ENDS:
+    for k in range(command_head(tokens, i), -1, -1):
+        if tokens[k] in LIST_ENDS:
+            return False
         if tokens[k] in ("&&", "||"):
             return True
-        k -= 1
     return False
 
 
@@ -604,30 +601,28 @@ def list_end(tokens, j):
     """Index of the `;`/newline/`)` ending the list containing tokens[j], or
     None when nothing follows it."""
     depth = 0
-    while j < len(tokens):
+    for j in range(j, len(tokens)):
         if tokens[j] == "(":
             depth += 1
         elif tokens[j] == ")":
-            if depth == 0:
+            if not depth:
                 return j
             depth -= 1
-        elif depth == 0 and tokens[j] in TERMINATORS:
+        elif not depth and tokens[j] in TERMINATORS:
             return j
-        j += 1
     return None
 
 
 def first_or(tokens, j, end):
     """Index of the first top-level `||` in tokens[j:end], or None."""
-    depth, end = 0, len(tokens) if end is None else end
-    while j < end:
+    depth = 0
+    for j in range(j, len(tokens) if end is None else end):
         if tokens[j] == "(":
             depth += 1
         elif tokens[j] == ")":
             depth -= 1
-        elif depth == 0 and tokens[j] == "||":
+        elif not depth and tokens[j] == "||":
             return j
-        j += 1
     return None
 
 
@@ -637,19 +632,18 @@ def background_end(tokens, j):
     holds until that `&` and is gone after it.
     """
     depth = 0
-    while j < len(tokens):
+    for j in range(j, len(tokens)):
         tok = tokens[j]
         if tok == "(":
             depth += 1
         elif tok == ")":
-            if depth == 0:
+            if not depth:
                 return None
             depth -= 1
-        elif depth == 0 and tok in TERMINATORS:
+        elif not depth and tok in TERMINATORS:
             return None
-        elif depth == 0 and tok == "&":
+        elif not depth and tok == "&":
             return j
-        j += 1
     return None
 
 
@@ -664,10 +658,12 @@ def command_env(tokens, i, exported):
     an export (the last assignment wins); `env -u GIT_DIR` and `env -i` drop
     exported values, so the guard must not inspect the repo those name.
     """
-    s = i
-    # `GIT_DIR=x command git` still passes x: wrappers do not end the scan.
-    while s > 0 and tokens[s - 1] not in COMMAND_LEADERS - {"builtin", "command", "time"}:
-        s -= 1
+    # The words since the last that starts a command. `GIT_DIR=x command git`
+    # still passes x: wrappers do not end the scan.
+    words = itertools.takewhile(
+        lambda tok: tok not in COMMAND_LEADERS or tok in ("builtin", "command", "time"), reversed(tokens[:i])
+    )
+    s = i - len(list(words))
     env, in_env, k = dict(exported), False, s
     while k < i:
         tok = tokens[k]
@@ -679,11 +675,11 @@ def command_env(tokens, i, exported):
             in_env = True
         elif in_env and tok in ENV_CLEAR_OPTS:
             env = {}
-        elif in_env and tok in ("-u", "--unset") and k + 1 < i:
+        elif in_env and tok in ("-u", "--unset"):
             env.pop(tokens[k + 1], None)
             k += 1
         elif in_env and tok.startswith(("--unset=", "-u")):
-            env.pop(tok.split("=", 1)[1] if tok.startswith("--") else tok[2:], None)
+            env.pop(tok.partition("=")[2] if tok.startswith("--") else tok[2:], None)
         k += 1
     return {name: val for name, val in env.items() if name in GIT_REPO_ENV}
 
@@ -691,12 +687,12 @@ def command_env(tokens, i, exported):
 def cd_path(tokens, i, env):
     """CDPATH for the `cd` at tokens[i]: its own prefix (`CDPATH=x cd y`), else
     the exported or inherited value."""
-    k = i - 1
-    while k >= 0 and (tokens[k] in ("builtin", "command") or ENV_ASSIGN.match(tokens[k])):
-        m = ENV_ASSIGN.match(tokens[k])
+    for tok in reversed(tokens[:i]):
+        m = ENV_ASSIGN.match(tok)
+        if not m and tok not in ("builtin", "command"):
+            break
         if m and m.group(1) == "CDPATH":
             return m.group(2)
-        k -= 1
     return env.get("CDPATH", "")
 
 
@@ -743,12 +739,14 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
     matching real shell behaviour.
     """
     # Start from the variables this shell inherited, like git and cd would.
-    i, cwd = 0, None
+    cwd, skip_to = None, None
     env = {k: os.environ[k] for k in TRACKED_ENV if k in os.environ}
     scope_stack, dir_stack, restore_at, uncertain_at, settle_at = [], [], {}, {}, {}
     control_stack, case_pattern = [], False
-    while i < len(tokens):
-        tok = tokens[i]
+    for i, tok in enumerate(tokens):
+        if skip_to is not None and i < skip_to:
+            # A word the step before took (an operand, a value, a git call).
+            continue
         # The `&` closing a backgrounded list: its cds and exports end here.
         if i in restore_at:
             cwd, env, dir_stack = restore_at.pop(i)
@@ -774,7 +772,6 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                 case_pattern = False
             else:
                 case_pattern = tok != ")"
-                i += 1
                 continue
         if tok in CONTROL_OPENERS and at_command_start(tokens, i):
             control_stack.append(Branches(tok, cwd, env, dir_stack))
@@ -804,21 +801,19 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
         # `( cd other && git push )` must not leak its cd to later commands.
         if tok == "(":
             scope_stack.append((cwd, dict(env), list(dir_stack)))
-            i += 1
             continue
         if tok == ")":
             if scope_stack:
                 cwd, env, dir_stack = scope_stack.pop()
-            i += 1
             continue
         shell_word = tok in ("cd", "pushd", "popd", "export", "unset") or assignment_only(tokens, i)
         if shell_word and at_command_start(tokens, i):
             saved, j = (cwd, dict(env), list(dir_stack)), i + 1
             if tok in ("cd", "pushd"):
                 physical = False
-                while j < len(tokens) and tokens[j] in CD_OPTS:
-                    if tokens[j] in ("-L", "-P"):
-                        physical = tokens[j] == "-P"
+                for opt in itertools.takewhile(lambda word: word in CD_OPTS, tokens[j:]):
+                    # The last of -L and -P wins; -e and -@ change nothing here.
+                    physical = {"-L": False, "-P": True}.get(opt, physical)
                     j += 1
                 # `cd -- dir`: the option terminator, not a destination.
                 if j < len(tokens) and tokens[j] == "--":
@@ -835,11 +830,10 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                     j += 1
                     while j < len(tokens) and is_redirect(tokens[j]):
                         j += 2
-                    if j < len(tokens) and tokens[j] not in SEPARATORS:
+                    if j < len(tokens) and tokens[j] not in SEPARATORS:  # a second operand
                         # `cd a b`: bash refuses it, zsh swaps a for b in $PWD.
                         cwd = Unresolved(f"{tok} with more than one operand")
-                        while j < len(tokens) and tokens[j] not in SEPARATORS:
-                            j += 1
+                        j = next((k for k in range(j, len(tokens)) if tokens[k] in SEPARATORS), len(tokens))
                 else:
                     # Bare `cd` goes to $HOME; bare `pushd` swaps the top two.
                     cwd = Unresolved("~" if tok == "cd" else "pushd")
@@ -906,18 +900,22 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                             # over, the cd must have worked. `cd x || true`
                             # proves nothing, so that stays unknown.
                             settle_at[end] = (cwd, dict(env), list(dir_stack))
-            i = j
+            skip_to = j
             continue
         if not is_git(tok) or is_argument(tokens, i):
-            i += 1
             continue
         call_env = command_env(tokens, i, env)
         # Collect global options WITHOUT judging them: everything here is only
         # relevant if this invocation is one the caller inspects, so an
         # unresolvable path on `git -C $D status` must not be blocked.
-        j, raw_cds, raw_git_dir, raw_work_tree, overrides = i + 1, [], None, None, []
-        while j < len(tokens) and tokens[j].startswith("-"):
-            opt, val = tokens[j], None
+        raw_cds, raw_git_dir, raw_work_tree, overrides, value_at = [], None, None, [], None
+        for j, word in enumerate(tokens[i + 1:], i + 1):
+            if j == value_at:
+                # The value the option before took, whatever it looks like.
+                continue
+            if not word.startswith("-"):
+                break
+            opt, val = word, None
             if "=" in opt:
                 opt, val = opt.split("=", 1)
             if opt in GIT_GLOBAL_VALUE_OPTS:
@@ -925,9 +923,7 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                 # `git --attr-source && git commit` must still see the commit.
                 if val is None and j + 1 < len(tokens) and tokens[j + 1] not in SEPARATORS:
                     val = tokens[j + 1]
-                    j += 2
-                else:
-                    j += 1
+                    value_at = j + 1
                 if val is not None:
                     if opt == "-C":
                         # Cumulative: verified that `git -C outer -C inner` lands
@@ -939,18 +935,26 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                         raw_work_tree = val
                     elif opt in ("-c", "--config-env"):
                         overrides.append((opt, val))
-            else:
-                j += 1
+        else:
+            # Options to the end: no subcommand.
+            j = len(tokens)
         if j < len(tokens) and tokens[j] in wanted:
-            args, k = [], j + 1
-            while k < len(tokens) and tokens[k] not in SEPARATORS:
+            args, target = [], None
+            # At most len(tokens) steps, so no mutant keeps it going: it ends
+            # one past the last word, or two past it when a redirection's
+            # file is missing.
+            for k in itertools.islice(itertools.count(j + 1), len(tokens)):
+                if k == target:
+                    # A redirection's file, whatever it looks like.
+                    continue
+                if k >= len(tokens) or tokens[k] in SEPARATORS:
+                    break
                 if is_redirect(tokens[k]):
                     # `> log`, `>&1`, `2>&1`: the shell's, not git's — and read
                     # as a pathspec it would narrow the commit check to nothing.
-                    k += 2
+                    target = k + 1
                     continue
                 args.append(tokens[k])
-                k += 1
             inv_cwd = cwd
             for raw_cd in raw_cds:
                 inv_cwd = step_dir(raw_cd, inv_cwd)
@@ -963,7 +967,7 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                 # A `soft` call only informs a later check; the caller decides
                 # what an unknown repository means instead of blocking here.
                 yield GitCall(tokens[j], args, Unresolved(tokens[j]), None, None, {}, overrides, i, k)
-                i = k
+                skip_to = k
                 continue
             inv_cwd = settle(inv_cwd)
             git_dir = resolve_dir(raw_git_dir, inv_cwd) if raw_git_dir is not None else None
@@ -975,9 +979,16 @@ def iter_git_calls(tokens, wanted, soft=frozenset()):
                         f"resolve ('{val}').\n" + AMBIGUOUS_REMEDY
                     )
             yield GitCall(tokens[j], args, inv_cwd, git_dir, work_tree, call_env, overrides, i, k)
-            i = k
+            skip_to = k
         else:
-            i = j + 1
+            skip_to = j + 1
+
+
+DANGER_REFUSALS = {
+    "--mirror": "BLOCKED: 'git push --mirror' force-updates and deletes remote refs.\n",
+    "--force-with-lease": "BLOCKED: 'git push --force-with-lease' is forbidden.\n",
+    "--force": "BLOCKED: 'git push --force' is forbidden.\n",
+}
 
 
 def check_push_args(args):
@@ -990,17 +1001,10 @@ def check_push_args(args):
             skip_next = True
             continue
         danger = is_dangerous_long(arg)
-        if danger == "--mirror":
-            block(
-                "BLOCKED: 'git push --mirror' force-updates and deletes remote "
-                "refs.\n" + FORCE_REMEDY
-            )
-        if danger == "--force-with-lease":
-            block("BLOCKED: 'git push --force-with-lease' is forbidden.\n" + FORCE_REMEDY)
-        if danger == "--force":
-            block("BLOCKED: 'git push --force' is forbidden.\n" + FORCE_REMEDY)
+        if danger:
+            block(DANGER_REFUSALS[danger] + FORCE_REMEDY)
         # Bundled short flags, e.g. -uf / -fu
-        if re.fullmatch(r"-[a-zA-Z]+", arg) and "f" in arg[1:]:
+        if re.fullmatch(r"-[a-zA-Z]+", arg) and "f" in arg:
             block("BLOCKED: 'git push -f' is forbidden.\n" + FORCE_REMEDY)
         if arg.startswith("-"):
             continue
@@ -1029,12 +1033,12 @@ ANSI_SIMPLE = {
 
 def ansi_char(m):
     s = m.group(1)
-    if s[0] in "xuU" and len(s) > 1:
+    if s[0] in "xuU" and s[1:]:
         code = int(s[1:], 16)
-        return chr(code) if code <= 0x10FFFF else "�"
+        return chr(code) if code <= 0x10FFFF else "\ufffd"
     if s[0] in "01234567":
         return chr(int(s, 8) & 0xFF)
-    if s[0] == "c" and len(s) > 1:
+    if s.startswith("c") and s[1:]:
         return chr(ord(s[1]) & 0x1F)
     return ANSI_SIMPLE.get(s, "\\" + s)
 
@@ -1070,7 +1074,7 @@ def git_strict(args, call):
     The commit check must not read a failed query as "nothing staged".
     """
     result = git_run(args, call)
-    if result is None or result.returncode != 0:
+    if result is None or result.returncode:
         why = "timed out or could not start" if result is None else (
             (result.stderr.strip().splitlines() or ["no output"])[0]
         )
@@ -1151,11 +1155,11 @@ COMMIT_ATTACHED_SHORT = set("Su")
 
 
 def commit_long(arg):
-    base = arg.split("=", 1)[0]
+    base = arg.partition("=")[0]
     if base in COMMIT_LONG:
         return base
     matches = [o for o in COMMIT_LONG if o.startswith(base)]
-    return matches[0] if len(matches) == 1 else None
+    return matches.pop() if len(matches) == 1 else None
 
 
 def parse_commit_args(args):
@@ -1180,7 +1184,7 @@ def parse_commit_args(args):
             if opt and COMMIT_LONG[opt] and "=" not in arg:
                 k += 1
             continue
-        if arg.startswith("-") and len(arg) > 1:
+        if arg.startswith("-") and arg[1:]:
             for pos, ch in enumerate(arg[1:], 1):
                 if ch == "n":
                     # Caught here too: the text check above only sees a
@@ -1191,7 +1195,8 @@ def parse_commit_args(args):
                 only |= ch == "o"
                 interactive |= ch == "p"
                 if ch in COMMIT_VALUE_SHORT:
-                    k += pos == len(arg) - 1
+                    # The next word is the value unless the rest of this one is.
+                    k += not arg[pos + 1:]
                     break
                 if ch in COMMIT_ATTACHED_SHORT:
                     break
@@ -1236,7 +1241,9 @@ INDEX_WRITERS = {
     "read-tree", "update-index", "apply", "am", "cherry-pick", "revert",
     "merge", "rebase", "pull", "commit",
 }
-index_states, unknown_repo_writes, moved_git_dirs = {}, [False], set()
+# unknown_repo_writes holds a note once a write to a repository this guard
+# cannot resolve was seen; empty means none was.
+index_states, unknown_repo_writes, moved_git_dirs = {}, set(), set()
 # The `changes` side of every paired change an index writer in a repository
 # this guard cannot resolve may have staged.
 unknown_repo_stages = set()
@@ -1280,7 +1287,7 @@ def index_state(call):
     key = repo_key(call)
     if key not in index_states:
         moved = key is not None and key[0] in moved_git_dirs
-        index_states[key] = IndexState(trusted=not unknown_repo_writes[0] and not moved)
+        index_states[key] = IndexState(trusted=not unknown_repo_writes and not moved)
     return index_states[key]
 
 
@@ -1291,7 +1298,8 @@ def note_head_move(call):
     if key is not None:
         moved_git_dirs.add(key[0])
     for other, state in index_states.items():
-        if other == key or (other is not None and key is not None and other[0] == key[0]):
+        # The same git dir, or both unknown: a git dir is never empty.
+        if (other and other[0]) == (key and key[0]):
             state.distrust()
             state.head_moved = True
 
@@ -1318,11 +1326,11 @@ def runs_before(end, pos):
     between = [t for t in tokens[end:pos] if t in SEPARATORS]
     if not between or any(t != "&&" for t in between):
         return False
-    k = end - 1
-    while k >= 0 and tokens[k] not in (";", "\n", "&", "(", ")"):
-        if tokens[k] in ("||", "|", "|&"):
+    for tok in reversed(tokens[:end]):
+        if tok in (";", "\n", "&", "(", ")"):
+            break
+        if tok in ("||", "|", "|&"):
             return False
-        k -= 1
     return True
 
 
@@ -1338,15 +1346,13 @@ def note_add(call):
     if isinstance(call.cwd, Unresolved):
         return note_unknown_write()
     stage_all = update = dry = partial = False
-    paths, k = [], 0
-    while k < len(call.args):
-        arg = call.args[k]
-        k += 1
+    paths = []
+    for k, arg in enumerate(call.args, 1):
         if arg == "--":
             paths += call.args[k:]
             break
         if arg.startswith("--"):
-            base = arg.split("=", 1)[0]
+            base = arg.partition("=")[0]
             stage_all |= base in ("--all", "--no-ignore-removal")
             update |= base == "--update"
             dry |= "--dry-run".startswith(base) and len(base) > 3
@@ -1354,11 +1360,12 @@ def note_add(call):
             # what gets staged cannot be known, so nothing counts as certain.
             partial |= base not in ADD_EXACT_LONG
             continue
-        if arg.startswith("-") and len(arg) > 1:
+        if arg.startswith("-") and arg[1:]:
             stage_all |= "A" in arg
             update |= "u" in arg
             dry |= "n" in arg
-            partial |= not set(arg[1:]) <= ADD_EXACT_SHORT | {"n"}
+            # An -n makes it a dry run, which stages nothing whatever else.
+            partial |= not set(arg[1:]) <= ADD_EXACT_SHORT
             continue
         paths.append(arg)
     if dry or not (paths or stage_all or update or partial):
@@ -1395,7 +1402,7 @@ def note_add(call):
 
 def note_unknown_write():
     """A write to a repository the guard cannot resolve: distrust them all."""
-    unknown_repo_writes[0] = True
+    unknown_repo_writes.add("a write to a repository this guard cannot resolve")
     for state in index_states.values():
         state.distrust()
         state.head_moved = True
@@ -1407,9 +1414,9 @@ def moves_head(call):
     plumbing writers leave it; anything else is assumed to move it."""
     if call.sub in ("commit", "merge", "rebase", "pull", "cherry-pick", "revert", "am", "switch"):
         return True
+    if call.sub == "reset" and any(a.split("=")[0] in ("--soft", "--hard", "--merge", "--keep") for a in call.args):
+        return True
     if call.sub in ("reset", "checkout"):
-        if call.sub == "reset" and any(a.split("=")[0] in ("--soft", "--hard", "--merge", "--keep") for a in call.args):
-            return True
         positional = []
         for arg in call.args:
             if arg == "--":
@@ -1427,17 +1434,19 @@ APPLIERS = {"read-tree", "update-index", "apply", "am", "cherry-pick", "revert",
 
 def split_args(args, value_opts):
     """(options, operands before `--`, operands after `--`)."""
-    opts, pos, after, k = [], [], None, 0
-    while k < len(args):
-        arg = args[k]
-        k += 1
+    opts, pos, after, value_at = [], [], None, None
+    for k, arg in enumerate(args):
+        if k == value_at:
+            # The value the option before took, whatever it looks like.
+            continue
         if after is not None:
             after.append(arg)
         elif arg == "--":
             after = []
-        elif arg.startswith("-") and len(arg) > 1:
+        elif arg.startswith("-") and arg[1:]:
             opts.append(arg)
-            k += arg in value_opts
+            if arg in value_opts:
+                value_at = k + 1
         else:
             pos.append(arg)
     return opts, pos, after or []
@@ -1482,7 +1491,7 @@ def names_changes(paths, call):
     if any(GLOB.search(p) or p.startswith(":") for p in paths) or call is None:
         return list(PAIRED)
     named = [pair for pair in PAIRED if any(pair.changes in p for p in paths)]
-    if len(named) == len(PAIRED):
+    if named == list(PAIRED):
         return named
     result = git_run(["ls-files", "--"] + paths, call)
     if result is None or result.returncode != 0:

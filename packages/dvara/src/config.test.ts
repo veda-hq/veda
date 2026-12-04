@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import {
+  BUILT_IN_WATCHDOG,
   CONFIG_FILE,
   configName,
   DEFAULTS,
@@ -51,6 +52,14 @@ describe("parseConfig", () => {
     );
     assert.deepEqual(parseConfig("{}"), DEFAULTS);
     assert.equal(parseConfig('{"watchdog": null}').watchdog, null);
+  });
+
+  it('reads "dvara" as the built-in watchdog, and any other string as a path', () => {
+    assert.equal(BUILT_IN_WATCHDOG, "dvara");
+    assert.equal(parseConfig('{"watchdog": "dvara"}').watchdog, "dvara");
+    for (const path of ["./dvara", "dvara.mjs", "tools/dvara"])
+      assert.equal(parseConfig(JSON.stringify({ watchdog: path })).watchdog, path);
+    assert.equal(DEFAULTS.watchdog, null);
   });
 
   it("reads a stage list path, or none", () => {
@@ -143,6 +152,71 @@ describe("parseConfig", () => {
       );
   });
 
+  it("has these defaults", () => {
+    const { records, ...rest } = parseConfig("{}");
+    assert.deepEqual(rest, {
+      historyDir: ".dvara",
+      quietHooks: ["pre-commit"],
+      watchdog: null,
+      baseRefs: ["origin/main", "origin/develop", "origin/master"],
+      stages: {},
+      stageList: null,
+      stageListRequired: ["pre-push"],
+      trailerKeys: [],
+    });
+    // As entries: niyam's Guard reads a `skip` key in a test file as node:test's skip option.
+    assert.deepEqual(
+      new Map(Object.entries(records)),
+      new Map<string, unknown>([
+        ["baseline", ".dvara/records-baseline.json"],
+        ["skip", []],
+        ["frozen", { paths: [], except: [] }],
+        ["identityPaths", []],
+        ["repository", null],
+        ["allowPaths", []],
+        ["packageManager", null],
+      ]),
+    );
+  });
+
+  it("refuses with these exact messages", () => {
+    for (const [text, message] of [
+      ["1", "the config must be an object"],
+      ['"x"', "the config must be an object"],
+      ['{"records": 1}', "records must be an object"],
+      ['{"records": "x"}', "records must be an object"],
+      ['{"records": null}', "records must be an object"],
+      ['{"records": {"frozen": null}}', "records.frozen must be an object"],
+      ['{"records": {"frozen": 1}}', "records.frozen must be an object"],
+      ['{"records": {"baseline": ""}}', "records.baseline must be a file path inside the repository"],
+      ['{"records": {"baseline": 1}}', "records.baseline must be a file path inside the repository"],
+      [
+        '{"records": {"baseline": {"toString": 1}}}',
+        "records.baseline must be a file path inside the repository",
+      ],
+      ['{"records": {"baseline": "a/"}}', "records.baseline must be a file path inside the repository"],
+      ['{"records": {"repository": ["a/b"]}}', 'records.repository must be "owner/name" or null'],
+      ['{"records": {"repository": "a b/c"}}', 'records.repository must be "owner/name" or null'],
+      ['{"records": {"repository": "a/b c"}}', 'records.repository must be "owner/name" or null'],
+      [
+        '{"records": {"packageManager": "bun"}}',
+        "records.packageManager must be one of pnpm, npm, yarn, or null",
+      ],
+      [
+        '{"trailerKeys": ["Slice", "Two words"]}',
+        "trailerKeys must hold trailer keys: letters, digits and -",
+      ],
+    ] as const)
+      assert.throws(() => parseConfig(text), { message }, text);
+  });
+
+  it("takes a stage list path with a colon past its start", () => {
+    assert.equal(
+      parseConfig('{"stageList": "tools/a:b.json"}').stageList,
+      "tools/a:b.json",
+    );
+  });
+
   it("names the config file as loadConfig reads it", () => {
     assert.equal(configName({}), CONFIG_FILE);
     assert.equal(
@@ -160,7 +234,7 @@ describe("parseConfig", () => {
       ['{"historyDir": 3}', /historyDir/],
       ['{"quietHooks": "pre-commit"}', /quietHooks must be a list/],
       ['{"baseRefs": [1]}', /baseRefs must be a list/],
-      ['{"watchdog": 1}', /watchdog must be a path/],
+      ['{"watchdog": 1}', /watchdog must be "dvara", a path or null/],
       ['{"stages": []}', /stages must map/],
       ['{"stages": null}', /stages must map/],
       ['{"stages": {"pre-push": "lint"}}', /stages.pre-push must be a list/],

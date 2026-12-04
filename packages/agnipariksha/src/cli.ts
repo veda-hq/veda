@@ -1,24 +1,26 @@
-#!/usr/bin/env node
 /**
- * agnipariksha: a mutation gate over stock StrykerJS.
+ * agnipariksha: a mutation gate over stock StrykerJS. The bin, bin.ts, only
+ * calls `entry` here.
  *
- * Usage: agnipariksha [--base <sha>] [--files a,b] [--lane <name>[,<name>]]... [--tracked-only] [--no-reuse]
+ * Usage: agnipariksha [--base <sha>] [--files a,b] [--lane <name>[,<name>]]... [--tracked-only] [--pushed-refs] [--no-reuse]
  * The lanes come from agnipariksha.json at the repository root (config.ts);
  * `--lane`, repeatable, runs only the lanes it names. `--tracked-only` leaves
- * out untracked files, which a push does not carry.
+ * out untracked files, which a push does not carry. `--pushed-refs` reads
+ * git's pre-push ref lines on stdin and refuses a push of anything but the
+ * checked-out HEAD from a clean tracked tree (pushed-refs.ts).
  * Exit: 0 pass, 1 a blocking mutant, 2 refused or unable to judge.
  */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { lanesOf, loadConfig, type Config } from './config.ts';
-import { changedFiles, commentOnly, type Changes, type Git } from './changed-files.ts';
+import { changedFiles, commentOnly, entries, type Git } from './changed-files.ts';
 import { judgeLane, MARKERS, overCutoff, planLane, type Lane, type LaneDeps, type LaneResult, type Plan } from './lanes.ts';
 import { acquireLock, pidAlive, type LockDeps } from './machine-lock.ts';
+import { checkPushedRefs, type PushCheck } from './pushed-refs.ts';
 import { incrementalKey, keyInputPaths, type KeyPolicy } from './reuse-key.ts';
 import { failedTestReader } from './failed-tests.ts';
 import { notTheOwner, ownerOf, siblingSuites, type Exists } from './suite-owner.ts';
@@ -36,24 +38,32 @@ export interface Args {
   reuse: boolean;
   /** Leave out untracked files: a push carries none (pre-push passes it). */
   trackedOnly: boolean;
+  /** Read git's pre-push ref lines on stdin, and judge only a push of HEAD from a clean tracked tree. */
+  pushedRefs: boolean;
 }
 
 const list = (value: string): string[] => value.split(',').filter((item) => item !== '');
 
 export function parseArgs(argv: readonly string[]): Args | string {
-  const args: Args = { reuse: true, trackedOnly: false };
-  for (let i = 0; i < argv.length; i += 1) {
-    const flag = argv[i];
+  const args: Args = { reuse: true, trackedOnly: false, pushedRefs: false };
+  // The loop steps itself, so no change to its body can make it spin in place.
+  let isValue = false;
+  for (const [i, flag] of argv.entries()) {
+    if (isValue) {
+      isValue = false;
+      continue;
+    }
     const value = argv[i + 1];
     if (flag === '--no-reuse') args.reuse = false;
     else if (flag === '--tracked-only') args.trackedOnly = true;
+    else if (flag === '--pushed-refs') args.pushedRefs = true;
     else if ((flag === '--base' || flag === '--files' || flag === '--lane') && value !== undefined && !value.startsWith('--')) {
+      isValue = true;
       if (flag === '--base') args.base = value;
       else if (flag === '--files') args.files = list(value);
       else if (list(value).length === 0) return '--lane names no lane';
       else args.lanes = [...(args.lanes ?? []), ...list(value)];
-      i += 1;
-    } else return `unsupported or incomplete argument "${String(flag)}"`;
+    } else return `unsupported or incomplete argument "${flag}"`;
   }
   return args;
 }
@@ -83,6 +93,8 @@ export interface CliDeps extends Omit<LaneDeps, 'reuseKey'> {
   /** Run `fn` when the process exits, signals included. */
   atExit: (fn: () => void) => void;
   log: (line: string) => void;
+  /** All of stdin: git's pre-push ref lines, read only under `--pushed-refs`. */
+  readStdin: () => string;
 }
 
 /**
@@ -102,8 +114,8 @@ export function unfinishedMerge(
   const gitPath = (name: string): string => resolve(root, git(['rev-parse', '--git-path', name]).trim());
   const headPath = gitPath('MERGE_HEAD');
   if (!pathExists(headPath)) return null;
-  const sha = readFile(headPath)?.trim().split(/\s+/)[0] ?? '';
-  const subject = readFile(gitPath('MERGE_MSG'))?.split('\n')[0]?.trim() ?? '';
+  const sha = readFile(headPath)?.trim().split(/\s/)[0] ?? '';
+  const subject = ((readFile(gitPath('MERGE_MSG')) ?? '').split('\n')[0] as string).trim();
   const merge = `${subject === '' ? 'a merge' : `"${subject}"`} (${sha === '' ? `${headPath}, unreadable` : `MERGE_HEAD ${sha.slice(0, 12)}`})`;
   return `${merge} is not committed: the working tree is half-merged, so a verdict now would say nothing about the branch. Commit the merge (git commit) or abort it (git merge --abort), then run again`;
 }
@@ -126,6 +138,25 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     deps.log(`agnipariksha REFUSED: ${lanes}`);
     return 2;
   }
+  if (args.pushedRefs) {
+    // Before the lock, as a merge's refusal is: a run that only refuses never waits.
+    let push: PushCheck;
+    try {
+      push = checkPushedRefs(deps.readStdin(), deps.git);
+    } catch (error: unknown) {
+      // fail-open: ref lines that cannot be read, or shas git cannot resolve, refuse (exit 2).
+      deps.log(`agnipariksha REFUSED: ${(error as Error).message}`);
+      return 2;
+    }
+    if (push.verdict === 'refuse') {
+      deps.log(`agnipariksha REFUSED: ${push.reason}`);
+      return 2;
+    }
+    if (push.verdict === 'nothing') {
+      deps.log(push.line);
+      return 0;
+    }
+  }
   let merging: string | null;
   try {
     merging = unfinishedMerge(deps.git, deps.root, deps.readFile, deps.pathExists);
@@ -139,6 +170,17 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     deps.log(`agnipariksha REFUSED: ${merging}`);
     return 2;
   }
+  const judged = { ...deps, lanes };
+  let planned: Planned[];
+  try {
+    planned = planAll(args, judged);
+  } catch (error: unknown) {
+    // fail-open: a failed git or file read judged nothing: refuse (exit 2), never a blocking exit 1.
+    deps.log(`agnipariksha REFUSED: ${(error as Error).message}`);
+    return 2;
+  }
+  // Before the lock: a run that gives Stryker nothing never waits on another worktree's.
+  if (!planned.some(runsStryker)) return judgeAll(args, judged, planned);
   let release: () => void;
   try {
     const lockPath = join(resolve(deps.root, deps.git(['rev-parse', '--git-common-dir']).trim()), LOCK_FILE);
@@ -150,7 +192,8 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   }
   deps.atExit(release);
   try {
-    return await judgeAll(args, { ...deps, lanes });
+    // Planned again under the lock: the tree can change while the run waits for it.
+    return await judgeAll(args, judged, planAll(args, judged));
   } catch (error: unknown) {
     // fail-open: a failed git or file read judged nothing: refuse (exit 2), never a blocking exit 1.
     deps.log(`agnipariksha REFUSED: ${(error as Error).message}`);
@@ -160,32 +203,50 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   }
 }
 
-async function judgeAll(args: Args, deps: CliDeps): Promise<number> {
-  const changes: Changes =
-    args.files === undefined
-      ? changedFiles(deps.git, deps.upstream, args.base, args.trackedOnly)
-      : { base: args.base ?? '', files: args.files, alwaysJudged: new Set(args.files) };
+/** A lane's plan, and why this run leaves it to CI (its cut-off), or null. */
+export interface Planned {
+  plan: Plan;
+  over: string | null;
+}
+
+/**
+ * Every lane's plan, reading git and the files but writing and logging
+ * nothing, so it can run before the lock as well as under it.
+ */
+export function planAll(args: Args, deps: CliDeps): Planned[] {
+  // `--files` names the files and judges each whatever its diff, so it needs no base and nothing is comment-only.
+  const changes = args.files === undefined ? changedFiles(deps.git, deps.upstream, args.base, args.trackedOnly) : null;
+  const files = changes?.files ?? (args.files as string[]);
+  const isCommentOnly = (file: string): boolean =>
+    changes !== null && !changes.alwaysJudged.has(file) && commentOnly(deps.git(['diff', '-U0', '--no-color', changes.base, '--', file]));
+  return deps.lanes.map((lane) => {
+    const plan = planLane(lane, files, deps.exists, isCommentOnly);
+    // A run that names its lanes judges them whatever their size: each CI job names its own.
+    const over = args.lanes === undefined ? overCutoff(plan, (file) => deps.readFile(join(deps.root, file))) : null;
+    return { plan, over };
+  });
+}
+
+/** Whether a lane's plan gives Stryker a file to run: one target or more, and not left to CI. */
+export const runsStryker = ({ plan, over }: Planned): boolean => plan.targets.length > 0 && over === null;
+
+async function judgeAll(args: Args, deps: CliDeps, planned: readonly Planned[]): Promise<number> {
   let tracked: string[] | undefined;
-  const listTracked = (): string[] =>
-    (tracked ??= deps.git(['ls-files', '-z', '--cached', '--others', '--exclude-standard']).split('\0').filter(Boolean));
+  const listTracked = (): string[] => (tracked ??= entries(deps.git(['ls-files', '-z', '--cached', '--others', '--exclude-standard'])));
   const laneDeps: LaneDeps = {
     ...deps,
     reuseKey: (lane) =>
       args.reuse ? incrementalKey(keyInputPaths(lane.cwd, lane.config, listTracked(), deps.keyPolicy), (path) => deps.readFile(join(deps.root, path))) : null,
   };
-  const isCommentOnly = (file: string): boolean =>
-    !changes.alwaysJudged.has(file) && commentOnly(deps.git(['diff', '-U0', '--no-color', changes.base, '--', file]));
 
   const totals = { counted: 0, caught: 0, blocking: 0, refused: 0, lanes: 0, cutOff: 0 };
-  for (const lane of deps.lanes) {
-    const plan = planLane(lane, changes.files, deps.exists, isCommentOnly);
+  for (const { plan, over } of planned) {
+    const { lane } = plan;
     for (const line of plan.notJudged) deps.log(`  ${line}`);
     if (plan.targets.length === 0) {
       deps.log(`${lane.name}: nothing to judge - not run`);
       continue;
     }
-    // A run that names its lanes judges them whatever their size: each CI job names its own.
-    const over = args.lanes === undefined ? overCutoff(plan, (file) => deps.readFile(join(deps.root, file))) : null;
     if (over !== null) {
       deps.log(over);
       totals.cutOff += 1;
@@ -201,8 +262,10 @@ async function judgeAll(args: Args, deps: CliDeps): Promise<number> {
     const narrowed = new Set(result.ownSuites);
     for (const file of new Set(result.judgement.blocking.map((m) => m.file).filter((file) => narrowed.has(file)))) {
       const owner = ownerOf(file, deps.exists);
-      const siblings = owner === null ? [] : siblingSuites(file, listTracked());
-      if (owner !== null && siblings.length > 0) deps.log(`  ${notTheOwner(file, owner, siblings)}`);
+      // A suite removed during the run owns nothing now, so there is no owner to name.
+      if (owner === null) continue;
+      const siblings = siblingSuites(file, listTracked());
+      if (siblings.length > 0) deps.log(`  ${notTheOwner(file, owner, siblings)}`);
     }
     for (const reason of result.refusals) deps.log(`  REFUSED ${lane.name}: ${reason}`);
     deps.log(summaryLine(plan, result));
@@ -241,8 +304,8 @@ export function scratchTmpEnv(dir: string): Record<(typeof TMPDIR_KEYS)[number],
 /** Temp directories of runs still going, removed if the gate exits first. */
 const liveScratch = new Set<string>();
 
-/** Remove a run's temp directory; one that cannot be removed is left, never failing the run. */
-export function removeScratchTmp(dir: string, rm: (path: string) => void = (path) => rmSync(path, { recursive: true, force: true })): void {
+/** Remove a run's temp directory; one that cannot be removed, or is gone already, is left, never failing the run. */
+export function removeScratchTmp(dir: string, rm: (path: string) => void = (path) => rmSync(path, { recursive: true })): void {
   liveScratch.delete(dir);
   try {
     rm(dir);
@@ -265,6 +328,8 @@ export const scratchVanished = (dir: string): string =>
 
 /** The longest partial line a run's tee holds while it waits for the newline. */
 export const MAX_LINE = 4096;
+/** A tee's line before its first character and after each newline. */
+const NO_TEXT = '';
 
 /** The gate's own environment, less the names `unset` removes. */
 export function inheritedEnv(env: NodeJS.ProcessEnv, unset: readonly string[]): NodeJS.ProcessEnv {
@@ -283,8 +348,7 @@ export function spawnStryker(
   markers: readonly string[] = MARKERS,
   unset: readonly string[] = [],
 ): LaneDeps['runStryker'] {
-  const keep = Math.max(...markers.map((marker) => marker.length));
-  return (cwd, args, env) =>
+  return (cwd, args, env, stopAfterMs) =>
     new Promise((done) => {
       // Short, under the gate's own tmpdir(): a Unix socket a test opens under it stays inside macOS's 104-byte limit.
       const scratch = mkdtempSync(join(tmpdir(), SCRATCH_TMP_PREFIX));
@@ -293,34 +357,40 @@ export function spawnStryker(
         cwd,
         env: { ...inheritedEnv(process.env, unset), ...env, ...scratchTmpEnv(scratch) },
         stdio: ['inherit', 'pipe', 'pipe'],
+        // A run that may be stopped (a timeout retry round) is its own process group, so a stop reaches
+        // the workers and test runs under it (`stopGroup`). Every other run stays in the gate's group,
+        // so whatever ends the gate's group (Ctrl-C, dvara's watchdog, SIGKILL) ends it too.
+        detached: stopAfterMs !== undefined,
       });
       children.add(child);
+      // At the timeout retry's wall, stop Stryker and say so; the pass keeps what it finished.
+      let stopped = false;
+      const stop =
+        stopAfterMs === undefined
+          ? undefined
+          : setTimeout(() => {
+              stopped = true;
+              stopGroup(child);
+            }, stopAfterMs);
       const seen = new Set<string>();
       const failed = failedTestReader();
       const flushes: (() => void)[] = [];
       const tee = (out: NodeJS.WritableStream) => {
-        // One decoder a stream: a character split across two chunks is joined, never two U+FFFD.
-        const decoder = new StringDecoder('utf8');
-        let tail = '';
-        // Whole lines go to the reader. A line past the cap keeps its first MAX_LINE characters and
-        // drops the rest up to its newline, however the chunks split it.
-        let line = '';
-        let over = false;
+        // One decoder a stream (UTF-8, its default): a character split across two chunks is joined, never two U+FFFD.
+        const decoder = new StringDecoder();
+        // Whole lines go to the markers and the reader; every marker is one line. A line past the cap
+        // keeps its first MAX_LINE characters and drops the rest up to its newline, however the chunks split it.
+        let line = NO_TEXT;
         const add = (text: string): void => {
-          if (over) return;
-          line += text;
-          if (line.length > MAX_LINE) {
-            line = line.slice(0, MAX_LINE);
-            over = true;
-          }
+          line = (line + text).slice(0, MAX_LINE);
         };
         const end = (): void => {
+          for (const marker of markers) if (line.includes(marker)) seen.add(marker);
           failed.read(line);
-          line = '';
-          over = false;
+          line = NO_TEXT;
         };
         const take = (text: string): void => {
-          const [first = '', ...rest] = text.split('\n');
+          const [first, ...rest] = text.split('\n') as [string, ...string[]];
           add(first);
           for (const part of rest) {
             end();
@@ -333,26 +403,24 @@ export function spawnStryker(
         });
         return (chunk: Buffer) => {
           out.write(chunk);
-          const decoded = decoder.write(chunk);
-          const text = tail + decoded;
-          for (const marker of markers) if (text.includes(marker)) seen.add(marker);
-          tail = text.slice(-keep);
-          take(decoded);
+          take(decoder.write(chunk));
         };
       };
-      child.stdout?.on('data', tee(process.stdout));
-      child.stderr?.on('data', tee(process.stderr));
+      child.stdout.on('data', tee(process.stdout));
+      child.stderr.on('data', tee(process.stderr));
       child.on('error', () => {
         removeScratchTmp(scratch);
         done({ code: 127, seen: [] });
       });
+      // A spawn that fails emits 'close' after 'error', so this clears the stop for both.
       child.on('close', (code) => {
+        clearTimeout(stop);
         children.delete(child);
         flushes.forEach((flush) => flush());
         const vanished = !existsSync(scratch);
         removeScratchTmp(scratch);
         const failedTests = failed.names();
-        const result = { code: code ?? 1, seen: [...seen], ...(failedTests.length > 0 ? { failedTests } : {}) };
+        const result = { code: code ?? 1, seen: [...seen], ...(failedTests.length > 0 ? { failedTests } : {}), ...(stopped ? { stopped } : {}) };
         done(vanished ? { ...result, refusal: scratchVanished(scratch) } : result);
       });
     });
@@ -364,11 +432,12 @@ export function readText(path: string): string | undefined {
     return readFileSync(path, 'utf8');
   } catch {
     // fail-open: callers read undefined as missing, and refuse or run in full.
-    return undefined;
   }
+  return undefined;
 }
 
-export function realDeps(root: string, children: Set<ChildProcess>, config: Config): CliDeps {
+/** `stdin` is where `readStdin` reads: fd 0, or a file in a test. */
+export function realDeps(root: string, children: Set<ChildProcess>, config: Config, stdin: number | string = 0): CliDeps {
   const readFile = readText;
   const writeFile = (path: string, text: string): void => {
     mkdirSync(dirname(path), { recursive: true });
@@ -391,6 +460,7 @@ export function realDeps(root: string, children: Set<ChildProcess>, config: Conf
     keyPolicy: config.reuseKey,
     atExit: (fn) => process.on('exit', fn),
     log: (line) => process.stdout.write(`${line}\n`),
+    readStdin: () => readFileSync(stdin, 'utf8'),
     lock: {
       create: (path, text) => {
         try {
@@ -409,16 +479,6 @@ export function realDeps(root: string, children: Set<ChildProcess>, config: Conf
       log: (line) => process.stderr.write(`${line}\n`),
     },
   };
-}
-
-/** Whether this module is the process entry (under `node` or `tsx`). */
-export function isEntry(argv1: string | undefined): boolean {
-  try {
-    return argv1 !== undefined && realpathSync(argv1) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    // fail-open: a path that cannot be resolved is not this module.
-    return false;
-  }
 }
 
 /**
@@ -441,12 +501,44 @@ export async function bootstrap(argv: readonly string[], children: Set<ChildProc
   }
 }
 
-if (isEntry(process.argv[1])) {
+/** What `entry` needs of its process: the bin passes `process`, a test a fake. */
+export interface EntryProcess {
+  readonly argv: readonly string[];
+  exitCode?: number | string | null | undefined;
+  on: (event: string, listener: () => void) => unknown;
+  exit: (code: number) => void;
+}
+
+/**
+ * Stop a Stryker run and every process under it. Signalled alone, Stryker
+ * 10.1.1 exits and leaves its workers and their test runs behind (SIGTERM and
+ * SIGINT alike, tried by hand on 2026-11-27), so a run that may be stopped is
+ * its own process group, and the whole group is signalled. A run in the
+ * gate's own group has no group of its own to signal, so it alone is.
+ */
+export function stopGroup(child: ChildProcess, kill: (pid: number, signal: NodeJS.Signals) => unknown = process.kill): void {
+  try {
+    kill(-(child.pid ?? Number.NaN), 'SIGTERM');
+  } catch {
+    // fail-open: no such group (the run shares the gate's, or has exited): signal the run itself, which a gone one ignores.
+    child.kill('SIGTERM');
+  }
+}
+
+/** The gate is exiting: stop its Stryker runs, each with its group, and remove the live runs' temp directories. */
+export function stopAll(children: Set<ChildProcess>): void {
+  for (const child of children) stopGroup(child);
+  removeLiveScratch();
+}
+
+/**
+ * The bin's whole work (bin.ts only calls this): on exit stop the children,
+ * on a signal exit 2, and set the exit code `run` returns. Imported, cli.ts
+ * runs nothing, so no test's import starts a gate.
+ */
+export async function entry(proc: EntryProcess, run: typeof bootstrap = bootstrap): Promise<void> {
   const children = new Set<ChildProcess>();
-  process.on('exit', () => {
-    children.forEach((child) => child.kill('SIGTERM'));
-    removeLiveScratch();
-  });
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(2));
-  process.exitCode = await bootstrap(process.argv.slice(2), children);
+  proc.on('exit', () => stopAll(children));
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) proc.on(signal, () => proc.exit(2));
+  proc.exitCode = await run(proc.argv.slice(2), children);
 }

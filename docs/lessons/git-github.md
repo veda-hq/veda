@@ -27,8 +27,11 @@ and PR state, and the GitHub API.
   into the main checkout runs main's hook scripts against the worktree. With
   `extensions.worktreeConfig`, a per-worktree override in `config.worktree` wins over the shared
   value, and some tools (the Claude desktop app at worktree creation among them) write an
-  absolute one. Diagnose with `git config --show-origin --get-all core.hooksPath` and clear it
-  with `git config --worktree --unset core.hooksPath`.
+  absolute one. The app writes it into every worktree it creates and again when a session opens
+  there, so a hand-run clear lasts one session; clear it at session start instead. Diagnose with
+  `git config --show-scope --show-origin --get-all core.hooksPath` and clear it with
+  `git config --worktree --unset-all core.hooksPath`.
+  <!-- held by: sarathi hooks/worktree-hooks-path.sh, the first SessionStart handler in .claude/sarathi.json (veda#425) -->
 - **Tracked hooks are in an agent's reach.** With `core.hooksPath` set to a tracked folder, each
   worktree runs its own copy of the hooks, of the scripts and settings they read, and of the
   guards in its `node_modules`. An agent that edits any of them in its worktree skips the checks
@@ -77,6 +80,19 @@ and PR state, and the GitHub API.
 - **`* [new branch]` on a PR branch.** If pushing to a PR's branch prints `* [new branch]`, the
   PR already merged and its branch was deleted; your commits now sit on an orphan branch, so
   re-apply them on top of main in a new PR.
+- **Delete your own old branches.** Deleting a branch rewrites no history: kavach refuses a
+  force push, a `+` refspec and `--mirror`, and lets `git push origin --delete <branch>`
+  through. When a PR you opened is superseded or closed, delete its remote branch yourself and
+  never ask the owner to. A branch left behind still counts: on
+  https://github.com/veda-hq/veda/pull/383 an old branch, kept for the owner to delete, held a
+  secret-shaped token and failed every PR's Secret scans check until it went.
+- **Check out a tag to push it.** veda's pre-push runs agnipariksha with `--pushed-refs`
+  (`packages/agnipariksha/src/pushed-refs.ts`), which refuses a push of any ref that is not the
+  checked-out `HEAD`. So a release tag pushed from a branch is refused: "the push carries
+  refs/tags/vX.Y.Z at …, not the checked-out HEAD (…)". With a clean tree, run
+  `git switch --detach vX.Y.Z`, then `git push origin refs/tags/vX.Y.Z`. An annotated tag is
+  compared by its commit, so the detached checkout is enough. The session that released dvara
+  after veda#700 did this in its own worktree on 2026-11-27.
 - **Tracked-files checks pass on new files.** A check that scans only git-tracked files passes
   vacuously on a new untracked file, so stage it before running the check.
 - **Read-then-write on a counter races.** Code that looks up the latest round (or version) of a
@@ -97,7 +113,7 @@ and PR state, and the GitHub API.
   `#<number>` reference as a footer, so a long line such as "... describes only PR #N. Keep ..."
   fails `footer-max-line-length` (100) after every other hook has run. Wrap body lines well under
   100 and keep issue references off long lines.
-  <!-- held by: kavach command guard, rule commit-body-ref-line-length (warns, then refuses, a commit body line over 100 characters holding #<number>) -->
+  <!-- held by: kavach command guard, rule commit-body-ref-line-length (warns, then refuses, a commit body line over 100 characters holding #<number>, except where commitlint passes it: a URL on the line, or a message its default ignores skip) -->
 - **The shell eats commit messages.** In zsh, backticks, `$()` or `!` inside a double-quoted
   `git commit -m` are expanded and the word silently vanishes; commitlint checks only the
   header, so the damage ships. Write the message to a file and use `git commit -F <file>`, and
@@ -128,7 +144,7 @@ and PR state, and the GitHub API.
   `git checkout --ours <file>` or `--theirs` is file-wide and drops the other side's changes to
   that file. Never use `git checkout -- <file>` to restore while uncommitted work is present;
   commit or copy it first.
-  <!-- held by: kavach command guard, rule checkout-discards-uncommitted (warns, then refuses, checkout -- / --ours / --theirs / restore over a path with uncommitted changes) -->
+  <!-- held by: kavach command guard, rule checkout-discards-uncommitted (warns, then refuses, checkout -- / --ours / --theirs / restore over a path with uncommitted changes; a path in a merge conflict passes) -->
 - **Review bots that need a seat; verified commits without a key.** Some review bots review only
   PRs whose author holds a seat, so a PR opened by an unseated bot sits skipped and never
   merges. To get a GitHub-verified commit without a local signing key, create it with GraphQL

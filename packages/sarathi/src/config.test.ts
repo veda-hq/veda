@@ -9,11 +9,12 @@ import {
   compileMatcher,
   entriesFor,
   forbiddenSet,
+  handlerMatchers,
   isOn,
   loadConfig,
   longestTimeout,
+  matchesAll,
   parseConfig,
-  settingsMatcher,
 } from './config.ts';
 
 const ROOT = '/project';
@@ -54,6 +55,8 @@ describe('parseConfig', () => {
     assert.throws(() => parseConfig('{', 'f.json', ROOT), /f\.json is not JSON/);
     refuses([], /must hold an object/);
     refuses({ hooks: {}, extra: 1 }, /unknown key "extra"/);
+    // `worktree` and `where` belong to their own readers, which check them.
+    assert.deepEqual(parse({ hooks: {}, worktree: {}, where: { config: 'w.cjs' } }).hooks, {});
     refuses({ kavach: [], hooks: {} }, /"kavach" must be an object/);
     refuses({ kavach: { other: 1 }, hooks: {} }, /unknown key "other"/);
     refuses({ kavach: { config: 1 }, hooks: {} }, /kavach\.config/);
@@ -106,7 +109,7 @@ describe('compileMatcher', () => {
   });
 });
 
-describe('entriesFor, settingsMatcher, longestTimeout', () => {
+describe('entriesFor, handlerMatchers, longestTimeout', () => {
   const config = parse({
     hooks: {
       PreToolUse: [
@@ -129,11 +132,11 @@ describe('entriesFor, settingsMatcher, longestTimeout', () => {
     assert.deepEqual(entriesFor(config, 'Missing', 'Bash'), []);
   });
 
-  it('gives the union of plain matchers, or all', () => {
-    assert.equal(settingsMatcher(config, 'PreToolUse'), 'Bash|Edit|ExitWorktree');
-    assert.equal(settingsMatcher(config, 'Stop'), undefined);
-    assert.equal(settingsMatcher(config, 'PostToolUse'), undefined);
-    assert.equal(settingsMatcher(config, 'Missing'), '');
+  it('splits the matchers into all, the union of plain names, and patterns', () => {
+    assert.deepEqual(handlerMatchers(config, 'PreToolUse'), { all: false, names: ['Bash', 'Edit', 'ExitWorktree'], patterns: [] });
+    assert.deepEqual(handlerMatchers(config, 'Stop'), { all: true, names: [], patterns: [] });
+    assert.deepEqual(handlerMatchers(config, 'PostToolUse'), { all: false, names: [], patterns: ['mcp__.*'] });
+    assert.deepEqual(handlerMatchers(config, 'Missing'), { all: false, names: [], patterns: [] });
   });
 
   it('gives the longest timeout, defaulting to 60 s', () => {
@@ -170,5 +173,93 @@ describe('forbidEnv', () => {
     assert.deepEqual(Object.keys(config.forbidEnv).sort(), ['__proto__', 'toString']);
     assert.deepEqual(forbiddenSet(config, {}), []);
     assert.deepEqual(forbiddenSet(config, Object.fromEntries([['toString', '1']])), [['toString', 't']]);
+  });
+});
+
+describe('the hook list, rule by rule', () => {
+  const message = (text: string): string => {
+    try {
+      parseConfig(text, 'sarathi.json', '/project');
+    } catch (error) {
+      assert.ok(error instanceof ConfigError, String(error));
+      return error.message;
+    }
+    return 'accepted';
+  };
+
+  it('names its refusals ConfigError', () => {
+    assert.equal(new ConfigError('x').name, 'ConfigError');
+  });
+
+  it('runs each of the three guards, keeps the worktree settings key, and leaves an absent matcher out', () => {
+    const config = parseConfig(
+      JSON.stringify({ worktree: { name: 'acme' }, hooks: { PreToolUse: [{ guard: 'worktree' }, { guard: 'command' }, { guard: 'tool' }, { command: 'x' }] } }),
+      'sarathi.json',
+      '/project',
+    );
+    assert.deepEqual(config.hooks.PreToolUse, [{ guard: 'worktree' }, { guard: 'command' }, { guard: 'tool' }, { command: 'x' }]);
+  });
+
+  it('names every unknown key, where it is, word for word', () => {
+    assert.equal(message('{"hooks":{},"a":1,"b":2}'), 'sarathi.json: unknown key "a", "b"');
+    assert.equal(message('{"kavach":{"other":1},"hooks":{}}'), 'sarathi.json kavach: unknown key "other"');
+    assert.equal(message('{"hooks":{"Stop":["x"]}}'), 'sarathi.json Stop[0]: an entry must be an object');
+    assert.equal(message('{"hooks":{"Stop":[{"command":"x"},{"command":5}]}}'), 'sarathi.json Stop[1]: "command" must be a non-empty string');
+  });
+
+  it('refuses a timeout that is not a finite number of seconds', () => {
+    assert.equal(message('{"hooks":{"Stop":[{"command":"x","timeout":1e999}]}}'), 'sarathi.json Stop[0]: "timeout" must be a positive number of seconds');
+    assert.equal(message('{"hooks":{"Stop":[{"command":"x","timeout":-1}]}}'), 'sarathi.json Stop[0]: "timeout" must be a positive number of seconds');
+    assert.equal(message('{"hooks":{"Stop":[{"command":"x","timeout":0.5}]}}'), 'accepted');
+  });
+
+  it('takes a pattern that ends in a plain name as a pattern', () => {
+    const pattern = compileMatcher('Notebook.*Edit');
+    assert.equal(pattern('NotebookXEdit'), true);
+    assert.equal(pattern('Notebook.*Edit'), true);
+    assert.equal(compileMatcher('')('Anything'), true);
+    assert.throws(() => compileMatcher('('), (error: unknown) => error instanceof ConfigError && /^matcher: "matcher" is not a regular expression \(/.test(error.message));
+  });
+
+  it('gives names and patterns sorted, each once, no empty name, and all for an empty or "*" matcher', () => {
+    const config = parseConfig(
+      JSON.stringify({
+        hooks: {
+          A: [{ matcher: 'Write|', command: 'x' }, { matcher: 'Edit|Bash|Write', command: 'y' }],
+          B: [{ matcher: '', command: 'x' }, { matcher: 'Bash', command: 'y' }],
+          C: [{ matcher: '*', command: 'x' }],
+          D: [{ matcher: 'x.*y', command: 'x' }, { matcher: '^a$', command: 'y' }, { matcher: 'x.*y', command: 'z' }, { matcher: 'Read', command: 'w' }],
+        },
+      }),
+      'sarathi.json',
+      '/project',
+    );
+    assert.deepEqual(handlerMatchers(config, 'A'), { all: false, names: ['Bash', 'Edit', 'Write'], patterns: [] });
+    assert.deepEqual(handlerMatchers(config, 'B'), { all: true, names: ['Bash'], patterns: [] });
+    assert.deepEqual(handlerMatchers(config, 'C'), { all: true, names: [], patterns: [] });
+    assert.deepEqual(handlerMatchers(config, 'D'), { all: false, names: ['Read'], patterns: ['^a$', 'x.*y'] });
+  });
+
+  it('takes an absent, empty or "*" matcher, and only those, as matching all', () => {
+    assert.equal(matchesAll(undefined), true);
+    assert.equal(matchesAll(''), true);
+    assert.equal(matchesAll('*'), true);
+    for (const matcher of ['Bash', '.*', '**', ' ']) assert.equal(matchesAll(matcher), false, matcher);
+  });
+
+  it('gives no timeout for an event it does not list', () => {
+    const config = parseConfig('{"hooks":{}}', 'sarathi.json', '/project');
+    assert.equal(longestTimeout(config, 'Missing'), 0);
+  });
+
+  it('reads the file as UTF-8', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sarathi-config-'));
+    try {
+      const file = join(dir, 'sarathi.json');
+      writeFileSync(file, JSON.stringify({ hooks: {}, forbidEnv: { NO_ADVISOR: 'l’avis' } }));
+      assert.deepEqual(loadConfig(file, dir).forbidEnv, { NO_ADVISOR: 'l’avis' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -817,3 +817,229 @@ describe('SHELL-03 edges the mutation gate found unpinned', () => {
     ]);
   });
 });
+
+describe('SHELL-03 parser edges, finding by finding', () => {
+  /** A whole finding at `line` of SCRIPT. */
+  const at = (line: number, rule: string, message: string) => ({ check: 'SHELL-03', rule, file: SCRIPT, line, message });
+  /** Each `[text, findings]` row: `text` at SCRIPT gives exactly `findings`. */
+  const expectRows = (rows: ReadonlyArray<readonly [string, readonly object[]]>, path = SCRIPT, config = PITFALLS) => {
+    for (const [text, findings] of rows) assert.deepEqual(judgeText(path, text, config), findings, text);
+  };
+
+  it('takes an -I replacement out of quotes only when they enclose it whole', () => {
+    const rm = at(1, 'missing-double-dash', 'xargs appends paths to rm with no `--`; a path starting with - becomes an option');
+    expectRows([
+      ['git ls-files -z | xargs -0 -I a"{}" rm a{} --\n', []],
+      ['git ls-files -z | xargs -0 -I "{}"x rm {}x --\n', []],
+      ['git ls-files -z | xargs -0 -I x{}x rm {} --\n', []],
+      ['git ls-files -z | xargs -0 -I "{}" rm {} --\n', [rm]],
+      ["git ls-files -z | xargs -0 -I \"{ }\" rm '{ }' --\n", [rm]],
+    ]);
+  });
+
+  it('reads grep options as whole words: a long one by its full name, a short one from the start', () => {
+    const ere = at(1, 'grep-ere-perl-class', 'grep -E pattern uses \\s/\\d, which POSIX ERE and BSD grep do not define; use [[:space:]] or [0-9]');
+    expectRows([
+      [String.raw`grep -E --x--include '\s' f` + '\n', [ere]],
+      [String.raw`grep -E --include=*.sh '\s' f` + '\n', [ere]],
+      [String.raw`grep -E --x--file '\s' f` + '\n', [ere]],
+      [String.raw`grep --files-with-matches -E '\s' f` + '\n', [ere]],
+      [String.raw`grep -E --regexp '\s' -e y f` + '\n', [ere]],
+      [String.raw`grep -E --regexp="a\s b" f` + '\n', [ere]],
+      [String.raw`grep -E --file 'p\s' f` + '\n', []],
+      ['grep --regexp $FILES x\n', []],
+      [String.raw`grep a-E '\s'` + '\n', []],
+      // Only the first operand is the pattern.
+      [String.raw`grep -E x 'a\s'` + '\n', []],
+      // A redirection is no operand; a bare operator takes its target word.
+      [String.raw`grep -E "a>\s" f` + '\n', [ere]],
+      [String.raw`grep -E >out '\s' f` + '\n', [ere]],
+      [String.raw`grep -E 2>err '\s' f` + '\n', [ere]],
+      [String.raw`grep -E > out '\s' f` + '\n', [ere]],
+      [String.raw`grep -E 2> err '\s' f` + '\n', [ere]],
+      [String.raw`grep -E >> out '\s' f` + '\n', [ere]],
+      [String.raw`grep -E >x> '\s' f` + '\n', [ere]],
+    ]);
+  });
+
+  it('reads a grep pattern through ANSI-C, single and double quotes, closed or not', () => {
+    const ere = at(1, 'grep-ere-perl-class', 'grep -E pattern uses \\s/\\d, which POSIX ERE and BSD grep do not define; use [[:space:]] or [0-9]');
+    expectRows([
+      [String.raw`grep -E $'\ \s' f` + '\n', [ere]],
+      [String.raw`grep -E $'a\s' f` + '\n', [ere]],
+      [String.raw`grep -E $'\\s` + '\n', [ere]],
+      [String.raw`grep -E '\s` + '\n', [ere]],
+      [String.raw`grep -E "\ \s" f` + '\n', [ere]],
+      [String.raw`grep -E "\s` + '\n', [ere]],
+    ]);
+  });
+
+  it('reads xargs options up to the command word, and where its paths land', () => {
+    const rm = at(1, 'missing-double-dash', 'xargs appends paths to rm with no `--`; a path starting with - becomes an option');
+    expectRows([
+      // A long option takes no separate word.
+      ['git ls-files -z | xargs -0 --max-args rm\n', [rm]],
+      ['git ls-files -z | xargs -0 -I{} rm {} --\n', [rm]],
+      ['git ls-files -z | xargs -0 -I\n', []],
+      ['git ls-files -z | xargs -0 -- rm\n', [rm]],
+      // Without -I a fixed operand before `--` is no path.
+      ['git ls-files -z | xargs -0 grep -n undefined --\n', []],
+      // An -I replacement no operand holds puts no path before `--`.
+      ['git ls-files -z | xargs -0 -I {} rm -- x\n', []],
+      ["printf '%s\\0' a | xargs -0--no-run-if-empty echo\n", []],
+      ["printf '%s\\0' a | xargs -0 --verbose echo\n", []],
+      ["printf '%s\\0' a | xargs -0 -Id echo d\n", []],
+    ]);
+  });
+
+  it('finds the file lists that feed xargs, and NUL input in any cluster', () => {
+    const noNull = at(1, 'xargs-no-null', 'xargs splits a file list on blanks and quotes; feed it NUL-delimited paths (tr "\\n" "\\0" | xargs -0)');
+    expectRows([
+      ['git  diff --name-only | xargs cat --\n', [noNull]],
+      ['git -C dir diff --name-only | xargs cat --\n', [noNull]],
+      ['git -C  dir diff | xargs cat --\n', [noNull]],
+      ['git -C dir  diff | xargs cat --\n', [noNull]],
+      ["find . -name '*.sh' | xargs cat --\n", [noNull]],
+      ['grep  -l x . | xargs cat --\n', [noNull]],
+      ['grep -l x . | xargs cat --\n', [noNull]],
+      ['grep -rl x . | xargs cat --\n', [noNull]],
+      ["printf '%s\\n' $FILES | xargs cat --\n", [noNull]],
+      ["printf '%s\\n' $CHANGED_FILES | xargs cat --\n", [noNull]],
+      ['grep -n x . | xargs cat --\n', []],
+      ['git ls-files -z | xargs -t0 cat --\n', []],
+      ['git diff --name-only | xargs -E-0 cat --\n', [noNull]],
+      // Only what feeds xargs: a list it is handed as operands is no input.
+      ["printf 'a\\n' | xargs cat -- $FILES\n", []],
+    ]);
+  });
+
+  it('reads a grep operand as a list of paths only when the whole word expands to one', () => {
+    const grep = at(1, 'missing-double-dash', 'grep gets a list of paths with no `--`; a path starting with - becomes an option');
+    expectRows([
+      ['grep x x"${A[@]}"\n', []],
+      ['grep x "${A[@]}"x\n', []],
+      ['grep x x$FILES\n', []],
+      ['grep x $DIR/x\n', []],
+      ['grep x ${FILES[@]}\n', [grep]],
+      ['grep x $(ls)/x\n', []],
+      ['grep x x$(ls)\n', []],
+      ['grep x $(ls)\n', [grep]],
+      // An unquoted pattern variable is the pattern, not a path.
+      ['grep $PATTERN file.txt\n', []],
+    ]);
+  });
+
+  it('refuses process substitution under any one of the validator patterns', () => {
+    const text = 'diff <(sort a) <(sort b)\n';
+    expectRows([[text, []]], VALIDATOR, { id: 'SHELL-03', validatorPaths: [] });
+    expectRows(
+      [[text, [{ check: 'SHELL-03', rule: 'process-substitution-in-validator', file: VALIDATOR, line: 1, message: 'process substitution in a validator needs /dev/fd and hides the inner command status; use a here-string or temp file' }]]],
+      VALIDATOR,
+      { id: 'SHELL-03', validatorPaths: [/^scripts\/validations\//, /^scripts\/package-validations\//] },
+    );
+  });
+
+  it('reads fixed paths, devices and prefixes however they are spaced', () => {
+    const avd = at(1, 'machine-local-literal', 'literal emulator AVD name; take it from an environment variable or `emulator -list-avds`');
+    expectRows([
+      ['true; X=/tmp/x\n', [at(1, 'fixed-tmp-path', 'fixed /tmp path: concurrent runs collide and another user can pre-create it; use mktemp')]],
+      ['emulator -avd  Pixel_9 &\n', [avd]],
+      ['emulator -avd "Pixel_9" &\n', [avd]],
+      ['PATH="/opt/homebrew/bin:$PATH"; PREFIX="$(brew --prefix)"\n', []],
+      ['PATH="/opt/homebrew/bin:$PATH"; PREFIX="$(brew  --prefix)"\n', []],
+      ['[ -d  /opt/homebrew/bin ] && export PATH="/opt/homebrew/bin:$PATH"\n', []],
+    ]);
+  });
+
+  it('reads NVM_DIR assignments with or without export, and its uses', () => {
+    expectRows([
+      ['export NVM_DIR=${NVM_DIR:-$HOME/.nvm}\n', []],
+      ['NVM_DIR=$HOME/.nvm\n', [at(1, 'nvm-dir-no-default', 'NVM_DIR overwritten; keep an existing value with ${NVM_DIR:-$HOME/.nvm}')]],
+      ['[ -s "$NVM_DIR/nvm.sh" ] || . "$HOME/.nvm/nvm.sh"\n', []],
+    ]);
+  });
+
+  it("reads lockf's -k and -t from the start of each option word", () => {
+    const lockf = at(1, 'lockf-without-k', 'lockf without -k removes the lock file on exit, so concurrent runs can lock different inodes');
+    expectRows([
+      ['lockf -s -k x cmd\n', []],
+      ['lockf -st 5 -k x cmd\n', []],
+      ['lockf -t5 -k x cmd\n', []],
+      ['lockf -sk x cmd\n', []],
+      ['lockf -s-t -k x cmd\n', []],
+      ['lockf -s-k x cmd\n', [lockf]],
+      ['lockf -t 5\n', [lockf]],
+    ]);
+  });
+
+  it('tracks a read or date variable only where it is assigned', () => {
+    const hour = at(2, 'octal-arithmetic', 'arithmetic on HOUR (read input or date) without 10#: 08 and 09 are invalid octal');
+    expectRows([
+      ['[ -t 0 ] && read -r HOUR\necho $((HOUR + 1))\n', [hour]],
+      ['read -p"Hour? " HOUR\necho $((HOUR + 1))\n', [hour]],
+      ['read -r my-input HOUR\necho $((HOUR + 1))\n', [hour]],
+      ['read -rp Hour HOUR\necho $((Hour + 1))\n', []],
+      // A word that is no variable name names no variable.
+      ['read -r a-1\necho $((a-1))\n', []],
+      ['read -r\necho $((x-r))\n', []],
+      ['local HOUR=$(date +%H)\necho $((HOUR + 1))\n', [hour]],
+      ['HOUR=$( date +%H)\necho $((HOUR + 1))\n', [hour]],
+      ['HOUR=$(date  +%H)\necho $((HOUR + 1))\n', [hour]],
+      ['HOUR=$(date -u +%H)\necho $((HOUR + 1))\n', [hour]],
+    ]);
+  });
+
+  it('evaluates the arithmetic in strings, closed or not, as bash does', () => {
+    const hour = at(2, 'octal-arithmetic', 'arithmetic on HOUR (read input or date) without 10#: 08 and 09 are invalid octal');
+    const printed = (word: string): string => `HOUR=$(date +%H)\nprintf '%s\\n' ${word}\n`;
+    expectRows([
+      [printed(`"it's $((HOUR + 1))"`), [hour]],
+      [printed(String.raw`"a\ it's $((HOUR + 1))"`), [hour]],
+      [printed(String.raw`"a \"it's\" $((HOUR + 1))"`), [hour]],
+      [printed(`"it's $((HOUR + 1))`), [hour]],
+      [printed(String.raw`$'a\ b' $((HOUR + 1))`), [hour]],
+      [printed(String.raw`$'a\'b $((HOUR + 1))`), []],
+      [printed(`'$((HOUR + 1))`), []],
+      [printed(String.raw`"a\ b ((HOUR + 1))"`), []],
+      // Inside "…" an escape goes with its character, joining the name around it.
+      [printed(String.raw`"$((HO\ UR + 1))"`), [hour]],
+      [printed(`"((HOUR + 1))`), []],
+    ]);
+  });
+
+  it('reads dirname "$0" only as the argument dirname itself gets', () => {
+    const zero = at(2, 'dirname-dollar0-beside-bash-source', 'dirname "$0" beside BASH_SOURCE: when the file is sourced $0 is the caller; use ${BASH_SOURCE[0]}');
+    const beside = (line: string): string => `HERE="$(dirname "\${BASH_SOURCE[0]}")"\n${line}\n`;
+    expectRows([
+      [beside('cd "$(dirname $0)"'), [zero]],
+      [beside('dirname $0 | cat'), [zero]],
+      [beside('dirname "$0"'), [zero]],
+      [beside('dirname  "$0"'), [zero]],
+      [beside('dirname "$f"; echo "$0"'), []],
+    ]);
+  });
+
+  it('reads git worktree list through -C and any spacing', () => {
+    const list = at(1, 'worktree-list-no-porcelain', '`git worktree list` output is for people; parse `git worktree list --porcelain`');
+    expectRows([
+      ['git status && echo worktree list\n', []],
+      ['git  worktree list\n', [list]],
+      ['git -C  dir worktree list\n', [list]],
+      ["git -C 'my dir' worktree list\n", [list]],
+      ['git -C dir worktree list\n', [list]],
+      ['git -C dir  worktree list\n', [list]],
+      ['git worktree  list\n', [list]],
+      ['git worktree list -z --porcelain\n', []],
+    ]);
+  });
+
+  it('reads JSON keys only under grep -o, however the colon is spaced', () => {
+    const json = at(1, 'grep-json-key', 'grep -o over JSON keys breaks on reformatted or nested JSON; parse it with node or jq');
+    expectRows([
+      ["grep '\"version\":' package.json\n", []],
+      ["grep -o '\"version\" : \"[^\"]*\"' package.json\n", [json]],
+      [String.raw`grep -o '"version"\s:' package.json` + '\n', [json]],
+      ["grep -o '\"version\"[[:space:]]:' package.json\n", [json]],
+    ]);
+  });
+});

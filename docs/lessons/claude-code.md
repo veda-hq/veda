@@ -23,6 +23,7 @@ undoing another.
   descriptions say to call them only when the user asks. Have the user add
   `mcp__ccd_pr__get_status`, `mcp__ccd_pr__bind_pr` and `mcp__ccd_pr__set_monitor` to
   `permissions.allow` in user settings, and check that list first when denials recur.
+  <!-- held by: niyam onboard and doctor (onboard writes the three rules into the repository's .claude/settings.json; doctor reports any missing or denied); a repository niyam does not onboard is not checked -->
 - **Negative controls can be denied.** The classifier may deny running tests against code with
   a safety check deliberately switched off (a negative control), and sometimes broad typecheck
   runs. Restore the mutation at once, do not retry or route around it, and let the user choose
@@ -59,6 +60,7 @@ undoing another.
   are deferred (load them with ToolSearch first). Dev mods hot reload only at a turn end, so a
   Stop-blocking hook delays the reload. Headless probes must use `--setting-sources user` with
   Bash, Edit and Write disallowed, or project hooks can drive the probe to push.
+  <!-- when: content "\$\.(tool\.register|clock\.(after|every))\(" path "**/hooks/*.ts*" -->
 - **Dev-mod hot reload needs the skill.** A symlink under `~/.claude/dev-mods/<session-id>/`
   never loads a desktop mod by itself: the plugin-authoring skill must load in that session
   (Skill tool) to start the watch, and at turn end the app asks "Enable hot reloading for this
@@ -87,23 +89,42 @@ undoing another.
   and keep general-purpose for subagents that must edit, write or publish.
   <!-- when: tool "Agent|Task" input "^(?!.*\x22subagent_type\x22)|\x22subagent_type\x22:\x22general-purpose\x22" -->
 - **Standing context.** A bare tool name in `permissions.deny` (or `--disallowedTools`) removes
-  that tool's definition from every request's standing context, the cheapest prefix cut;
-  desktop-app MCP tools have no per-project switch. Auto-memory `MEMORY.md` loads only its first
-  200 lines or 25 KB and silently drops the rest, so fold one-line entries into topic notes.
+  that tool's definition from every request's standing context, the cheapest prefix cut; the
+  desktop app's own MCP tools have no per-project switch (claude-artifacts does). Auto-memory
+  `MEMORY.md` loads only its first 200 lines or 25 KB and silently drops the rest, so fold
+  one-line entries into topic notes.
   Measure standing cost from the first request's `message.usage` in the transcript.
 - **Deferred tools cost nothing.** In `/context`, the "MCP tools (deferred)" and "System tools
   (deferred)" rows are not part of the reported total, so disabling a deferred MCP server saves
   nothing; only eager schemas in the system prompt cost tokens. To count real tool use across
   `~/.claude/projects/**/*.jsonl`, grep for `"name":"<tool>","input"` (the `,"input"` suffix
-  marks a tool use, not a definition). Desktop-app MCP servers are injected by the app runtime
-  and cannot be toggled from `claude mcp` or any settings file.
+  marks a tool use, not a definition). The desktop app's own MCP servers (browser pane,
+  visualize, `ccd_*`) are injected by the app runtime and cannot be toggled from `claude mcp` or
+  any settings file; claude-artifacts is the CLI's own (next item).
 - **The desktop app runs its own CLI.** The desktop app runs a bundled CLI under
   `~/Library/Application Support/Claude/claude-code/<ver>/`, not the terminal one. Probe it with
   `claude -p --output-format stream-json --verbose --strict-mcp-config` (init lists tools, the
   result has usage) and isolate A/B runs with `--setting-sources user,local`. A bare name in
   `permissions.deny` blocks calls in an open session at once, but definitions drop only in a new
-  session, and desktop-provided MCP tools keep their definitions even then; disable connectors
-  with the session connector toggle instead.
+  session. The session connector toggle turns claude.ai connectors on or off; it lists
+  claude-artifacts as kind `other` and refuses to toggle it. A desktop session in a worktree
+  starts with `--project-config-root` set to the main checkout, and reads `settings.json` and
+  `settings.local.json` from there, not from the worktree: three 2026-11-27 probes that denied
+  `mcp__claude-artifacts` and `Artifact` in the worktree's files each still got the server's
+  seven eager tools. The CLI adds claude-artifacts itself, and skips it when the built-in
+  `Artifact` tool is denied (`--debug` writes `Artifacts MCP server not added:
+  artifact_tool_denied (deny_rule)` to `~/.claude/debug/<session>.txt`). A project whose
+  settings deny `Artifact` gets no server, tool names or instructions in any session, where the
+  seven otherwise cost about 6,000 tokens a request. To drop it for a project, deny `Artifact`
+  in the main checkout's project settings; that also drops the built-in `Artifact` tool, and
+  `sarathi page` still publishes, since its sub-session loads no project settings. A deny of
+  `mcp__claude-artifacts` alone leaves the server connected; in a `-p` run it removes the
+  tools from init, and in a desktop session it is untested. To probe this, run the bundled CLI
+  with `CLAUDE_CODE_ARTIFACT=1` (`-p` leaves Artifact off: `sdk_default_off`) and without
+  `--strict-mcp-config`, which also skips the server; init then comes sooner, before the
+  claude.ai connectors have loaded. Desktop transcripts record the definitions a session
+  received in `attachment.tools`, or in a `deferred_tools_delta`'s `surfacedDefinitions` when
+  the server connects after the first request, so read them there.
 - **Transcript usage repeats per block.** JSONL transcripts write one line per assistant content
   block and repeat that API response's usage on each line under the same `requestId`, so
   per-line summation over-counts cost about 1.7x. In subagent transcripts `output_tokens` is a
@@ -140,6 +161,7 @@ undoing another.
 - **The sync tool's default base can be stale.** In a reused worktree, the sync-with-base-branch
   tool defaults to the branch the worktree was first cut from, which may since have been
   deleted, and fails at fetch; always pass base `main`.
+  <!-- held by: kavach tool guard, rule sync-base-on-origin (warns, then refuses, the sync-with-base-branch tool with no base, or a base origin lacks) -->
 - **A `cd` into an additional working directory lasts.** Claude Code keeps the shell's folder
   for later calls when it ends inside a working directory, and the session's additional
   working directories count, not only its worktree. Subagents start there too. In a folder no
@@ -153,6 +175,7 @@ undoing another.
   resolves from the main checkout's `.claude` directory, not the worktree's, so a branch-local
   script edit is silently ignored. Launch workflows with an absolute `scriptPath` into the
   worktree.
+  <!-- held by: kavach tool guard, rule workflow-name-in-worktree (warns, then refuses, a Workflow call by name from a worktree whose copy of the script differs from the main checkout's) -->
 - **Named previews resolve from the main checkout.** `preview_start({name})` reads the main
   checkout's `launch.json`, so a worktree edit is ignored, and it has no `scriptPath`
   equivalent: a worktree dev server cannot be previewed while the main checkout holds the same

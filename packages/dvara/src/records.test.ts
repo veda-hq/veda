@@ -16,6 +16,10 @@ describe("parseRecords", () => {
       "proof\ttests\treused\t120",
       "proof\ttests\tran\tjunk",
       "proof-reason\ttests\tunchanged\t5\t\tInfinity",
+      "failed\tlint",
+      "held\tmutation\tthe tests failed",
+      "failed\tlint",
+      "skipped\tios\tno\tsimulator",
       "something-else\tx",
       "",
     ].join("\n");
@@ -41,12 +45,80 @@ describe("parseRecords", () => {
         previousExecutionMs: null,
       },
     ]);
+    // One entry per refusal, in order: a stage that refused twice is listed twice.
+    assert.deepEqual(records.failed, ["lint", "lint"]);
+    assert.deepEqual(records.held, [
+      { check: "mutation", reason: "the tests failed" },
+    ]);
+    // A reason is free text: a tab inside it stays in it.
+    assert.deepEqual(records.skipped, [
+      { check: "ios", reason: "no\tsimulator" },
+    ]);
+  });
+
+  it("has every list empty without records, as with no file at all", () => {
+    for (const text of [null, "", "refs-source\tstdin"]) {
+      const { failed, held, skipped, proof, proofDiagnostics, turns } =
+        parseRecords(text);
+      assert.deepEqual(
+        { failed, held, skipped, proof, proofDiagnostics, turns },
+        { failed: [], held: [], skipped: [], proof: [], proofDiagnostics: [], turns: [] },
+      );
+    }
+  });
+
+  it("parses each heavy-work turn a stage asked for, in order", () => {
+    const records = parseRecords(
+      [
+        "turn\tmutation\tmutation gate\tpush\tshared\tenforce\t1200\t1200\t0\t0",
+        "turn\tandroid\tflows\tpush\texclusive\trecord\t0\t\t1\t1",
+        "turn",
+      ].join("\n"),
+    );
+    assert.deepEqual(records.turns, [
+      {
+        stage: "mutation",
+        label: "mutation gate",
+        class: "push",
+        width: "shared",
+        mode: "enforce",
+        waitedMs: 1200,
+        wouldWaitMs: 1200,
+        ranAnyway: false,
+        nested: false,
+      },
+      {
+        stage: "android",
+        label: "flows",
+        class: "push",
+        width: "exclusive",
+        mode: "record",
+        waitedMs: 0,
+        wouldWaitMs: null,
+        ranAnyway: true,
+        nested: true,
+      },
+      {
+        stage: "",
+        label: "",
+        class: "",
+        width: "",
+        mode: "",
+        waitedMs: null,
+        wouldWaitMs: null,
+        ranAnyway: false,
+        nested: false,
+      },
+    ]);
   });
 
   it("fills missing fields with empty text", () => {
     const records = parseRecords(
-      "refs-source\nref\nstage-input\nproof\nproof-reason",
+      "refs-source\nref\nstage-input\nproof\nproof-reason\nfailed\nheld\nskipped\tx",
     );
+    assert.deepEqual(records.failed, [""]);
+    assert.deepEqual(records.held, [{ check: "", reason: "" }]);
+    assert.deepEqual(records.skipped, [{ check: "x", reason: "" }]);
     assert.deepEqual(records.pushed, {
       source: "",
       refs: [{ local: "", remote: "" }],
@@ -80,6 +152,12 @@ describe("parseStages", () => {
     assert.deepEqual(parseStages("1\tlint", 3000), [
       { name: "runtime-selection", startMs: 0 },
       { name: "lint", startMs: 4000 },
+    ]);
+  });
+
+  it("reads no stage from blank space around the markers", () => {
+    assert.deepEqual(parseStages("  \n1\tlint\n \t \n", 0), [
+      { name: "lint", startMs: 1000 },
     ]);
   });
 

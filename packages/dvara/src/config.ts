@@ -38,7 +38,11 @@ export interface Config {
   readonly historyDir: string;
   /** Hooks whose passing output is reduced to one line. */
   readonly quietHooks: readonly string[];
-  /** A watchdog module to attach to each run (see Watchdog in supervisor.ts), relative to the root; none by default. */
+  /**
+   * The watchdog to attach to each run: `"dvara"` for the built-in one
+   * (watchdog.ts), else a watchdog module's path relative to the root (see
+   * Watchdog in supervisor.ts); none by default.
+   */
   readonly watchdog: string | null;
   /**
    * Refs tried in order for the base a run is judged against. To the record
@@ -78,6 +82,9 @@ export const DEFAULTS: Config = {
 };
 
 export const CONFIG_FILE = ".dvara.json";
+
+/** The `watchdog` value that names dvara's built-in watchdog; any other string is a path. */
+export const BUILT_IN_WATCHDOG = "dvara";
 
 /** The config file's name relative to the root, as `loadConfig` reads it. */
 export const configName = (env: NodeJS.ProcessEnv): string =>
@@ -139,19 +146,13 @@ const parseRecordsConfig = (value: unknown): RecordsConfig => {
   if ("baseline" in value) {
     const path = value.baseline;
     // Compared with the paths git prints: `./a/../b.json` is `b.json`. A
-    // folder (`.`, `archive/`) names no tracked file, so it is no baseline.
-    const normal = typeof path === "string" ? posix.normalize(path) : "";
-    if (
-      typeof path !== "string" ||
-      path === "" ||
-      isAbsolute(path) ||
-      escapes(path) ||
-      normal === "." ||
-      normal.endsWith("/")
-    )
-      throw new Error(
-        "records.baseline must be a file path inside the repository",
-      );
+    // folder (``, `.`, `archive/`) names no tracked file, so it is no
+    // baseline.
+    const invalid = "records.baseline must be a file path inside the repository";
+    if (typeof path !== "string" || isAbsolute(path) || escapes(path))
+      throw new Error(invalid);
+    const normal = posix.normalize(path);
+    if (normal === "." || normal.endsWith("/")) throw new Error(invalid);
     records.baseline = normal;
   }
   if ("skip" in value) records.skip = repoPaths(value.skip, "records.skip");
@@ -221,7 +222,9 @@ export const parseConfig = (text: string): Config => {
     config.quietHooks = strings(entries.quietHooks, "quietHooks");
   if ("watchdog" in entries) {
     if (entries.watchdog !== null && typeof entries.watchdog !== "string")
-      throw new Error("watchdog must be a path or null");
+      throw new Error(
+        `watchdog must be "${BUILT_IN_WATCHDOG}", a path or null`,
+      );
     config.watchdog = entries.watchdog;
   }
   if ("baseRefs" in entries)
@@ -275,7 +278,8 @@ export const loadConfig = (root: string, env: NodeJS.ProcessEnv): Config => {
   const path = resolve(root, env.DVARA_CONFIG || CONFIG_FILE);
   let text: string;
   try {
-    text = readFileSync(path, "utf8");
+    // A Buffer's toString reads UTF-8, as JSON.parse would read the Buffer itself.
+    text = readFileSync(path).toString();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && !env.DVARA_CONFIG)
       return DEFAULTS;

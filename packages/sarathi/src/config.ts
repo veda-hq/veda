@@ -52,8 +52,9 @@ export interface Config {
 export const DEFAULT_TIMEOUT_SECONDS = 60;
 
 const ENTRY_KEYS = new Set(['matcher', 'command', 'guard', 'timeout', 'failClosed']);
-// `worktree` holds `sarathi worktree`'s settings, read and checked by worktree/settings.ts.
-const TOP_KEYS = new Set(['$schema', 'kavach', 'hooks', 'forbidEnv', 'worktree']);
+// `worktree` holds `sarathi worktree`'s settings, read and checked by worktree/settings.ts;
+// `where` holds `sarathi where`'s, read and checked by where/where.ts.
+const TOP_KEYS = new Set(['$schema', 'kavach', 'hooks', 'forbidEnv', 'worktree', 'where']);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const KAVACH_KEYS = new Set(['config', 'python']);
 const PLAIN = /^[\w|-]+$/;
@@ -73,7 +74,8 @@ function rejectUnknownKeys(value: Record<string, unknown>, known: ReadonlySet<st
 
 /** Claude Code's matcher rules: absent, empty or `*` match all; plain names and `A|B` match exactly; anything else is a regular expression. */
 export function compileMatcher(matcher: string | undefined, where = 'matcher'): (target: string) => boolean {
-  if (matcher === undefined || matcher === '' || matcher === '*') return () => true;
+  // An empty matcher is the empty regular expression below, which matches every target.
+  if (matcher === undefined || matcher === '*') return () => true;
   if (PLAIN.test(matcher)) {
     const names = new Set(matcher.split('|'));
     return target => names.has(target);
@@ -101,13 +103,15 @@ function parseEntry(raw: unknown, where: string): Entry {
   if ((command === undefined) === (guard === undefined)) {
     throw new ConfigError(`${where}: give exactly one of "command" and "guard"`);
   }
-  if (timeout !== undefined && (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0)) {
+  // Number.isFinite is false for anything but a finite number, a string of digits included.
+  if (timeout !== undefined && (!Number.isFinite(timeout) || (timeout as number) <= 0)) {
     throw new ConfigError(`${where}: "timeout" must be a positive number of seconds`);
   }
   if (failClosed !== undefined && typeof failClosed !== 'boolean') {
     throw new ConfigError(`${where}: "failClosed" must be true or false`);
   }
-  if (typeof matcher === 'string') compileMatcher(matcher, where);
+  // Refuses a matcher that does not compile; an absent one matches every target.
+  compileMatcher(matcher as string | undefined, where);
   return {
     ...(typeof matcher === 'string' ? { matcher } : {}),
     ...(typeof command === 'string' ? { command } : {}),
@@ -168,9 +172,10 @@ export function parseConfig(text: string, path: string, root: string): Config {
 export function loadConfig(path: string, root: string): Config {
   let text: string;
   try {
-    text = readFileSync(path, 'utf8');
+    text = String(readFileSync(path));
   } catch (error) {
-    throw new ConfigError(`cannot read ${path} (${(error as NodeJS.ErrnoException).code ?? 'error'})`);
+    // A failed read always carries its errno code.
+    throw new ConfigError(`cannot read ${path} (${String((error as NodeJS.ErrnoException).code)})`);
   }
   return parseConfig(text, path, root);
 }
@@ -180,19 +185,33 @@ export function entriesFor(config: Config, event: string, target: string): Entry
   return (config.hooks[event] ?? []).filter(entry => compileMatcher(entry.matcher)(target));
 }
 
-/**
- * The matcher the one settings entry for `event` needs so that every entry here
- * can fire: the union of their names, or `undefined` (all) when one entry
- * matches all or uses a regular expression.
- */
-export function settingsMatcher(config: Config, event: string): string | undefined {
+/** Does a matcher match every target? Absent, empty and `*` do. */
+export function matchesAll(matcher: string | undefined): boolean {
+  return matcher === undefined || matcher === '' || matcher === '*';
+}
+
+/** What the settings must run sarathi for, so that every entry for an event can fire. */
+export interface HandlerMatchers {
+  /** An entry matches every target. */
+  readonly all: boolean;
+  /** The plain names the entries match, sorted, none empty. */
+  readonly names: readonly string[];
+  /** The regular expressions the entries match, as written, sorted, each once. */
+  readonly patterns: readonly string[];
+}
+
+/** The matchers `event`'s entries use, split into all, plain names and regular expressions. */
+export function handlerMatchers(config: Config, event: string): HandlerMatchers {
+  let all = false;
   const names = new Set<string>();
-  for (const entry of config.hooks[event] ?? []) {
-    const matcher = entry.matcher;
-    if (matcher === undefined || matcher === '' || matcher === '*' || !PLAIN.test(matcher)) return undefined;
-    for (const name of matcher.split('|')) names.add(name);
+  const patterns = new Set<string>();
+  for (const { matcher } of config.hooks[event] ?? []) {
+    if (matchesAll(matcher)) all = true;
+    else if (PLAIN.test(matcher as string)) for (const name of (matcher as string).split('|')) names.add(name);
+    else patterns.add(matcher as string);
   }
-  return [...names].sort().join('|');
+  names.delete('');
+  return { all, names: [...names].sort(), patterns: [...patterns].sort() };
 }
 
 /** Is a variable set, as a switch reads it? Absent, empty, `0` and `false` are off. */
@@ -203,10 +222,7 @@ export function isOn(value: string | undefined): boolean {
 /** The forbidden variables `env` sets, each with why. */
 export function forbiddenSet(config: Config, env: Readonly<Record<string, string | undefined>>): Array<readonly [string, string]> {
   // Only the environment's own string values: `toString` is a legal name an unset variable must not inherit.
-  return Object.entries(config.forbidEnv).filter(([name]) => {
-    const value = Object.hasOwn(env, name) ? env[name] : undefined;
-    return typeof value === 'string' && isOn(value);
-  });
+  return Object.entries(config.forbidEnv).filter(([name]) => isOn(Object.hasOwn(env, name) ? env[name] : undefined));
 }
 
 /** The longest timeout among an event's entries, in seconds. */

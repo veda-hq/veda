@@ -74,7 +74,17 @@ that cannot be read refuses `PreToolUse` and only warns on other events.
 `sarathi check --settings .claude/settings.json` proves the settings run
 sarathi for every event the list names, with a matcher that lets every
 handler fire and a timeout at least the longest handler's. Run it in the
-project's tests.
+project's tests. An event may have more than one settings entry that runs
+sarathi, each held to that timeout, but no tool two of them cover: sarathi
+would run twice. A handler's regular expression is covered only by an entry
+with that same matcher, or one with none, since whether one pattern covers
+another cannot be proved. So a handler matched by suffix gets an entry of its
+own beside the plain names:
+
+```json
+{ "matcher": "^mcp__.+__(publish_version|publish_files|edit_version)$",
+  "hooks": [{ "type": "command", "command": "npx --no-install sarathi hook PreToolUse", "timeout": 70 }] }
+```
 
 ### Handlers it carries
 
@@ -96,8 +106,10 @@ folder, which holds handlers any TypeScript repository can list:
 | `researcher-report.sh` | PreToolUse `SubagentHandback`; SubagentStop `^sarathi:researcher$` | Sends the plugin's `sarathi:researcher` report back when it has no Verdict line, a Settled or Conflicting verdict with no claims, or a claim without its source and read date ("The researcher's report"). |
 | `lessons.sh` | PreToolUse `Bash\|Edit\|Write\|Agent\|Task\|mcp__ccd_session__start_session`; PostToolUseFailure | Shows a lesson whose `when` line matches the call ("Lessons at their moment"). Never blocks. |
 | `autofix-watch.sh` | PostToolUse `Bash\|mcp__ccd_pr__set_monitor\|mcp__ccd_pr__get_status\|mcp__ccd_turn__wrap_up`; PostToolUseFailure `mcp__ccd_pr__set_monitor` | Lists every pull request the session opens and tells the model, in its context, about each open one that Auto-fix is not on for ("Auto-fix for every pull request"). Never blocks. |
+| `action-box.sh` | PreToolUse `^mcp__.+__(publish_version\|publish_files\|edit_version)$` | Refuses a session's direct claude.ai publish whose page has no whole action box ("Pages"). List it with `"failClosed": true`. |
 | `worktree-archive.sh` | PreToolUse `ExitWorktree` (and Codex's `set_thread_archived`) | Denies removing or archiving the session's worktree while `sarathi worktree archive-check` finds work that would be lost ("Worktrees"). List it with `"failClosed": true`. |
 | `services-reap.sh` | SessionStart | Starts `sarathi services reap` detached, output discarded, when `docker` is on PATH: deleted worktrees' services go ("Services"). Never blocks; always exits 0. |
+| `worktree-hooks-path.sh` | SessionStart | Clears a worktree-scoped `core.hooksPath` in the session's checkout, which tools that create worktrees write as an absolute path to another checkout's hooks, so the repository's shared value applies again ("Worktrees"). Acts only when `extensions.worktreeConfig` is on, since without it there is no scoped value. Clears an empty value too: under `hooksPath =` git runs no hooks at all. Says what it cleared, or, when the key is still there after the clear, warns with its value and the `config.worktree` path; always exits 0. |
 
 They act on the session's checkout, the git toplevel of the event's `cwd`:
 the desktop app runs a worktree session's hooks with `$CLAUDE_PROJECT_DIR`
@@ -134,9 +146,11 @@ settled a question, so it checks that a look happened, not what it found.
   session's own. A question is held when it
   names alternatives ("which", "or", "how should", "either"). "… or not?" and
   a bare "A/B" do not count, since no buttons tell a pair from a path. A
-  yes/no question that names no alternative ("Force-push to main?", "Delete
-  the branch?") lets the turn end at once. An irreversible step asked as a choice ("Delete the branch or
-  keep it?") is held once, as a `wrap_up` ask is.
+  yes/no question that names no alternative ("Force-push to main?", "Publish
+  v1.0.0?") lets the turn end at once. An irreversible step asked as a choice
+  ("Publish v1.0.0 or wait?") is held once, as a `wrap_up` ask is. A branch
+  the session pushed is not the owner's step: it deletes its own superseded
+  or closed branches itself.
 - **Research:** since the owner's last message, a `WebSearch`, a `WebFetch`,
   a browser page read (`…Claude_Browser__get_page_text`, `read_page`,
   `navigate`), or an `Agent`/`Task` launch of `researcher`,
@@ -318,6 +332,45 @@ rows and task reports included), not from the handler's, so the sample
 does not lean on the rule it tests. Counting a task report as no prompt drops 11 nudges
 there, each a repeat of an ask already standing.
 
+**Links in asks.** The owner opens an ask from the sidebar, the phone or the
+needs-you band, where a bare `#376` opens nothing. So every ask names each
+GitHub issue, pull request or comment it refers to by its full URL, and the
+handler checks that before anything else, research, a look or a declared
+kind included:
+
+- **A bare reference** is `#N`, `owner/repo#N`, `PR`, `pull request`,
+  `issue` or `comment` followed by a number (`PR 382`, `comment 7068450411`),
+  or a comment fragment on its own (`#issuecomment-N`, `discussion_rN`),
+  read with the URLs taken out. A `github.com` URL in the same ask covers
+  it when its path is an owner/repository resource carrying that number
+  (`/<owner>/<repo>/issues/N`, `/pull/N`, `/discussions/N`), or its
+  fragment carries it (`#issuecomment-N`, `#discussion_rN` and the like), so
+  `#376 (https://…/issues/376)` and `[veda-hq/veda#376](https://…/issues/376)`
+  pass. A search or a query string covers nothing.
+- **On PreToolUse**, an `AskUserQuestion` (questions, headers, options) or a
+  `wrap_up` with an `ask` (its buttons too, and a URL in its `recap` covers,
+  since the ask holds 100 characters) is refused with `BLOCKED: give the full
+  link.`, naming the references. Every ask is checked, a go-ahead included,
+  and a repeat is refused too: the fix is always to hand, and a number that
+  names nothing on GitHub is reworded (option 1, not #1).
+- **On Stop**, the closing message's asking sentences are read, fenced code,
+  quoted lines, inline code and "quoted text" out: a sentence that opens on
+  an imperative (👍, approve, read, look at, check, open, review, react,
+  merge, close, answer, confirm, decide, reply), holds a 👍, `please`, a could-you, `needs you` or
+  a your-approval, or holds a question mark. A line that opens `Needs you:`
+  or ends on a question is read whole, so "PR #382 is green. Merge it?" is
+  held; "Fixed in #383." with "Anything else?" in its own paragraph is not,
+  and neither is a question answered on its own line. A URL anywhere in
+  the message covers. The turn goes on once with `additionalContext` that
+  starts `give the full link.` and quotes the sentences; where no `wrap_up`
+  carried an ask, it also says to file one. This comes before the nudge
+  above and the research hold, which that continuation skips. A report that
+  only mentions `#383` ends the turn.
+
+Each refusal is a line in the ask log, `outcome: "held: bare reference"`,
+with the references in `refs`. The rule is Alok's, from a slip of
+2026-11-22: "👍 the Guards Proposal on #376 (comment 7068450411)".
+
 A project lists it in `.claude/sarathi.json`, beside its other `PreToolUse`
 and `Stop` handlers:
 
@@ -485,10 +538,10 @@ matcher is anchored for an exact match, as the hooks reference advises
 ([SubagentStart](https://code.claude.com/docs/en/hooks#subagentstart)). It
 widens its settings' `PreToolUse` matcher to include `SubagentHandback`. It
 also gives the settings a `SubagentStop` entry that runs
-`npx --no-install sarathi hook SubagentStop`, with no matcher and a timeout
-of at least 10 s: `sarathi check` cannot prove that a narrower settings
-matcher covers a regular expression, so it refuses one. `sarathi check` says
-when either entry is missing or too narrow.
+`npx --no-install sarathi hook SubagentStop`, with no matcher or
+`^sarathi:researcher$` itself, and a timeout of at least 10 s: `sarathi check`
+counts a regular expression covered only by an entry with that same matcher,
+or none. `sarathi check` says when either entry is missing or too narrow.
 
 ### Auto-fix for every pull request
 
@@ -624,9 +677,12 @@ events are left alone. It acts only on events the settings route to sarathi.
 ## Pages
 
 `sarathi page` publishes, reads and answers claude.ai pages (Artifacts) for a
-session that does not carry the Artifact tools. Their definitions cost about
-11,000 tokens per request, so a project can deny them in its settings and
-still publish:
+session that does not carry the Artifact tools. In the desktop app the
+claude-artifacts server's seven eager tools come to 22,800 characters,
+roughly 6,000 tokens, per request (2026-11-27). Denying the built-in
+`Artifact` tool in the main checkout's project settings keeps the CLI from
+adding that server at all (the Claude Code lessons say how and why). A
+session without them still publishes:
 
 ```sh
 sarathi page <page.html> [--title T] [--description D] [--icon I]
@@ -637,9 +693,11 @@ sarathi page --reply <artifact> --thread <id> --text-file <file> [--resolve]
 ```
 
 Each job runs in a one-off `claude -p` session, in a new scratch directory
-outside the project, so it loads no project settings. It gets only the tools
-the job needs, and its success is judged by what those tools returned, not by
-what the session says. It prints the page URL, the threads, the saved path or
+outside the project, so it loads no project settings. It runs on Sonnet and
+starts with only the tools the job needs (`--tools`, with `ArtifactData`
+denied), about 20,000 tokens where the full tool list took 38,000. Its
+success is judged by what those tools returned, not by what the session
+says. It prints the page URL, the threads, the saved path or
 the reply's outcome.
 
 **Updating a page someone may have changed.** Comment threads answered by
@@ -662,6 +720,21 @@ saying what happens if they do nothing. A link that opens a GitHub list (a
 search, a label, a project board) stands only beside links marked
 `data-action-item`, one per item. A page without a whole box is refused
 before any session starts.
+
+**Publishing directly.** A session that carries the claude-artifacts tools
+can publish without `sarathi page`, and their `base_version` gives it the
+compare-and-set `sarathi page` lacks. The `action-box.sh` handler holds those
+calls to the same box. It matches the tools by suffix
+(`^mcp__.+__(publish_version|publish_files|edit_version)$`), since a server's
+id can change when it reconnects. It judges `publish_version`'s `content`,
+and each file `publish_files` serves as `index.html`, read from its `path`; a
+republish that sends no `index.html` passes, and one it cannot read is
+refused. `edit_version` never carries the live page, so on the page (no
+`path`, or `index.html`) it refuses only an edit that takes out a
+`data-action-box`, `data-action-link` or `data-if-silent`: one that keeps
+every marker but empties the link passes, and so does an edit to a page that
+had no box. A refusal names what is missing, as `sarathi page` does, and a
+fault refuses too.
 
 **When the account is at its usage limit**, a publish prints `NOT PUBLISHED`
 and a local file URL of the page to open in the browser, and exits 0; a read, comments or reply exits 1
@@ -693,6 +766,11 @@ recovery ref first, and moves commits made after the merge to a successor
 branch. `archive-check` lists every blocker: changes, a git operation,
 ignored files other than rebuildable caches, work not in origin/main.
 
+`sarathi worktree pick` lists the worktrees whose folders still exist on
+stderr, asks for a number and prints only the chosen path, since no
+subprocess can `cd` its shell;
+`sarathi worktree pick --shell` prints the `wt` shell function that does.
+
 Settings are the `worktree` object of `.claude/sarathi.json`:
 
 ```json
@@ -703,7 +781,69 @@ Settings are the `worktree` object of `.claude/sarathi.json`:
 recovery refs (`refs/<name>/lifecycle/…`); `owner` is who may discard
 scratch files; `cloudCheck` confirms a cloud session (exit 0), else
 `CLAUDE_CODE_REMOTE=true` alone does; `services` names the services file
-("Services"). All four are optional.
+("Services"); `cleanup` says what `sarathi worktree cleanup` may touch
+(below). All are optional.
+
+### Cleanup
+
+`sarathi worktree cleanup [--dry-run]` frees the disk that worktrees and
+their tooling leave behind, from any checkout of the repository. It runs
+nine steps in turn; a failed step is reported and the next one still runs.
+`--dry-run` prints what each step would remove and removes nothing. It
+exits 0 when every step succeeded or was skipped, 1 when any failed, 2 for
+a bad flag. It reads the primary checkout's settings first; settings it
+cannot read stop it before any step.
+
+1. **Leftover worktrees**: only those Claude Code made (a `CLAUDE_BASE`
+   marker in the gitdir), idle three days, unlocked, with nothing
+   uncommitted or untracked, HEAD on a remote branch, and no process or
+   running services in them. Ignored files no other checkout holds are
+   copied to `.git/<name>/worktree-archive/<worktree>` first. The desktop
+   app's own session worktrees and other agents' are never removed.
+2. **The worktree archive**: folders 30 days past their last copy go, then
+   the oldest while it holds over 10 GB.
+3. **`git worktree prune`**: registrations whose folder is gone.
+4. **git-ai folders** for worktrees nothing names any more.
+5. **Idle app worktrees**: after 14 idle days, only their rebuildable
+   output (`node_modules`, build folders, `ios/Pods`) goes; folder and
+   branch stay.
+6. **Docker**: the hourly sweep of `sarathi services prune`, run in-process
+   (it needs `worktree.services`; without one only this part is skipped),
+   then every unused build-cache record. No daemon: skipped.
+7. **Docker Desktop's staged update**, when no Docker Desktop process runs.
+8. **Android NDKs** no listed checkout's build.gradle pins.
+9. **Caches**: `pnpm store prune`, unavailable simulators, `brew cleanup`,
+   the primary checkout's build output and Gradle's caches.
+
+Steps 1 to 6 and the pnpm store run for every project. The rest is off
+until `worktree.cleanup` turns it on; an off step or part is reported as
+skipped, "off in .claude/sarathi.json", never failed:
+
+| Setting | Switches on |
+| --- | --- |
+| `primaryBuilt` | step 9 deletes these paths of the primary checkout, when no process works in it and no Gradle runs |
+| `nestedCopies` | a regular expression for a worktree's nested copies (paths from it), which steps 1 and 5 remove with it; without one, a worktree inside another keeps its parent |
+| `machine.dockerDesktopUpdate` | step 7 |
+| `machine.androidNdk` | step 8, reading the pins from this build.gradle in each checkout |
+| `machine.gradleCaches` | step 9's `~/.gradle/caches`, when no Gradle daemon or build runs |
+| `machine.simulators` | step 9's `xcrun simctl delete unavailable`, on macOS |
+| `machine.brew` | step 9's `brew cleanup` |
+
+Paths are relative, inside the checkout and outside `.git`. For example:
+
+```json
+{
+  "worktree": {
+    "name": "acme",
+    "services": "services.json",
+    "cleanup": {
+      "primaryBuilt": [".turbo", "android/app/build"],
+      "nestedCopies": "^\\.wt\\/copy$",
+      "machine": { "androidNdk": "android/build.gradle", "gradleCaches": true, "brew": true }
+    }
+  }
+}
+```
 
 ## Services
 
@@ -798,8 +938,75 @@ or it is an hour old. It skips a stopped OrbStack rather than waking it, and
 records each sweep that did something in
 `<git common dir>/<worktree.name>-services-reaper.log`.
 
+**The hourly Docker prune** (macOS). `sarathi services prune install`
+registers a launchd agent, `com.<worktree.name>.docker-prune`, that sweeps
+Docker every hour: the reaper's step (in-process, through the same `docker`),
+stopped containers, unused images the primary checkout's code does not name,
+anonymous volumes, worktree volumes whose labelled root is gone, build cache
+(one-off layers after an hour, reused ones after three days, 40 GB at most)
+and networks. Anything touched in the last hour is kept, and so is an image
+whose build or tag time does not read as a time.
+
+```sh
+sarathi services prune install      # copy the runtime out, snapshot the settings, register the agent
+sarathi services prune run --dry-run   # print what one sweep would remove; only reads reach Docker
+sarathi services prune run-now|status|uninstall
+```
+
+launchd runs a copy, in `~/Library/Application Support/<Name>/DockerPrune`
+(`<Name>` is `worktree.name` capitalised), never the checkout: the compiled
+modules the sweep needs, which use Node built-ins only, and `settings.json`,
+a snapshot of `worktree.name`, the services file's `project` and `rootLabel`,
+and the primary checkout. A change to any of them needs another `install`.
+Each sweep is a JSON line in that folder's `prune.log` (moved to `.1` past
+1 MB); a sweep with no Docker daemon is logged as skipped. `--docker` names
+the binary, and `--settings` a snapshot to read instead of the checkout.
+
 The live-service tests start real containers, so they run only with
 `SARATHI_LIVE_SERVICES=required` and a Docker daemon.
+
+## Where
+
+`sarathi where` answers "what does this module sit next to" and "what
+depends on it" from the project's module graph, so a session finds out
+without opening files. It runs the project's own dependency-cruiser,
+`node_modules/.bin/depcruise` at the repository root, so sarathi adds no
+dependency; a checkout without it gets a refusal that names the binary. It
+passes `--cache`, which dependency-cruiser has had since 11.14.
+
+```sh
+sarathi where discount-engine/index             # direct neighbours (--depth N for more)
+sarathi where discount-engine/index --reaches   # everything that depends on it, transitively
+sarathi where --affected origin/main            # changed since the revision (default main), and what reaches it
+```
+
+`--scope DIR` limits the cruise, from the repository root (repeatable,
+default `apps packages`; a folder that starts with `-` is refused, since
+depcruise would read it as an option), and `--max N` the edges printed (default 60). The
+answer is one `a → b` edge per line, deduplicated and sorted, then
+`… N more of M (raise with --max)` when it was cut. Dependencies, built
+output, coverage, `.turbo`, `.stryker-tmp` and `.tmp` are excluded, so an
+answer arrives as source paths.
+
+The dependency-cruiser config is `--config <file>`, from the working
+folder, or `where.config` in `.claude/sarathi.json`, from the project root:
+
+```json
+{ "hooks": {}, "where": { "config": "scripts/where.config.cjs" } }
+```
+
+With neither, `where` refuses rather than fall back to the project's default
+config: that one is often an architecture gate that resolves packages to their
+built output, and an answer through it would look right while missing every
+edge into a package's source. Releases before 0.8.9 refuse a `where` key in
+`sarathi.json`, and on `PreToolUse` that refuses every tool call, so add it
+only once every checkout runs 0.8.9 or later.
+
+Exit 0 is an answer, `no modules matched` among them; exit 2 a usage error;
+exit 1 no answer: no git checkout, no dependency-cruiser, no config, or a
+cruise that was killed or printed nothing. A cruise that exits non-zero for
+rule violations but printed edges has answered. A caller can read any
+non-zero exit as "the graph failed".
 
 ## The working rules
 
@@ -826,14 +1033,32 @@ checkout with no `node_modules` yet starts without it:
 The plugin carries the same file as the skill `sarathi:working-rules`, and
 the research rule as `sarathi:research-first`.
 
+## The slice review
+
+`skills/slice-review/SKILL.md` is a fresh-eyes review of a niyam slice
+before `niyam propose`. The session that wrote the slice, and an advisor
+that sees its transcript, read it with the meaning they already hold; a
+review bot reads only code, after the push. So one `slice-reviewer`
+subagent (`agents/slice-reviewer.md`: Read, Grep and Glob, no shell, and
+`omitClaudeMd: true`, so Claude Code spawns it without the user's or the
+project's `CLAUDE.md`) gets the slice's body, the files it names and its contract
+(**You will see:**, **Why:**, **Guards:**), never the conversation or the
+author's reasons, with an adversarial brief: at most five findings, each
+quoting the words it attacks, or "Nothing found" and what it checked. The
+proposing agent answers each finding on the proposal's page, then proposes.
+One pass. veda's `CLAUDE.md` points its agents to the file, and veda carries
+the agent as `.claude/agents/slice-reviewer.md`, the same file, since its
+sessions do not enable the plugin.
+
 ## The plugin
 
-`sarathi@veda`, from this repository's marketplace, carries two agents,
-`sarathi:worker` (carries out one decided task end to end) and
+`sarathi@veda`, from this repository's marketplace, carries three agents,
+`sarathi:worker` (carries out one decided task end to end),
 `sarathi:researcher` (answers a question a source can settle, with a verdict
 of Settled, Conflicting or Not settled and each claim's URL, version and date
-read; read-only), and the `sarathi:working-rules` and
-`sarathi:research-first` skills.
+read; read-only) and `sarathi:slice-reviewer` (the slice review's reader),
+and the `sarathi:working-rules`,
+`sarathi:research-first` and `sarathi:slice-review` skills.
 
 ```sh
 claude plugin marketplace add veda-hq/veda

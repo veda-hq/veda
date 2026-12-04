@@ -1,0 +1,89 @@
+# kavach's cosmic-ray mutants that no test can kill, for the Python mutation
+# gate (veda#558, .github/workflows/kavach-python-mutation.yml). A row lets a
+# mutant on a changed line pass, so the rows are Alok's call. niyam's Guard
+# holds this file once "guard" in .github/niyam.json names it, as it names
+# agnipariksha.json (#560): a pull request may then change it only when its
+# approved slice names it under **Guards:**.
+#
+# One row per mutant, tab-separated:
+# - file: a module of packages/kavach/python/kavach.
+# - line: the line's text, stripped; the row holds on every line that reads so.
+# - operator: cosmic-ray's operator name without core/.
+# - nth: which of that operator's mutants on the line, counted from the left.
+# - outcome: what the mutant gets, survived, timeout or capped.
+# - reason: why no test can tell it from the code.
+#
+# The gate runs a row's mutant whenever its line changes or the row is added
+# or changed, and fails when it no longer gets this outcome, so a row cannot
+# go stale. The first 12 rows are #351's equivalents.
+file	line	operator	nth	outcome	reason
+tool_guard.py	if mode == "refuse":	ReplaceComparisonOperator_Eq_LtE	1	survived	The only modes are "warn" and "refuse", and "warn" <= "refuse" is false.
+command_guard.py	if mode == "refuse":	ReplaceComparisonOperator_Eq_LtE	1	survived	The only modes are "warn" and "refuse", and "warn" <= "refuse" is false.
+tool_guard.py	if __name__ == "__main__":	ReplaceComparisonOperator_Eq_LtE	1	survived	Imported, the name is tool_guard or kavach.tool_guard, both after "__main__".
+command_guard.py	if __name__ == "__main__":	ReplaceComparisonOperator_Eq_LtE	1	survived	Imported, the name is command_guard or kavach.command_guard, both after "__main__".
+command_guard.py	if verdict("the git-command check", lambda: __import__("bash_guard"), "bash_guard.py", "bash_guard") == 2:	ReplaceComparisonOperator_Eq_GtE	1	survived	verdict returns only 0 or 2.
+command_guard.py	if verdict("the lesson rules", lambda: lesson_rules(loaded, contexts), "rules.py", "rules") == 2:	ReplaceComparisonOperator_Eq_GtE	1	survived	verdict returns only 0 or 2.
+command_guard.py	if code == 2:	ReplaceComparisonOperator_Eq_GtE	1	survived	code is verdict's, which is only 0 or 2.
+command_guard.py	getattr(error, "name", None) == module or getattr(error, "filename", None) == module	ReplaceComparisonOperator_Eq_Is	1	survived	Every caller passes module as a string literal, and the failing import sets error.name to the same identifier, which CPython interns, so == and is agree on every call kavach makes. Only a caller building the name at run time could tell them apart, and none does.
+command_guard.py	getattr(error, "name", None) == module or getattr(error, "filename", None) == module	ReplaceComparisonOperator_Eq_Is	2	survived	An error's filename is None or a path, never a bare module name such as "rules", so == and is are both False for every error the checks raise.
+command_guard.py	if type(end.code) is int and end.code in (0, 2):	ReplaceComparisonOperator_Is_Eq	1	survived	type(x) == int and type(x) is int agree for every x.
+refusal_log.py	if type(end.code) is int and end.code == 2:	ReplaceComparisonOperator_Is_Eq	1	survived	type(x) == int and type(x) is int agree for every x.
+refusal_log.py	if type(result) is int and result == 2:	ReplaceComparisonOperator_Is_Eq	1	survived	type(x) == int and type(x) is int agree for every x.
+bash_guard.py	return chr(code) if code <= 0x10FFFF else "�"	ReplaceComparisonOperator_LtE_Lt	1	survived	Only code 0x10FFFF changes, to U+FFFD: it and U+10FFFF are each neither a word character nor a blank, the only classes the rules that read ansi_c's decoded text test.
+bash_guard.py	return chr(code) if code <= 0x10FFFF else "�"	NumberReplacer	2	survived	The same: only 0x10FFFF changes, to U+FFFD, and neither is a word character or a blank.
+bash_guard.py	while i < len(text):	ReplaceComparisonOperator_Lt_NotEq	1	survived	i moves by 1, by 2 only when a character follows, or to a newline or the text's end, so it never passes len(text).
+bash_guard.py	if ch == "\\" and quote == '"' and i + 1 < len(text):	ReplaceComparisonOperator_Eq_LtE	2	survived	quote is '"' or "'" here, and "'" sorts after '"'.
+bash_guard.py	if ch == "\\" and quote == '"' and i + 1 < len(text):	NumberReplacer	1	survived	i + 2 differs only for a backslash before the last character inside open double quotes: the loop then reads that character alone and appends the same text, and quote is never read after the loop.
+bash_guard.py	if ch == "\\" and quote == '"' and i + 1 < len(text):	ReplaceComparisonOperator_Lt_NotEq	1	survived	i < len(text) here, so i + 1 never passes len(text).
+bash_guard.py	if ch == quote:	ReplaceComparisonOperator_Eq_Is	1	survived	quote is '"' or "'", and CPython shares one object for each one-character ASCII string, so ch is quote exactly when ch == quote.
+bash_guard.py	elif ch == "\\" and i + 1 < len(text):	ReplaceComparisonOperator_Lt_NotEq	1	survived	i < len(text) here, so i + 1 never passes len(text).
+bash_guard.py	elif ch == "#" and (i == 0 or text[i - 1] in " \t\n;&|()"):	ReplaceComparisonOperator_Eq_LtE	2	survived	i is an index, never negative.
+bash_guard.py	elif ch.isdigit() and (i == 0 or text[i - 1] in " \t\n;&|()"):	ReplaceComparisonOperator_Eq_LtE	1	survived	i is an index, never negative.
+bash_guard.py	while j < len(text) and text[j].isdigit():	ReplaceComparisonOperator_Lt_NotEq	1	survived	j starts at i, below len(text), and moves by 1, so it stops at len(text) at the latest.
+bash_guard.py	if j < len(text) and text[j] in "<>":	ReplaceComparisonOperator_Lt_NotEq	1	survived	The loop before leaves j at len(text) at the latest.
+bash_guard.py	if opt == "--config-env" or VALUE_UNRESOLVABLE.search(cval):	ReplaceComparisonOperator_Eq_LtE	1	survived	opt is "-c" or "--config-env" (iter_git_calls keeps no other override), and "-c" sorts after "--config-env".
+git_safety.py	while cursor < len(text):	ReplaceComparisonOperator_Lt_LtE	1	survived	cursor equals len(text) only when the text ends in a newline; there `<=` reads one more, empty, line, which ends a body only for an empty marker, and the function returns min(cursor, len(text)), len(text), either way.
+bash_guard.py	elif top and top.kind == "case" and tok == "in" and top.start is None:	ReplaceComparisonOperator_Eq_LtE	1	survived	A compound's kind is if, while, until, for, select or case, and none sorts before "case".
+bash_guard.py	or (top.kind == "case" and tok in CASE_ENDS)	ReplaceComparisonOperator_Eq_LtE	1	survived	No compound kind sorts before "case".
+bash_guard.py	if tok == ";&":	ReplaceComparisonOperator_Eq_LtE	1	survived	tok is ';;', ';&', ';;&', 'else' or 'elif' here, and each of them but ';&' sorts after ';&'.
+bash_guard.py	case_pattern = top.kind == "case"	ReplaceComparisonOperator_Eq_LtE	1	survived	top.kind is "if" or "case" here, and "if" sorts after "case".
+bash_guard.py	if j < len(tokens) and tokens[j] == "--":	ReplaceComparisonOperator_Lt_NotEq	1	survived	The options before leave j at len(tokens) at most.
+bash_guard.py	if j < len(tokens) and tokens[j] not in SEPARATORS:	ReplaceComparisonOperator_Lt_NotEq	1	survived	The options and a -- before leave j at len(tokens) at most.
+bash_guard.py	if tok == "pushd":	ReplaceComparisonOperator_Eq_GtE	1	survived	tok is "cd" or "pushd" here, and "cd" sorts before "pushd".
+bash_guard.py	cwd = Unresolved("~" if tok == "cd" else "pushd")	ReplaceComparisonOperator_Eq_LtE	1	survived	tok is "cd" or "pushd" here, and "pushd" sorts after "cd".
+bash_guard.py	while j < len(tokens) and tokens[j] not in SEPARATORS:	ReplaceComparisonOperator_Lt_NotEq	1	survived	j starts at len(tokens) at most and moves by 1.
+bash_guard.py	if tok == "export" and re.fullmatch(r"-[fnp]+", tokens[j]):	ReplaceComparisonOperator_Eq_GtE	1	survived	Else tok is unset, whose own branch comes first for every name (an -n then sets only a flag unset never reads), or an assignment alone, whose words never match -[fnp]+.
+bash_guard.py	if tok == "export" and re.fullmatch(r"-[fnp]+", tokens[j]):	ReplaceComparisonOperator_Eq_LtE	1	survived	Else tok is the first word of an assignment alone, and its words never match -[fnp]+.
+bash_guard.py	elif name in env or name == "CDPATH":	ReplaceComparisonOperator_Eq_LtE	1	survived	The names that reach here are tracked: CDPATH and the GIT_* ones, none of which sorts before "CDPATH".
+bash_guard.py	stops = alt + 1 < len(tokens) and tokens[alt + 1] in ("exit", "return")	NumberReplacer	1	survived	alt + 2 differs only when the word after || is the last token; the list then has no end, and stops is not read.
+bash_guard.py	stops = alt + 1 < len(tokens) and tokens[alt + 1] in ("exit", "return")	ReplaceComparisonOperator_Lt_NotEq	1	survived	alt is an index below len(tokens), so alt + 1 never passes it.
+bash_guard.py	if val is None and j + 1 < len(tokens) and tokens[j + 1] not in SEPARATORS:	ReplaceComparisonOperator_Lt_NotEq	1	survived	j < len(tokens) here, so j + 1 never passes it.
+bash_guard.py	if j < len(tokens) and tokens[j] in wanted:	ReplaceComparisonOperator_Lt_NotEq	1	survived	The options loop leaves j at len(tokens) at most.
+bash_guard.py	prefix += [a for opt, val in call.overrides if opt == "-c" for a in (opt, val)]	ReplaceComparisonOperator_Eq_GtE	1	survived	opt is "-c" or "--config-env" (iter_git_calls keeps no other override), and "--config-env" sorts before "-c".
+git_safety.py	elif text[index] == "," and depth == 1:	ReplaceComparisonOperator_Eq_LtE	2	survived	depth is 1 at the group's opening brace and the loop stops when it returns to 0, so inside the group it is never below 1.
+git_safety.py	if first.lstrip("-").isdigit() != last.lstrip("-").isdigit() or step == 0:	ReplaceComparisonOperator_NotEq_IsNot	1	survived	isdigit() returns the bool singletons, so `is not` compares them as `!=` does.
+git_safety.py	if first.lstrip("-").isdigit() != last.lstrip("-").isdigit() or step == 0:	ReplaceComparisonOperator_Eq_LtE	1	survived	step is abs() of the written step, or 1, so it is never below 0.
+rules.py	pipes_on = following is not None and following.piped_from is item	ReplaceComparisonOperator_Is_Eq	1	survived	git_safety sets a command's piped_from to the command just before it in the list, or None, so the next command's is this very command or None: == finds the same one.
+rules.py	if recorded is UNREAD:	ReplaceComparisonOperator_Is_Eq	1	survived	UNREAD is a plain object(), whose == is identity, and recorded is it, a str or None.
+bash_guard.py	source = call.args[k + 1] if k + 1 < len(call.args) else None	ReplaceComparisonOperator_Lt_NotEq	1	survived	k indexes call.args, so k + 1 never passes len(call.args).
+bash_guard.py	if sub == "switch" or any(o in ("-b", "-B", "--orphan") for o in opts) and not after:	ReplaceComparisonOperator_Eq_GtE	1	survived	sub is reset, checkout or switch here, and only switch sorts at or after "switch".
+bash_guard.py	pos = [p for p in pos if not (sub == "reset" and p == "HEAD")]	ReplaceComparisonOperator_Eq_GtE	1	survived	sub is reset or checkout here, and checkout sorts before "reset".
+bash_guard.py	return names_changes(after, repo) if sub == "checkout" else []	ReplaceComparisonOperator_Eq_LtE	1	survived	sub is reset or checkout here, and reset sorts after "checkout".
+bash_guard.py	return [] if sub == "reset" else names_changes(pos + after, repo)	ReplaceComparisonOperator_Eq_GtE	1	survived	sub is reset or checkout here, and checkout sorts before "reset".
+bash_guard.py	if sub == "checkout" and len(pos) == 1 and not after:	ReplaceComparisonOperator_Eq_LtE	1	survived	sub is reset or checkout here, and reset sorts after "checkout".
+bash_guard.py	if sub == "checkout" and len(pos) == 1 and not after:	ReplaceComparisonOperator_Eq_LtE	2	survived	pos is not empty here (an empty pos returned above), so len(pos) <= 1 is len(pos) == 1.
+bash_guard.py	base = word.split("=", 1)[0]	NumberReplacer	1	survived	Only the part before the first = is read, which a second split does not change.
+bash_guard.py	tokens, {"push"} | STAGERS | INDEX_WRITERS,	ReplaceBinaryOperator_BitOr_BitXor	1	survived	push is in neither STAGERS nor INDEX_WRITERS, so ^ and | give the same set.
+bash_guard.py	tokens, {"push"} | STAGERS | INDEX_WRITERS,	ReplaceBinaryOperator_BitOr_BitXor	2	survived	STAGERS and INDEX_WRITERS share no subcommand, so ^ and | give the same set.
+bash_guard.py	soft=STAGERS | INDEX_WRITERS - ({"commit"} if PAIRED else set()),	ReplaceBinaryOperator_BitOr_BitXor	1	survived	STAGERS and INDEX_WRITERS share no subcommand, so ^ and | give the same set.
+bash_guard.py	soft=STAGERS | INDEX_WRITERS - ({"commit"} if PAIRED else set()),	ReplaceBinaryOperator_Sub_BitXor	1	survived	commit is in INDEX_WRITERS, so taking it out with ^ is taking it out with -; with nothing paired the set taken out is empty either way.
+bash_guard.py	last_commit = max((n for n, c in enumerate(calls) if c.sub == "commit"), default=-1)	ReplaceUnaryOperator_USub_Invert	1	survived	~1 is -2: with no commit, no call index (never below 0) is below either default.
+bash_guard.py	last_commit = max((n for n, c in enumerate(calls) if c.sub == "commit"), default=-1)	ReplaceUnaryOperator_USub_Not	1	survived	not 1 is False, 0: with no commit, no call index is below 0 or -1.
+bash_guard.py	last_commit = max((n for n, c in enumerate(calls) if c.sub == "commit"), default=-1)	NumberReplacer	1	survived	-2: with no commit, no call index (never below 0) is below -2 or -1.
+bash_guard.py	last_commit = max((n for n, c in enumerate(calls) if c.sub == "commit"), default=-1)	NumberReplacer	2	survived	-0 is 0: with no commit, no call index is below 0 or -1.
+bash_guard.py	if call.sub in STAGERS | INDEX_WRITERS - {"commit"}:	ReplaceBinaryOperator_BitOr_BitXor	1	survived	STAGERS and INDEX_WRITERS share no subcommand, so ^ and | give the same set.
+bash_guard.py	if call.sub in STAGERS | INDEX_WRITERS - {"commit"}:	ReplaceBinaryOperator_Sub_BitXor	1	survived	commit is in INDEX_WRITERS, so taking it out with ^ is taking it out with -.
+bash_guard.py	if PAIRED and n < last_commit:	ReplaceComparisonOperator_Lt_LtE	1	survived	last_commit is a commit's index and this call is not a commit, so n never equals it.
+bash_guard.py	if call.sub == "push":	ReplaceComparisonOperator_Eq_GtE	1	survived	Only push and commit calls reach here, and commit sorts before "push".
+git_safety.py	if head == "echo":	ReplaceComparisonOperator_Eq_LtE	1	survived	head is echo or printf here, by the test above it, and printf sorts after echo.
+boundary.py	if quote == "'":	ReplaceComparisonOperator_Eq_GtE	1	survived	quote is empty, '"' or "'", and "'" sorts after the other two, so quote >= "'" holds exactly when quote == "'".

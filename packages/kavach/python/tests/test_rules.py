@@ -247,6 +247,245 @@ class CdOutOfWorktree(Repo):
             self.assertIsNone(rules.peer_worktree("/x", self.repo))
 
 
+SESSION = "11111111-2222-4333-8444-555555555555"
+HOST = "local_0a0a0a0a-1b1b-4c2c-8d3d-4e4e4e4e4e4e"
+
+
+class RecordFixture(Repo):
+    """Two managed worktrees of one repository, ``mine`` (the one the desktop
+    app's record names as this session's) and ``theirs``, with the app folder
+    faked under a test HOME."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.mine = os.path.join(self.repo, ".claude", "worktrees", "mine")
+        self.theirs = os.path.join(self.repo, ".claude", "worktrees", "theirs")
+        for path in (self.mine, self.theirs):
+            git(self.repo, "worktree", "add", "-q", path)
+        self.home = os.path.join(self.work, "home")
+        self.records = Path(self.home, "Library", "Application Support", "Claude", "claude-code-sessions", "a", "o")
+        self.records.mkdir(parents=True)
+        self.write_record()
+        patched = mock.patch.dict(os.environ, {"HOME": self.home, "CLAUDE_CODE_HOST_SESSION_ID": HOST})
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def write_record(self, **fields: object) -> None:
+        record: dict[str, object] = {"sessionId": HOST, "cliSessionId": SESSION, "cwd": self.mine, "worktreePath": self.mine}
+        record.update(fields)
+        record = {key: value for key, value in record.items() if value is not None}
+        Path(self.records, f"{HOST}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def find(self, command: str, cwd: str, session: str | None = SESSION) -> str | None:
+        return rules.cd_out_of_worktree(rules.Call("Bash", {"command": command}, cwd, session_id=session))
+
+
+class RecordedWorktree(RecordFixture):
+    """veda#362: the record names ``mine``."""
+
+    def test_from_another_sessions_worktree_the_cd_back_passes(self) -> None:
+        os.mkdir(os.path.join(self.mine, "sub"))
+        for command in (f"cd {self.mine}", f"cd {self.mine} && pwd", f"pushd {self.mine}/sub"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.find(command, self.theirs))
+        refuse = config.parse({"rules": {"cd-out-of-worktree": "refuse"}})
+        call = rules.Call("Bash", {"command": f"cd {self.mine}"}, self.theirs, session_id=SESSION)
+        self.assertEqual(rules.judge(call, refuse), rules.Outcome([], []))
+
+    def test_with_no_record_that_fits_the_cd_back_still_fires(self) -> None:
+        def fires(**changes: str | None) -> str:
+            with mock.patch.dict(os.environ, {key: value for key, value in changes.items() if value is not None}):
+                for key, value in changes.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                return self.find(f"cd {self.mine}", self.theirs) or ""
+
+        self.assertIn(f"another worktree, {self.mine}", fires(CLAUDE_CODE_HOST_SESSION_ID=None))
+        self.assertIn(f"another worktree, {self.mine}", fires(CLAUDE_CODE_HOST_SESSION_ID="local_../x"))
+        self.assertIn(f"another worktree, {self.mine}", self.find(f"cd {self.mine}", self.theirs, session=None) or "")
+        self.write_record(cliSessionId="66666666-7777-4888-8999-aaaaaaaaaaaa")
+        self.assertIn(f"another worktree, {self.mine}", self.find(f"cd {self.mine}", self.theirs) or "")
+
+    def test_a_recorded_path_that_is_no_ownable_root_names_nothing(self) -> None:
+        sub = os.path.join(self.mine, "sub")
+        os.mkdir(sub)
+        # The main checkout is no ownable root either, but a record naming it
+        # gets a way out of its own (MainCheckoutRecord, veda#641).
+        for named in ("/", sub, "relative/path", os.path.join(self.work, "missing")):
+            with self.subTest(named=named):
+                self.write_record(worktreePath=named, cwd=named)
+                found = self.find(f"cd {self.mine}", self.theirs) or ""
+                self.assertIn(f"another worktree, {self.mine}", found)
+                self.assertIn(f"({self.theirs} is this session's)", found)
+
+    def test_a_record_with_only_cwd_counts(self) -> None:
+        self.write_record(worktreePath=None)
+        self.assertIsNone(self.find(f"cd {self.mine}", self.theirs))
+
+    def test_a_cd_elsewhere_names_the_recorded_worktree(self) -> None:
+        elsewhere = os.path.join(self.work, "elsewhere")
+        found = self.find(f"cd {self.repo}", self.theirs) or ""
+        self.assertIn(f"(the shell is in {self.theirs}; {self.mine} is this session's)", found)
+        self.assertIn(f"until `cd {self.mine}` brings it back", found)
+        self.assertNotIn("Stay in the checkout", found)
+        refused = self.find(f"cd {elsewhere}", self.theirs) or ""
+        self.assertIsInstance(refused, rules.Refuses)
+        self.assertIn(f"until `cd {self.mine}` brings it back", refused)
+
+    def test_from_the_recorded_worktree_a_cd_out_reads_as_before(self) -> None:
+        found = self.find(f"cd {self.theirs}", self.mine) or ""
+        self.assertIn(f"another worktree, {self.theirs}, which another session may own ({self.mine} is this session's)", found)
+        self.assertIn(f"until `cd {self.mine}` brings it back", found)
+
+    def test_a_later_cd_is_judged_from_the_recorded_worktree(self) -> None:
+        found = self.find(f"cd {self.mine} && cd {self.theirs}", self.theirs) or ""
+        self.assertIn(f"({self.mine} is this session's)", found)
+
+    def test_a_cd_inside_the_checkout_reads_no_record(self) -> None:
+        with mock.patch.object(rules, "recorded_worktree", side_effect=AssertionError("read")):
+            self.assertIsNone(self.find(f"cd {self.theirs}", self.theirs))
+
+    def test_the_command_guard_lets_the_cd_back_through_a_refusing_rule(self) -> None:
+        settings = os.path.join(self.work, "kavach.json")
+        Path(settings).write_text(json.dumps({"rules": {"cd-out-of-worktree": "refuse"}}), encoding="utf-8")
+        env = {**ENV, "HOME": self.home, "CLAUDE_CODE_HOST_SESSION_ID": HOST, "KAVACH_CONFIG": settings}
+        for session, code in ((SESSION, 0), (None, 2)):
+            with self.subTest(session=session):
+                event: dict[str, object] = {"tool_name": "Bash", "tool_input": {"command": f"cd {self.mine}"}, "cwd": self.theirs}
+                if session is not None:
+                    event["session_id"] = session
+                result = subprocess.run(
+                    [sys.executable, str(COMMAND_GUARD)], input=json.dumps(event), cwd=self.theirs, env=env,
+                    capture_output=True, text=True, timeout=120, check=False,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+
+    def test_a_worktree_record_never_asks_for_a_main_checkout(self) -> None:
+        with mock.patch.object(rules, "recorded_main_checkout", side_effect=AssertionError("asked")):
+            self.assertIn("another worktree", self.find(f"cd {self.theirs}", self.mine) or "")
+            self.assertIsNone(self.find(f"cd {self.mine}", self.theirs))
+
+
+STARTER = "local_5f5f5f5f-6a6a-4b7b-8c8c-9d9d9d9d9d9d"
+STRANGER = "local_e0e0e0e0-f1f1-4a2a-8b3b-c4c4c4c4c4c4"
+
+
+class MainCheckoutRecord(RecordFixture):
+    """veda#641: this session's record names the main checkout, as a
+    scheduled task's does; another live record names ``theirs``, and no
+    record names ``made``, a worktree the session made."""
+
+    REFUSE = config.parse({"rules": {"cd-out-of-worktree": "refuse"}})
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.made = os.path.join(self.repo, ".claude", "worktrees", "made")
+        git(self.repo, "worktree", "add", "-q", self.made)
+        self.write_record(cwd=self.repo, worktreePath=None)
+        self.owner(STARTER, self.theirs)
+
+    def owner(self, host: str, cwd: str, **fields: object) -> None:
+        record = {"sessionId": host, "cliSessionId": "66666666-7777-4888-8999-aaaaaaaaaaaa", "cwd": cwd, "isArchived": False, **fields}
+        Path(self.records, f"{host}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def test_from_a_live_peers_worktree_the_cd_out_passes(self) -> None:
+        os.mkdir(os.path.join(self.repo, "sub"))
+        for command in (
+            f"cd {self.repo}",
+            f"cd {self.repo}/sub",
+            f"cd {self.made}",
+            f"pushd {self.made}",
+            f"cd {self.repo} && cd {self.made}",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.find(command, self.theirs))
+                call = rules.Call("Bash", {"command": command}, self.theirs, session_id=SESSION)
+                self.assertEqual(rules.judge(call, self.REFUSE), rules.Outcome([], []))
+
+    def test_into_another_live_peers_worktree_it_still_fires(self) -> None:
+        self.owner(STRANGER, self.mine)
+        found = self.find(f"cd {self.mine}", self.theirs) or ""
+        self.assertIn(f"another worktree, {self.mine}, which another session may own", found)
+        # An archived record is no owner, so that worktree is a way out too.
+        self.owner(STRANGER, self.mine, isArchived=True)
+        self.assertIsNone(self.find(f"cd {self.mine}", self.theirs))
+
+    def test_from_a_worktree_no_one_else_works_in_it_judges_as_before(self) -> None:
+        # Writes there are this session's to make, so nothing strands it.
+        found = self.find(f"cd {self.repo}", self.made) or ""
+        self.assertIn(f"outside this session's checkout ({self.made} is this session's)", found)
+        self.assertIn(f"another worktree, {self.mine}", self.find(f"cd {self.mine}", self.made) or "")
+
+    def test_a_failed_scan_judges_as_before(self) -> None:
+        failed = boundary.OwnerScan(None, failure="OSError")
+        with mock.patch.object(boundary, "worktree_owners", return_value=failed):
+            found = self.find(f"cd {self.repo}", self.theirs) or ""
+            self.assertIn(f"outside this session's checkout ({self.theirs} is this session's)", found)
+        # A scan of the target that fails is no way out either.
+        scans = iter((boundary.OwnerScan((STARTER,)), failed))
+        with mock.patch.object(boundary, "worktree_owners", side_effect=lambda *args: next(scans)):
+            self.assertIn(f"another worktree, {self.made}", self.find(f"cd {self.made}", self.theirs) or "")
+
+    def test_only_this_main_checkouts_managed_worktrees_are_a_way_out(self) -> None:
+        targets: list[str] = []
+        # Repositories that sort before and after this one's folder.
+        for name in ("other", "zz-other"):
+            other = os.path.join(self.work, name)
+            os.mkdir(other)
+            git(other, "init", "-q", ".")
+            git(other, "config", "user.email", "t@example.com")
+            git(other, "config", "user.name", "t")
+            git(other, "commit", "-q", "--allow-empty", "-m", "init")
+            managed = os.path.join(other, ".claude", "worktrees", "x")
+            git(other, "worktree", "add", "-q", managed)
+            targets += [other, managed]
+        unmanaged = os.path.join(self.work, "loose")
+        git(self.repo, "worktree", "add", "-q", unmanaged)
+        elsewhere = os.path.join(self.work, "elsewhere")
+        for target in (*targets, unmanaged, elsewhere, os.path.join(self.work, "missing")):
+            with self.subTest(target=target):
+                self.assertIsNotNone(self.find(f"cd {target}", self.theirs))
+                self.assertIsNone(rules.main_checkout_way_out(target, self.theirs, self.repo))
+
+    def test_a_later_cd_is_judged_from_where_the_way_out_led(self) -> None:
+        elsewhere = os.path.join(self.work, "elsewhere")
+        # From the main checkout, which no session owns.
+        found = self.find(f"cd {self.repo} && cd {elsewhere}", self.theirs) or ""
+        self.assertIn(f"outside its checkout (the shell is in {self.repo}, which the worktree guard", found)
+        # From the worktree it made, which is the session's.
+        found = self.find(f"cd {self.made} && cd {self.repo}", self.theirs) or ""
+        self.assertIn(f"outside this session's checkout ({self.made} is this session's)", found)
+
+    def test_a_record_that_does_not_fit_gets_no_way_out(self) -> None:
+        self.assertIn("outside this session's checkout", self.find(f"cd {self.repo}", self.theirs, session=None) or "")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_HOST_SESSION_ID": STARTER}):
+            self.assertIn(f"another worktree, {self.made}", self.find(f"cd {self.made}", self.theirs) or "")
+
+    def test_main_checkout_way_out(self) -> None:
+        way = rules.main_checkout_way_out
+        self.assertEqual(way(self.repo, self.theirs, self.repo), (self.repo, False))
+        self.assertEqual(way(self.made, self.theirs, self.repo), (self.made, True))
+        self.assertIsNone(way(self.theirs, self.made, self.repo))
+        self.assertIsNone(way(os.path.join(self.work, "elsewhere"), self.theirs, self.repo))
+        with mock.patch.object(boundary, "checkout_state", return_value=None):
+            self.assertIsNone(way(self.made, self.theirs, self.repo))
+
+    def test_the_command_guard_lets_the_cd_out_through_both_refusing_rules(self) -> None:
+        settings = os.path.join(self.work, "kavach.json")
+        refuse = {"rules": {"cd-out-of-worktree": "refuse", "other-sessions-worktree": "refuse"}}
+        Path(settings).write_text(json.dumps(refuse), encoding="utf-8")
+        env = {**ENV, "HOME": self.home, "CLAUDE_CODE_HOST_SESSION_ID": HOST, "KAVACH_CONFIG": settings}
+        self.owner(STRANGER, self.mine)
+        for target, code in ((self.repo, 0), (self.made, 0), (self.mine, 2)):
+            with self.subTest(target=target):
+                event = {"tool_name": "Bash", "tool_input": {"command": f"cd {target}"}, "cwd": self.theirs, "session_id": SESSION}
+                result = subprocess.run(
+                    [sys.executable, str(COMMAND_GUARD)], input=json.dumps(event), cwd=self.theirs, env=env,
+                    capture_output=True, text=True, timeout=120, check=False,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+
+
 class StrykerInPlace(unittest.TestCase):
     def find(self, command: str) -> str | None:
         return rules.stryker_inplace(rules.Call("Bash", {"command": command}, "/"))
@@ -336,6 +575,71 @@ class CheckoutDiscardsUncommitted(Repo):
             rules.uncommitted(["a.txt"], os.path.join(self.work, "elsewhere"))
 
 
+class CheckoutDuringAMerge(Repo):
+    """A stopped merge: c.txt in conflict (UU), d.txt added on both sides
+    (AA), a.txt with a local edit."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        Path(self.repo, "c.txt").write_text("base\n", encoding="utf-8")
+        git(self.repo, "add", "c.txt")
+        git(self.repo, "commit", "-q", "-m", "c")
+        git(self.repo, "checkout", "-q", "-b", "other")
+        for name in ("c.txt", "d.txt"):
+            Path(self.repo, name).write_text("theirs\n", encoding="utf-8")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "theirs")
+        git(self.repo, "checkout", "-q", "-")
+        for name in ("c.txt", "d.txt"):
+            Path(self.repo, name).write_text("ours\n", encoding="utf-8")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "ours")
+        subprocess.run(["git", "merge", "other"], cwd=self.repo, env=ENV, capture_output=True, check=False)
+        Path(self.repo, "a.txt").write_text("changed\n", encoding="utf-8")
+
+    def find(self, command: str) -> str | None:
+        return rules.checkout_discards_uncommitted(self.bash(command))
+
+    def test_resolving_the_conflicted_path_passes(self) -> None:
+        for command in (
+            "git checkout --ours -- c.txt",
+            "git checkout --theirs c.txt",
+            "git checkout -m -- c.txt",
+            "git checkout HEAD -- c.txt",
+            "git checkout other -- c.txt",
+            "git restore --ours c.txt",
+            "git restore --source=HEAD --staged --worktree c.txt",
+            "git checkout -- c.txt",
+            "git checkout --theirs -- c.txt d.txt",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.find(command))
+
+    def test_a_changed_path_outside_the_conflict_still_fires_alone(self) -> None:
+        for command in (
+            "git checkout --ours -- a.txt",
+            "git checkout --theirs -- c.txt a.txt",
+            "git checkout --theirs -- .",
+            "git checkout -m -- a.txt",
+        ):
+            with self.subTest(command=command):
+                found = self.find(command) or ""
+                self.assertIn(", and a.txt holds uncommitted changes that would be lost. A path in a merge", found)
+                self.assertNotIn("c.txt", found)
+                self.assertNotIn("d.txt", found)
+
+    def test_every_unmerged_state_is_left_out(self) -> None:
+        self.assertEqual(rules.UNMERGED, {"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
+        self.assertEqual(rules.uncommitted(["."], self.repo), ["a.txt"])
+        git(self.repo, "add", "c.txt", "d.txt")  # resolved: ordinary staged changes again
+        self.assertEqual(rules.uncommitted(["."], self.repo), ["a.txt", "c.txt", "d.txt"])
+
+    def test_a_one_letter_path_is_read_whole(self) -> None:
+        Path(self.repo, "e").write_text("one\n", encoding="utf-8")
+        git(self.repo, "add", "e")
+        self.assertEqual(rules.uncommitted(["e"], self.repo), ["e"])
+
+
 class CommitBodyRefLineLength(Repo):
     def find(self, command: str) -> str | None:
         return rules.commit_body_ref_line_length(self.bash(command))
@@ -356,6 +660,17 @@ class CommitBodyRefLineLength(Repo):
                 self.assertIn("holding `#3606`", found or "")
                 self.assertIn(f"{len(LONG_REF)} characters", found or "")
 
+    def test_the_limit_is_100_characters(self) -> None:
+        for length, fires in ((100, False), (101, True)):
+            line = "x" * (length - len(" #3606")) + " #3606"
+            with self.subTest(length=length):
+                self.assertEqual(len(line), length)
+                found = self.find(f'git commit -m "fix: title" -m "{line}"')
+                if fires:
+                    self.assertIn(f"a body line of {length} characters holding `#3606`", found or "")
+                else:
+                    self.assertIsNone(found)
+
     def test_other_messages_pass(self) -> None:
         Path(self.repo, "comment.txt").write_text(f"fix: title\n\n# {LONG_REF}\n", encoding="utf-8")
         for command in (
@@ -372,6 +687,106 @@ class CommitBodyRefLineLength(Repo):
         ):
             with self.subTest(command=command):
                 self.assertIsNone(self.find(command))
+
+    # Each message holds LONG_REF as a body line. The outcome beside it is what
+    # @commitlint/lint 20.2 (ensure and rules 20.5.3, is-ignored 20.5.0) gives
+    # it with footer-max-line-length at 100, run on 2026-11-27: True passes.
+    COMMITLINT = (
+        ("url", f"fix: title\n\n{LONG_REF} https://example.com/x\n", True),
+        ("http url", f"fix: title\n\n{LONG_REF} http://example.com/x\n", True),
+        ("bare scheme", f"fix: title\n\n{LONG_REF} https://\n", False),
+        ("scheme inside a word", f"fix: title\n\n{LONG_REF} xhttps://example.com\n", False),
+        ("scheme after an accented letter", f"fix: title\n\n{LONG_REF} éhttps://example.com\n", True),
+        ("upper-case scheme", f"fix: title\n\n{LONG_REF} HTTPS://example.com\n", False),
+        ("url on the next line", f"fix: title\n\n{LONG_REF}\nhttps://example.com/x\n", False),
+        ("revert", f'Revert "fix: title"\n\n{LONG_REF}\n', True),
+        ("revert lower case", f"revert x\n\n{LONG_REF}\n", True),
+        ("revert type", f"revert: fix: title\n\n{LONG_REF}\n", False),
+        ("revert with no space", f'Revert"x"\n\n{LONG_REF}\n', False),
+        ("revert below the subject", f"fix: title\nRevert x\n\n{LONG_REF}\n", False),
+        ("revert in the body", f'fix: title\n\nRevert "x"\n{LONG_REF}\n', False),
+        ("reapply", f'Reapply "fix: title"\n\n{LONG_REF}\n', True),
+        ("fixup", f"fixup! fix: title\n\n{LONG_REF}\n", True),
+        ("squash", f"squash! fix: title\n\n{LONG_REF}\n", True),
+        ("amend", f"amend! fix: title\n\n{LONG_REF}\n", True),
+        ("fixup after a type", f"fix: fixup! title\n\n{LONG_REF}\n", False),
+        ("semver", f"1.2.3\n\n{LONG_REF}\n", True),
+        ("semver with v, prerelease and build", f"v1.2.3-rc.1+build.5\n\n{LONG_REF}\n", True),
+        ("semver prerelease parts", f"1.2.3-0.1a.x-y\n\n{LONG_REF}\n", True),
+        ("semver chore with a skip tag", f"chore(release): 1.2.3 [skip ci]\n\n{LONG_REF}\n", True),
+        ("semver chore with a parenthesised tag", f"chore(release): 1.2.3 (ci skip)\n\n{LONG_REF}\n", True),
+        ("semver chore with a dashed tag", f"chore: 1.2.3 [ci-skip]\n\n{LONG_REF}\n", True),
+        ("semver with a non-ASCII digit", f"1١.2.3\n\n{LONG_REF}\n", False),
+        ("semver missing a part", f"1.2\n\n{LONG_REF}\n", False),
+        ("semver with a leading zero", f"01.2.3\n\n{LONG_REF}\n", False),
+        ("semver prerelease with a leading zero", f"1.2.3-alpha.01\n\n{LONG_REF}\n", False),
+        ("semver build with an empty part", f"1.2.3+a..b\n\n{LONG_REF}\n", False),
+        ("semver chore twice", f"chore: chore: 1.2.3\n\n{LONG_REF}\n", False),
+        ("semver skip tag twice", f"1.2.3 [skip ci] [skip ci]\n\n{LONG_REF}\n", False),
+        ("semver parenthesised tag twice", f"1.2.3 (skip ci) (skip ci)\n\n{LONG_REF}\n", False),
+        ("semver in the body", f"fix: title\n\n1.2.3\n{LONG_REF}\n", False),
+        ("semver at the largest safe major", f"9007199254740991.0.0\n\n{LONG_REF}\n", True),
+        ("semver past the largest safe major", f"9007199254740992.0.0\n\n{LONG_REF}\n", False),
+        ("semver far past the largest safe major", f"99999999999999999999.0.0\n\n{LONG_REF}\n", False),
+        ("semver past the largest safe minor", f"1.9007199254740992.0\n\n{LONG_REF}\n", False),
+        ("semver past the largest safe patch", f"1.0.9007199254740992\n\n{LONG_REF}\n", False),
+        ("semver of 256 characters", f"1.0.0+{'a' * 250}\n\n{LONG_REF}\n", True),
+        ("semver of 257 characters", f"1.0.0+{'a' * 251}\n\n{LONG_REF}\n", False),
+        ("merge branch", f"Merge branch 'x'\n\n{LONG_REF}\n", True),
+        ("merge branch in the body", f"fix: title\n\nMerge branch 'x'\n\n{LONG_REF}\n", True),
+        ("merge branch with more on the line", f"fix: title\n\nMerge branch 'x' and more\n{LONG_REF}\n", True),
+        ("merge pull request in the body", f"fix: title\n\nMerge pull request #5 from a/b\n{LONG_REF}\n", True),
+        ("merge into in the body", f"fix: title\n\nMerge a into b\n{LONG_REF}\n", True),
+        ("merge tag in the body", f"fix: title\n\nMerge tag 'v1'\n{LONG_REF}\n", True),
+        ("merge lower case", f"merge branch 'x'\n\n{LONG_REF}\n", False),
+        ("merge with no space", f"fix: title\n\nMergebranch x\n{LONG_REF}\n", False),
+        ("merged into", f"Merged x into y\n\n{LONG_REF}\n", True),
+        ("merged in", f"Merged x in y\n\n{LONG_REF}\n", True),
+        ("merged PR", f"Merged PR 5: thing\n\n{LONG_REF}\n", True),
+        ("merged PR in the body", f"fix: title\n\nMerged PR 5: x\n{LONG_REF}\n", False),
+        ("merge remote-tracking branch", f"Merge remote-tracking branch 'origin/main'\n\n{LONG_REF}\n", True),
+        ("automatic merge", f"Automatic merge of x\n\n{LONG_REF}\n", True),
+        ("auto-merged", f"Auto-merged a into b\n\n{LONG_REF}\n", True),
+    )
+
+    def test_it_passes_what_commitlint_passes(self) -> None:
+        for name, message, passes in self.COMMITLINT:
+            Path(self.repo, "message.txt").write_text(message, encoding="utf-8")
+            with self.subTest(name=name):
+                found = self.find("git commit -F message.txt")
+                if passes:
+                    self.assertIsNone(found)
+                else:
+                    line = next(line for line in message.split("\n") if LONG_REF in line)
+                    self.assertIn(f"a body line of {len(line)} characters holding `#3606`", found or "")
+
+    def test_a_commit_whose_subject_git_writes_passes(self) -> None:
+        for command in (
+            # git puts its own subject above every -m, so the first is body too.
+            f'git commit --fixup=HEAD -m "note" -m "{LONG_REF}"',
+            f'git commit --fixup HEAD -m "note" -m "{LONG_REF}"',
+            f'git commit --squash=HEAD -m "note" -m "{LONG_REF}"',
+            f'git commit --squash HEAD -m "note" -m "{LONG_REF}"',
+            f'git commit -m "fixup! fix: title" -m "{LONG_REF}"',
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.find(command))
+        found = self.find(f'git commit -m "--fixup" -m "{LONG_REF}"')
+        self.assertIn("holding `#3606`", found or "")
+
+    def test_a_body_line_right_under_the_subject_fires(self) -> None:
+        found = self.find(f"git commit -m 'fix: title\n{LONG_REF}'")
+        self.assertIn("holding `#3606`", found or "")
+
+    def test_an_ignored_commit_leaves_the_next_one_judged(self) -> None:
+        found = self.find(
+            f'git commit -m "Revert x" -m "{LONG_REF}" && git commit -m "fix: title" -m "{LONG_REF}"'
+        )
+        self.assertIn("holding `#3606`", found or "")
+
+    def test_the_message_says_a_url_passes(self) -> None:
+        found = self.find(f'git commit -m "fix: title" -m "{LONG_REF}"')
+        self.assertTrue((found or "").endswith("keep issue references off long lines (a line holding a URL passes)."))
 
 
 class CaseFoldPathCollision(Repo):
@@ -517,7 +932,8 @@ class Settings(unittest.TestCase):
 
     def test_the_known_ids_are_the_rules(self) -> None:
         self.assertEqual(
-            set(config.RULE_IDS), {rule.id for rule in rules.RULES} | {config.SHELL_EXPANSION_RULE}
+            set(config.RULE_IDS),
+            {rule.id for rule in rules.RULES} | {config.SHELL_EXPANSION_RULE, config.OTHER_SESSIONS_WORKTREE_RULE},
         )
 
     def test_the_tool_matcher_names_every_tool_but_bash(self) -> None:

@@ -1,12 +1,14 @@
 /** A lane is one Stryker config: plan its files, run it, judge it. */
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { nameTests } from './failed-tests.ts';
+import { RETRY_IGNORER_NAME, RETRY_SPANS_VAR } from './retry-ignorer.ts';
+import { readEvents, RETRY_EVENTS_VAR, RETRY_REPORTER_NAME } from './retry-reporter.ts';
 import { forReuse, pruneToTargets } from './reuse-filter.ts';
 import { ownerOf, type Exists } from './suite-owner.ts';
-import { mutantRange, RETRY_TIMEOUT_MS, retryTimeouts, type RetryRun } from './timeout-retry.ts';
-import { judge, readMutants, type Judgement } from './verdict.ts';
+import { mutantSpan, RETRY_CONCURRENCY, RETRY_TIMEOUT_MS, retryTimeouts } from './timeout-retry.ts';
+import { judge, readMutants, type Judgement, type Mutant } from './verdict.ts';
 
 export interface Lane {
   name: string;
@@ -102,19 +104,24 @@ export interface LaneDeps {
   /**
    * Run Stryker; `seen` lists the `MARKERS` its output carried, `refusal`
    * says why the run cannot be trusted whatever it exited with, and
-   * `failedTests` names the tests its initial test run failed on.
+   * `failedTests` names the tests its initial test run failed on. Given
+   * `stopAfterMs`, it stops Stryker that long after the start, and says
+   * `stopped`.
    */
   runStryker: (
     cwd: string,
     args: string[],
     env: Record<string, string>,
-  ) => Promise<{ code: number; seen: readonly string[]; refusal?: string; failedTests?: readonly string[] }>;
+    stopAfterMs?: number,
+  ) => Promise<{ code: number; seen: readonly string[]; refusal?: string; failedTests?: readonly string[]; stopped?: boolean }>;
   readFile: (path: string) => string | undefined;
   writeFile: (path: string, text: string) => void;
   removeFile: (path: string) => void;
   /** The lane's reuse key, or null to run in full. */
   reuseKey: (lane: Lane) => string | null;
   now: () => number;
+  /** One line of the gate's output; the timeout retry pass writes its progress here as it goes. */
+  log: (line: string) => void;
 }
 
 export interface LaneResult {
@@ -149,6 +156,32 @@ export function wrapperConfig(configPath: string, reportPath: string): string {
   ].join('\n');
 }
 
+/** The compiled retry ignorer, beside this module in `dist/`. */
+export const RETRY_PLUGIN = fileURLToPath(new URL('retry-ignorer.js', import.meta.url));
+/** The compiled retry reporter, beside this module in `dist/`. */
+export const RETRY_REPORTER = fileURLToPath(new URL('retry-reporter.js', import.meta.url));
+
+/**
+ * A timeout retry round's config: the wrapper's with its own report path,
+ * plus the retry ignorer (which drops the mutants nested in the retried
+ * ones), the retry reporter (which writes each result as it comes) and the
+ * mutators to leave out (the ones no retried mutant of the round's files
+ * uses). The lane's own plugins, reporters, ignorers and exclusions stay.
+ */
+export function retryConfig(configPath: string, reportPath: string, plugins: { ignorer: string; reporter: string }, excluded: readonly string[]): string {
+  return [
+    `import base from ${JSON.stringify(pathToFileURL(configPath).href)};`,
+    'export default {',
+    '  ...base,',
+    `  jsonReporter: { ...base.jsonReporter, fileName: ${JSON.stringify(reportPath)} },`,
+    `  appendPlugins: [...(base.appendPlugins ?? []), ${JSON.stringify(plugins.ignorer)}, ${JSON.stringify(plugins.reporter)}],`,
+    `  reporters: [...(base.reporters ?? []), ${JSON.stringify(RETRY_REPORTER_NAME)}],`,
+    `  ignorers: [...(base.ignorers ?? []), ${JSON.stringify(RETRY_IGNORER_NAME)}],`,
+    `  mutator: { ...base.mutator, excludedMutations: [...(base.mutator?.excludedMutations ?? []), ...${JSON.stringify(excluded)}] },`,
+    '};',
+    '',
+  ].join('\n');
+}
 const BUSY = "Stryker's initial test run timed out: the machine is busy; push again when it is quieter";
 
 export async function judgeLane(plan: Plan, deps: LaneDeps): Promise<LaneResult> {
@@ -156,43 +189,57 @@ export async function judgeLane(plan: Plan, deps: LaneDeps): Promise<LaneResult>
   const slug = lane.name.replace(/[^A-Za-z0-9]+/g, '-');
   const cwd = join(deps.root, lane.cwd);
   const report = join(deps.reportsDir, `${slug}.json`);
+  /** Names the tests a failed dry run named, after `lead`; '' when it named none. */
+  const on = (failedTests: readonly string[], lead = ' on '): string => (failedTests.length > 0 ? `${lead}${nameTests(failedTests)}` : '');
   const wrapper = join(deps.reportsDir, `${slug}.stryker.config.mjs`);
+  const retryWrapper = join(deps.reportsDir, `${slug}.retry.stryker.config.mjs`);
+  // A round's own report and events, so the lane's report keeps the lane's whole run.
+  const retryReport = join(deps.reportsDir, `${slug}.retry.json`);
+  const events = join(deps.reportsDir, `${slug}.retry-events.jsonl`);
   deps.writeFile(wrapper, wrapperConfig(join(cwd, lane.config), report));
   const local = (file: string): string => (lane.cwd === '' ? file : file.slice(lane.cwd.length + 1));
   const firstEnv = lane.env(plan.suites);
   const fallbackEnv = lane.fallback?.(plan.suites);
 
-  type Run = RetryRun & { trigger?: string | undefined; failedTests?: readonly string[] };
-  const run = async (mutate: string[], extra: string[], env: Record<string, string>): Promise<Run> => {
-    deps.removeFile(report);
-    const result = await deps.runStryker(cwd, ['run', wrapper, ...extra, '--mutate', mutate.join(',')], env);
+  /** A `FALLBACK_TRIGGERS` line the run's output carried, and the tests it names (only `FAILED_INITIAL_RUN` names any). */
+  interface Trigger {
+    line: string;
+    failedTests: readonly string[];
+  }
+  type Run = { mutants: Mutant[] } | { refusal: string; busy: boolean; trigger?: Trigger };
+  /** What a finished Stryker run says: a refusal, or the targets' mutants from the report at `reportPath`. */
+  const settle = (result: Awaited<ReturnType<LaneDeps['runStryker']>>, mutate: string[], reportPath: string): Run => {
     if (result.refusal !== undefined) return { refusal: result.refusal, busy: false };
     if (result.code !== 0) {
       if (result.seen.includes(DRY_RUN_TIMEOUT)) return { refusal: BUSY, busy: true };
-      const trigger = FALLBACK_TRIGGERS.find((line) => result.seen.includes(line));
-      const failedTests = trigger === FAILED_INITIAL_RUN ? (result.failedTests ?? []) : [];
-      const why = trigger === undefined ? '' : ` (${trigger}${failedTests.length > 0 ? `: ${nameTests(failedTests)}` : ''})`;
-      return { refusal: `Stryker exited ${result.code}${why}`, busy: false, trigger, failedTests };
+      const line = FALLBACK_TRIGGERS.find((marker) => result.seen.includes(marker));
+      if (line === undefined) return { refusal: `Stryker exited ${result.code}`, busy: false };
+      const failedTests = line === FAILED_INITIAL_RUN ? (result.failedTests ?? []) : [];
+      return { refusal: `Stryker exited ${result.code} (${line}${on(failedTests, ': ')})`, busy: false, trigger: { line, failedTests } };
     }
-    const text = deps.readFile(report);
-    if (text === undefined) return { refusal: `Stryker wrote no report at ${report}`, busy: false };
+    const text = deps.readFile(reportPath);
+    if (text === undefined) return { refusal: `Stryker wrote no report at ${reportPath}`, busy: false };
     let raw: unknown;
     try {
       raw = JSON.parse(text);
     } catch {
       // fail-open: an unreadable report refuses the lane (exit 2), never passes it.
-      return { refusal: `Stryker's report ${report} is not JSON`, busy: false };
+      return { refusal: `Stryker's report ${reportPath} is not JSON`, busy: false };
     }
     const mutants = readMutants(pruneToTargets(raw, lane.cwd, mutate), lane.cwd);
     return typeof mutants === 'string' ? { refusal: mutants, busy: false } : { mutants };
+  };
+  const run = async (mutate: string[], extra: string[], env: Record<string, string>): Promise<Run> => {
+    deps.removeFile(report);
+    return settle(await deps.runStryker(cwd, ['run', wrapper, ...extra, '--mutate', mutate.join(',')], env), mutate, report);
   };
 
   const key = lane.reuse ? deps.reuseKey(lane) : null;
   const reuseArgs: string[] = [];
   if (key !== null) {
     const file = join(deps.reportsDir, `${slug}.incremental-${key}.json`);
-    const stored = deps.readFile(file);
-    const kept = stored === undefined ? null : forReuse(stored);
+    // An absent file reads as "undefined", which is no reuse file.
+    const kept = forReuse(String(deps.readFile(file)));
     if (kept === null) deps.removeFile(file);
     else deps.writeFile(file, kept);
     reuseArgs.push('--incremental', '--incrementalFile', file);
@@ -202,24 +249,24 @@ export async function judgeLane(plan: Plan, deps: LaneDeps): Promise<LaneResult>
   /** Files judged in the fallback mode; their timeouts retry in it too. */
   const ownSuite = new Set<string>();
   let fellBack: string | null = null;
-  let flaky: string | undefined;
-  const on = (failedTests: readonly string[] | undefined): string =>
-    failedTests !== undefined && failedTests.length > 0 ? ` on ${nameTests(failedTests)}` : '';
+  /** The tests the first dry run failed on, when a lane with no fallback ran it again. */
+  let failedFirst: readonly string[] | null = null;
   let first = await run(plan.targets.map(local), reuseArgs, firstEnv);
   if ('refusal' in first && first.trigger !== undefined && fallbackEnv !== undefined) {
-    fellBack = `its dry run failed: "${first.trigger}"${on(first.failedTests)}`;
+    fellBack = `its dry run failed: "${first.trigger.line}"${on(first.trigger.failedTests)}`;
     plan.targets.forEach((target) => ownSuite.add(target));
     first = await run(plan.targets.map(local), reuseArgs, fallbackEnv);
-  } else if ('refusal' in first && first.trigger === FAILED_INITIAL_RUN) {
+  } else if ('refusal' in first && first.trigger?.line === FAILED_INITIAL_RUN) {
     // No fallback mode: run the same dry run once more, as a lane with one reruns in it.
-    const failedFirst = first.failedTests;
+    failedFirst = first.trigger.failedTests;
     first = await run(plan.targets.map(local), reuseArgs, firstEnv);
-    if ('refusal' in first && first.trigger === FAILED_INITIAL_RUN) {
+    if ('refusal' in first && first.trigger?.line === FAILED_INITIAL_RUN) {
       return refused(`the initial test run failed on both runs, the second time: ${first.refusal}; fix those tests, then run again`, null);
     }
-    if (!('refusal' in first)) flaky = `its initial test run failed${on(failedFirst)}, then passed when run again: the test is flaky; ${FIX_THE_FLAKE}`;
   }
   if ('refusal' in first) return refused(first.refusal, fellBack);
+  // It failed, then passed when run again.
+  const flaky = failedFirst === null ? undefined : `its initial test run failed${on(failedFirst)}, then passed when run again: the test is flaky; ${FIX_THE_FLAKE}`;
   let mutants = first.mutants;
 
   // A file whose every live mutant is NoCoverage had no related suite reach it
@@ -237,15 +284,35 @@ export async function judgeLane(plan: Plan, deps: LaneDeps): Promise<LaneResult>
   const noMutants = plan.targets.filter((target) => !mutants.some((m) => m.file === target));
   const pass = await retryTimeouts(
     mutants,
-    async (m) => {
-      const range = mutantRange(m, local(m.file));
-      if (range === null) return { refusal: 'its report gives no full location to retry it by', busy: false };
-      const env = (ownSuite.has(m.file) ? fallbackEnv : undefined) ?? firstEnv;
-      const retry = await run([range], ['--concurrency', '1', '--timeoutMS', String(RETRY_TIMEOUT_MS)], env);
+    async (round, deadline) => {
+      // A round is never empty, and all of it is in one mode (the group below).
+      const env = (ownSuite.has((round[0] as Mutant).file) ? fallbackEnv : undefined) ?? firstEnv;
+      const files = new Set(round.map((m) => m.file));
+      const mutators = new Set(round.map((m) => m.mutator));
+      const excluded = [...new Set(mutants.filter((o) => files.has(o.file) && !mutators.has(o.mutator)).map((o) => o.mutator))];
+      deps.writeFile(retryWrapper, retryConfig(join(cwd, lane.config), retryReport, { ignorer: RETRY_PLUGIN, reporter: RETRY_REPORTER }, excluded));
+      deps.removeFile(retryReport);
+      deps.removeFile(events);
+      // Stryker mutates every node inside each `--mutate` range; the ignorer, given the spans, drops those nested in them.
+      const spans = round.map((m) => `${local(m.file)}:${mutantSpan(m)}`);
+      const result = await deps.runStryker(
+        cwd,
+        ['run', retryWrapper, '--concurrency', String(RETRY_CONCURRENCY), '--timeoutMS', String(RETRY_TIMEOUT_MS), '--mutate', spans.join(',')],
+        { ...env, [RETRY_SPANS_VAR]: spans.join('\n'), [RETRY_EVENTS_VAR]: events },
+        deadline - deps.now(),
+      );
+      const { dryRunEnd, tested } = readEvents(deps.readFile(events), lane.cwd);
+      if (result.stopped === true) return { dryRunEnd, tested, stopped: true, report: null };
+      const retry = settle(result, spans, retryReport);
+      if ('mutants' in retry) return { dryRunEnd, tested, stopped: false, report: retry.mutants };
       // The lane's own run passed its initial test run, so a test failing in the retry's is flaky.
-      return 'refusal' in retry && retry.trigger === FAILED_INITIAL_RUN ? { refusal: flakyRetry(retry.failedTests ?? []), busy: false } : retry;
+      const refusal = retry.trigger?.line === FAILED_INITIAL_RUN ? flakyRetry(retry.trigger.failedTests) : retry.refusal;
+      return { refusal, busy: retry.busy, dryRunEnd };
     },
     deps.now,
+    deps.log,
+    // A fallback file's round runs under the fallback's variables, so it never shares one with the lane's.
+    (m) => String(ownSuite.has(m.file)),
   );
   const judgement = judge(pass.mutants);
   const refusals = [...pass.refusals, ...judgement.unknown.map((u) => `unknown status: ${u}`)];

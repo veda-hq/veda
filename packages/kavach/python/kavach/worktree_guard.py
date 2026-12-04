@@ -21,6 +21,13 @@ Two more folders outside every checkout belong to one session, and from its
 owned checkout it may write them (``SessionFolders``): its scratchpad in
 Claude Code's temp folder, named by the payload's ``session_id``, and the
 side-session notes folders the desktop app granted it.
+
+A managed worktree passes the gate, but not silently when it is another live
+session's (rule ``other-sessions-worktree``, veda#363). That is the case when
+the desktop app's record of this session names a different worktree, or a
+main checkout (a scheduled task's, veda#641), and another record, not
+archived, names this one. It warns until the consumer's ``rules`` set it to
+refuse.
 """
 
 from __future__ import annotations
@@ -35,7 +42,7 @@ import sys
 import tempfile
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Mapping, NoReturn, Sequence
+from typing import Any, Mapping, NamedTuple, NoReturn, Sequence
 
 
 HERE = Path(__file__).resolve().parent
@@ -55,7 +62,7 @@ def is_exit(error: SystemExit, *codes: int) -> bool:
     """Whether ``error`` exits with one of ``codes``, as an int: Python exits 1
     for ``SystemExit(2.0)`` although ``2.0 == 2``."""
 
-    return type(error.code) is int and error.code in codes
+    return type(error.code) in (int,) and error.code in codes
 
 
 def failure(error: BaseException) -> str:
@@ -127,6 +134,9 @@ boundary = load_boundary(HERE / "boundary.py")
 config = load_config(HERE / "config.py")
 refusal_log = load_module("kavach_worktree_refusal_log", HERE / "refusal_log.py")
 clone_writers = load_module("kavach_worktree_clone_writers", HERE / "clone_writers.py", register=True)
+# For the trial-mode reading and warning every rule shares (`mode_of`,
+# `context`, `answer`); none of them loads a module of its own.
+rules = load_module("kavach_worktree_rules", HERE / "rules.py", register=True)
 
 
 def settings() -> Any:
@@ -261,17 +271,15 @@ def claude_memory_root(primary: Path) -> Path | None:
     return resolved
 
 
-# A Claude Code session id, as the PreToolUse payload's `session_id` carries
-# it, and a desktop app session (`CLAUDE_CODE_HOST_SESSION_ID`). Each is
-# matched whole before it names a folder, so neither can carry a `..` or a `/`.
-SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-HOST_SESSION = re.compile(r"local_" + SESSION_ID.pattern)
+# The session ids and the desktop app's record of a session live in
+# boundary.py, which the cd-out-of-worktree rule reads them from too.
+SESSION_ID = boundary.SESSION_ID
+HOST_SESSION = boundary.HOST_SESSION
+claude_app_root = boundary.claude_app_root
+session_record = boundary.session_record
 # One folder name in Claude Code's per-project temp folder (a slug of the
 # project's path).
 PROJECT_SLUG = re.compile(r"[A-Za-z0-9_-]{1,255}")
-# The desktop app's record of a session is a few hundred KB; past this it is
-# not read.
-RECORD_LIMIT = 8 * 1024 * 1024
 
 
 def claude_temp_root(environ: Mapping[str, str]) -> Path | None:
@@ -291,12 +299,6 @@ def real_directory(path: Path) -> bool:
     """A directory that is not a symlink."""
 
     return not path.is_symlink() and path.is_dir()
-
-
-def claude_app_root() -> Path:
-    """The desktop app's support folder, where it keeps session notes."""
-
-    return Path.home() / "Library" / "Application Support" / "Claude"
 
 
 def notes_root() -> Path:
@@ -337,7 +339,7 @@ class SessionFolders:
         """This session's scratchpad, when ``target`` lies in it."""
 
         root = claude_temp_root(self.environ)
-        if self.session_id is None or root is None:
+        if None in (self.session_id, root):
             return None
         resolved = target.resolve()
         if not boundary.is_inside(resolved, root):
@@ -348,7 +350,8 @@ class SessionFolders:
         if parts[1] != self.session_id or parts[2] != "scratchpad":
             return None
         try:
-            if root.is_symlink() or root.stat().st_uid != os.getuid():
+            # A symlink at the root fails real_directory below.
+            if root.stat().st_uid != os.getuid():
                 return None
         except OSError:
             return None
@@ -393,25 +396,6 @@ class SessionFolders:
         if not boundary.is_inside(resolved, notes_root()):
             return False
         return any(boundary.is_inside(resolved, folder) for folder in self.notes())
-
-
-def session_record(app: Path, host: str) -> dict[str, Any] | None:
-    """The desktop app's record of session ``host``, when exactly one is
-    found (``claude-code-sessions/<account>/<org>/<host>.json``)."""
-
-    found = list((app / "claude-code-sessions").glob(f"*/*/{host}.json"))
-    if len(found) != 1:
-        return None
-    path = found[0]
-    try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > RECORD_LIMIT:
-            return None
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
-        return None
-    if not isinstance(record, dict) or record.get("sessionId") != host:
-        return None
-    return record
 
 
 def granted_notes(record: dict[str, Any], notes: Path) -> list[str]:
@@ -557,21 +541,20 @@ def mutation_targets(
         # Deliberately NOT given read_namespaces: a file tool names exactly one
         # path and always writes it, so there is no input operand to misread.
         return [target] if target else None
-    if tool == "Bash":
-        command = boundary.tool_command(values)
-        return (
-            boundary.mutation_directories(
-                command,
-                cwd,
-                read_namespaces=read_namespaces,
-                collected=collected,
-                push_hosts=push_hosts,
-            )
-            if command
-            else None
+    if tool not in {"Bash"}:
+        boundary.deny("unsupported mutation event")
+    command = boundary.tool_command(values)
+    return (
+        boundary.mutation_directories(
+            command,
+            cwd,
+            read_namespaces=read_namespaces,
+            collected=collected,
+            push_hosts=push_hosts,
         )
-    boundary.deny("unsupported mutation event")
-    return None  # unreachable; deny() raises
+        if command
+        else None
+    )
 
 
 def denial(
@@ -742,7 +725,7 @@ def shell_reader() -> ModuleType | None:
         return sys.modules[name]
     try:
         spec = importlib.util.spec_from_file_location(name, HERE / "git_safety.py")
-        if spec is None or spec.loader is None:
+        if getattr(spec, "loader", None) is None:
             return None
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
@@ -835,7 +818,8 @@ def unreadable_constructs(
             # is not a second unknown program.
             continue
         if head in INTERPRETERS or re.fullmatch(r"python[0-9]+(\.[0-9]+)*", head):
-            inline = next((word.text for word in words[1:] if word.text in inline_flags(head)), None)
+            # The interpreter's own word is never one of its flags.
+            inline = next((word.text for word in words if word.text in inline_flags(head)), None)
             if inline is not None:
                 add(f"an inline {head} program (`{head} {inline}`)")
             elif any(not word.text.startswith("-") for word in words[1:]):
@@ -848,23 +832,24 @@ def unreadable_constructs(
             # as a construct, so name the push whose destination it hides.
             texts = [word.text for word in words]
             verb, _ = boundary.git_command(texts, None)
-            if verb is not None and verb < len(texts) and texts[verb] in {"push", "send-pack"}:
+            if verb is not None and texts[verb : verb + 1] in (["push"], ["send-pack"]):
                 add(f"`git {texts[verb]}` with an expansion on its line, whose destination the guard cannot place")
         if not own and boundary.mutation_directories(
             shlex.join(word.text for word in words), cwd, push_hosts=push_hosts
         ) is None:
             texts = [word.text for word in words]
+            args = texts[1:]
             verb, _ = boundary.git_command(texts, None) if head == "git" else (None, None)
-            if verb is not None and verb < len(texts) and texts[verb] in {"push", "send-pack"}:
+            # git_command's verb is a word's index, or len(texts) with none.
+            named = texts[verb : verb + 1] if verb is not None else []
+            if named in (["push"], ["send-pack"]):
                 add(
                     f"`git {texts[verb]}` to a repository the guard cannot place "
                     f"(only a URL on a host worktree.pushHosts lists, {listed(push_hosts)}, "
                     "or this repository itself, is placed)"
                 )
             elif (
-                verb is not None
-                and verb < len(texts)
-                and texts[verb] in {"remote", "config", "fetch", "pull"}
+                named in (["remote"], ["config"], ["fetch"], ["pull"])
                 and boundary.git_remote_url_writes(texts[verb], texts[verb + 1 :]) not in (None, ([], [], []))
             ):
                 add(
@@ -872,31 +857,38 @@ def unreadable_constructs(
                     "that the guard cannot place (only a URL on a host worktree.pushHosts lists, "
                     f"{listed(push_hosts)}, or this repository itself)"
                 )
-            elif verb is not None and verb < len(texts):
+            elif named:
                 # An alias, a verb git does not list, or a form of a known
                 # verb the guard does not place (`config core.fsmonitor`).
                 add(f"`git {shown(texts[verb])}`, a git command or option whose writes the guard does not read")
-            elif head in boundary.GIT_RUNNERS and any(os.path.basename(text) == "git" for text in texts[1:]):
+            elif head in boundary.GIT_RUNNERS and any(os.path.basename(text) == "git" for text in args):
                 # `pnpm add git` names a package, but is refused the same
                 # way: the word, not where it sits, is what fails closed.
                 add(
                     f"`{head}` with `git` on its line, which the guard reads only "
                     "when `git` is the command itself"
                 )
-            elif head in boundary.GIT_RUNNERS and boundary.runner_runs_shell_program(head, texts[1:]):
+            elif head == "pnpm" and boundary.pnpm_folder_unplaced(args, cwd):
+                add(
+                    "`pnpm` with a folder the guard cannot place: one named before the "
+                    "subcommand and moved again after it (`--dir`, `-C`, `-w`, `-r`, `--filter`, "
+                    "`--store-dir`), an option the guard does not list for the subcommand, or a "
+                    "`pack` folder not named once before `pack`; name the folder once, before the "
+                    "subcommand (`pnpm --dir <folder> pack`)"
+                )
+            elif head in boundary.GIT_RUNNERS and boundary.runner_runs_shell_program(head, args):
                 add(
                     f"`{head}` handing a shell a program (`sh -c`, or its own shell mode), "
                     "which the guard does not read"
                 )
-            elif head in boundary.GIT_RUNNERS and boundary.runner_runs_inline_program(head, texts[1:]):
+            elif head in boundary.GIT_RUNNERS and boundary.runner_runs_inline_program(head, args):
                 add(
                     f"`{head}` handing an interpreter an inline program or its standard input "
                     "(`node -e`, `python3 -c`, or no script), or an option the guard does not "
                     "list for it, which the guard does not read"
                 )
-            elif head in boundary.GIT_RUNNERS and boundary.runner_program_targets(
-                head, texts[1:], cwd, push_hosts=push_hosts
-            ) is None:
+            # Any other program's is [], never None: no runner, no slot.
+            elif boundary.runner_program_targets(head, args, cwd, push_hosts=push_hosts) is None:
                 add(
                     f"`{head}` starting a program the guard reads as it would without `{head}` and "
                     "cannot prove (`deno eval`, `xargs`), a package or tool it would download or put "
@@ -930,7 +922,8 @@ def listed(hosts: Sequence[str]) -> str:
 
 
 def joined(items: list[str]) -> str:
-    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+    # "A", "A and B", "A, B and C": with one item, the empty list before it drops out.
+    return " and ".join(filter(None, [", ".join(items[:-1]), items[-1]]))
 
 
 def unresolved(
@@ -943,7 +936,7 @@ def unresolved(
     it could not be read and the way out. The leading words stay as they
     were, so earlier logs and searches still match."""
 
-    if tool != "Bash":
+    if tool not in ("Bash",):
         return (
             f"{UNRESOLVED}: the file path cannot be read as one place. "
             "Give the tool an absolute path inside this worktree."
@@ -974,7 +967,7 @@ def run_folders(segments: list[Any]) -> set[Path]:
     folders: set[Path] = set()
     for words, current, *_rest in segments:
         folder = current
-        if os.path.basename(words[0]) == "git":
+        if os.path.basename(words[0]) in {"git"}:
             _verb, git_target = boundary.git_command(list(words), current)
             folder = git_target or current
         folders.add(folder)
@@ -994,17 +987,18 @@ def not_owned(
     the places it writes. The leading words stay as they were, so earlier
     logs and searches still match."""
 
-    if targets is None and tool != "Bash":
+    bash = tool in ("Bash",)
+    if targets is None and not bash:
         return f"{NOT_OWNED}. The tool's file path cannot be read as one place."
     # A folder a command runs in is counted as a write there with every
     # file it names: it comes last, said as that, so the files show first.
-    folders = run_folders(segments or []) if tool == "Bash" else set()
+    folders = run_folders(segments or []) if bash else set()
     unique = list(dict.fromkeys(targets or []))
     places = [place for place in unique if place not in folders] + [
         place for place in unique if place in folders
     ]
     if not places:
-        if tool != "Bash":
+        if not bash:
             return f"{NOT_OWNED}."
         found = unreadable_found(boundary.tool_command(values), cwd, push_hosts)
         if not found:
@@ -1197,7 +1191,7 @@ def refuse_during_push(tool: object, targets: list[Path], root: Path) -> None:
     run = live_push(root)
     if run is None:
         return
-    if tool == "Bash":
+    if tool in ("Bash",):
         what = "this command may write in it"
     else:
         changed = [target for target in inside if not git_ignores(checkout, target.resolve())]
@@ -1281,9 +1275,12 @@ def in_fence(target: Path, fence: Path) -> bool:
     if boundary.is_inside(resolved, fence):
         return True
     anchor, rest = fence, []
-    while not os.path.lexists(anchor) and anchor != anchor.parent:
-        rest.insert(0, anchor.name.casefold())
-        anchor = anchor.parent
+    # The fence is resolved, so the walk ends at the root, which exists:
+    # one step at most for each part of it.
+    for _part in fence.parts:
+        if not os.path.lexists(anchor):  # once it exists, the rest of the walk stays put
+            rest.insert(0, anchor.name.casefold())
+            anchor = anchor.parent
     for ancestor in (resolved, *resolved.parents):
         try:
             same = os.path.samefile(ancestor, anchor)
@@ -1372,7 +1369,7 @@ def refuse_target(
     fenced = fence_of(target, root, fences)
     if fenced is not None:
         (place, what), how = fenced
-        where = "is inside" if how == "inside" else "holds"
+        where = "is inside" if how in {"inside"} else "holds"
         boundary.deny(f"mutation target {target} {where} {place}, {what}; {way_out}")
     boundary.deny(denial(target, root, primary, folders))
 
@@ -1403,19 +1400,152 @@ def reviewed(
         refuse_during_push("Bash", [root, *declared], root)
         return True
     named = boundary.reviewed_cli_named(command, entries)
-    if named is None:
-        return False
-    listed = ", ".join(" ".join(subcommand.words) for subcommand in named.subcommands)
-    boundary.deny(
-        f"{UNRESOLVED}: {named.program} is a reviewed CLI here (worktree.reviewedCLIs), "
-        "and runs only as one plain command from this worktree's root: "
-        f"`{named.program}` itself (no path, no variable before it), one listed subcommand "
-        f"({listed}), then words that are literal: text in single quotes, or in double quotes "
-        "with no $, backtick or backslash inside; no redirection, pipe, chain, comment, glob "
-        "or `$(...)`. Write long text to a file under .tmp/ and pass the file where the "
-        "subcommand takes one."
-    )
+    if named is not None:
+        listed = ", ".join(" ".join(subcommand.words) for subcommand in named.subcommands)
+        boundary.deny(
+            f"{UNRESOLVED}: {named.program} is a reviewed CLI here (worktree.reviewedCLIs), "
+            "and runs only as one plain command from this worktree's root: "
+            f"`{named.program}` itself (no path, no variable before it), one listed subcommand "
+            f"({listed}), then words that are literal: text in single quotes, or in double quotes "
+            "with no $, backtick or backslash inside; no redirection, pipe, chain, comment, glob "
+            "or `$(...)`. Write long text to a file under .tmp/ and pass the file where the "
+            "subcommand takes one."
+        )
     return False
+
+
+OTHER_SESSIONS_WORKTREE = config.OTHER_SESSIONS_WORKTREE_RULE
+# The `mode` of the row a failed or partial record scan logs (veda#588). It is
+# not one of the rule's modes: the call goes on as if no owner were found.
+SCAN_FAILED = "scan-failed"
+
+
+class OtherSessionsFinding(NamedTuple):
+    """What ``other_sessions_worktree`` found: why the write is in another
+    session's worktree (``message``, or None), and what went wrong reading the
+    records (``scan``, or None)."""
+
+    message: str | None
+    scan: str | None = None
+
+
+def other_sessions_worktree(
+    session_id: object, root: Path, loaded: Any, environ: Mapping[str, str]
+) -> OtherSessionsFinding:
+    """Why a write from ``root`` is in another session's worktree, if it is.
+
+    It fires only when both hold (veda#363):
+
+    - the desktop app's record of this session names its worktree
+      (``boundary.session_worktree``, the record #362's rule trusts), and that
+      worktree is not ``root``; or the record names a main checkout
+      (``boundary.session_main_checkout``), as a scheduled task's does, since
+      the task makes its own worktree later (veda#641);
+    - another record, not archived, names ``root`` as its ``cwd``
+      (``boundary.worktree_owners``).
+
+    So a worktree shared with the session that started this one passes (this
+    session's own record names it). So do a worktree the session made itself
+    and a subagent's ``agent-*`` worktree, since no other record names them.
+    With no record, or one that does not match, nothing fires and nothing is
+    said. A scan that failed, or skipped records it could not read, is said
+    in ``scan`` (veda#588); a failed scan finds no owner."""
+
+    own = boundary.session_worktree(session_id, loaded.own_checkout, environ)
+    started = None
+    if own is None:
+        started = boundary.session_main_checkout(session_id, loaded.own_checkout, environ)
+        if started is None:
+            return OtherSessionsFinding(None)
+    elif own.resolve() == root.resolve():
+        return OtherSessionsFinding(None)
+    scan = boundary.worktree_owners(root, environ.get("CLAUDE_CODE_HOST_SESSION_ID", ""))
+    problem = None
+    if scan.owners is None:
+        problem = f"failed ({scan.failure}), so it found no owner"
+    elif scan.skipped:
+        records = {1: "record, which names"}.get(scan.skipped, "records, which name")
+        problem = f"could not read {scan.skipped} session {records} no owner"
+    if not scan.owners:
+        return OtherSessionsFinding(None, problem)
+    owners = scan.owners
+    if owners[1:]:
+        sessions, whose = f"{len(owners)} other live sessions work", "their"
+    else:
+        sessions, whose = "another live session works", "that session's"
+    if own is None:
+        # No `cd` to the main checkout: writes there are refused. Rule
+        # `cd-out-of-worktree` lets this `cd` through (veda#641).
+        return OtherSessionsFinding(
+            f"the shell is in worktree {root.name}, which {sessions} in; this session started "
+            f"in the main checkout {started}, so its own worktree is one it made. A write here "
+            f"changes {whose} files and branch. Run `cd <the worktree this session made>` alone "
+            f"to return, then retry (the shell is in {root}).",
+            problem,
+        )
+    return OtherSessionsFinding(
+        f"the shell is in worktree {root.name}, which {sessions} in; this session's is "
+        f"{own.name}. A write here changes {whose} files and branch. Run "
+        f"`cd {shlex.quote(str(own))}` alone to return, then retry (the shell is in {root}).",
+        problem,
+    )
+
+
+def judge_other_sessions_worktree(
+    data: dict[str, object], root: Path, loaded: Any, environ: Mapping[str, str]
+) -> str | None:
+    """Run ``other_sessions_worktree`` in its mode: refusing, deny; warning,
+    log the fire and return the answer to print once the call is allowed.
+
+    While it warns, an error in it allows the call and logs a row naming the
+    error's type; once it refuses, the error refuses too (``run``).
+
+    A record scan that failed or skipped records is not such an error: in
+    either mode it logs a row of its own (mode ``scan-failed``) and the call
+    is judged by the owners the scan did find, none when it failed. So a
+    broken scan never refuses (#335's lockout) and never hides (veda#588)."""
+
+    mode, refuses_from = rules.mode_of(loaded, OTHER_SESSIONS_WORKTREE)
+    scan: str | None = None
+
+    def note_scan(outcome: str) -> None:
+        # The row says only what this rule decided: a later check in the
+        # guard can still refuse the call.
+        if scan:
+            refusal_log.record(
+                "worktree",
+                json.dumps(data),
+                f"WARNING: the {OTHER_SESSIONS_WORKTREE} record scan {scan}; this rule {outcome}.",
+                rule=OTHER_SESSIONS_WORKTREE,
+                mode=SCAN_FAILED,
+            )
+
+    try:
+        message, scan = other_sessions_worktree(data.get("session_id"), root, loaded, environ)
+    except Exception as error:
+        if mode in {"refuse"}:
+            raise
+        message = None
+        refusal_log.record(
+            "worktree",
+            json.dumps(data),
+            f"WARNING: the {OTHER_SESSIONS_WORKTREE} check failed ({type(error).__name__}), "
+            "so it did not judge this call; the call was allowed.",
+            rule=OTHER_SESSIONS_WORKTREE,
+            mode=mode,
+        )
+    if message is None:
+        note_scan("let the call through")
+        return None
+    fire = rules.Fire(OTHER_SESSIONS_WORKTREE, mode, message, refuses_from)
+    if mode in {"refuse"}:
+        note_scan("refused the call")
+        refusal_log.label(OTHER_SESSIONS_WORKTREE, mode)
+        print(rules.refusal([fire]), file=sys.stderr)
+        raise SystemExit(2)
+    note_scan("let the call through")
+    refusal_log.record("worktree", json.dumps(data), f"WARNING: {message}", rule=OTHER_SESSIONS_WORKTREE, mode=mode)
+    return rules.answer([rules.context(fire)])
 
 
 def main() -> None:
@@ -1434,7 +1564,8 @@ def main() -> None:
         # there): `cd <worktree>` is a read. Before this, every call from such
         # a folder was refused, the `cd` back included, for the rest of the
         # session (veda#335).
-        if data.get("tool_name") == "Bash":
+        # A tuple, not a set: a malformed payload's tool_name may be unhashable.
+        if data.get("tool_name") in ("Bash",):
             values = data.get("tool_input")
             command = boundary.tool_command(values) if isinstance(values, dict) else ""
             if command and boundary.shell_is_read_only(command):
@@ -1454,7 +1585,8 @@ def main() -> None:
     values = data.get("tool_input")
     if not isinstance(values, dict):
         boundary.deny("missing tool input")
-    if tool == "Bash":
+    bash = tool in ("Bash",)
+    if bash:
         command = boundary.tool_command(values)
         if command and boundary.shell_is_read_only(command):
             return
@@ -1467,7 +1599,7 @@ def main() -> None:
             return
     # Only the shell parser reads these (a file tool is never given them), and
     # finding them costs git starts, so an Edit or Write does not pay for them.
-    read_namespaces = harness_state_roots(root, primary) if tool == "Bash" else ()
+    read_namespaces = harness_state_roots(root, primary) if bash else ()
     segments: list[Any] = []
     targets = mutation_targets(tool, values, cwd, read_namespaces, segments, loaded.push_hosts)
     memory = claude_memory_root(primary)
@@ -1494,20 +1626,32 @@ def main() -> None:
         fences = clone_fences(root, loaded.own_checkout, os.environ)
     elif not linked or not boundary.is_claude_managed(root, primary):
         boundary.deny(not_owned(tool, values, cwd, targets, segments, loaded.push_hosts))
+    # A managed worktree passes the gate, but another live session's does not
+    # pass silently (veda#363): on trial it warns once the call is allowed,
+    # refusing it denies here. Before the trusted and reviewed returns, so it
+    # judges them too.
+    warning = None if clone else judge_other_sessions_worktree(data, root, loaded, os.environ)
+
+    def allow() -> None:
+        if warning is not None:
+            print(warning)
+
     # The consumer's `protectedPaths` hold in either kind of owned checkout.
     fences += protected_fences(root, loaded)
     way_out = CLONE_WAY_OUT if clone else WORKTREE_WAY_OUT
-    if tool == "Bash" and boundary.trusted_request(
+    if bash and boundary.trusted_request(
         boundary.tool_command(values), cwd, root, trusted
     ):
         # A script the consumer reviewed and trusts, reached only after
         # ownership above. What it writes is unproven, so it counts as
         # writing in the checkout while a push runs.
         refuse_during_push(tool, [root], root)
+        allow()
         return
-    if tool == "Bash" and reviewed(
+    if bash and reviewed(
         boundary.tool_command(values), cwd, root, primary, loaded.reviewed_clis, fences, way_out
     ):
+        allow()
         return
     if targets is None:
         boundary.deny(unresolved(tool, values, cwd, loaded.push_hosts))
@@ -1524,7 +1668,7 @@ def main() -> None:
             or folders.holds(target)
         ):
             refuse_target(target, root, primary, fences, folders, way_out)
-    if fences and tool == "Bash":
+    if fences and bash:
         refuse_named_root(segments, root, fences, read_namespaces, way_out, loaded.push_hosts)
         # git and package managers write paths their command lines do not
         # name (`clone_writers`). In an owned clone they are judged by all
@@ -1539,6 +1683,7 @@ def main() -> None:
         if reason is not None:
             boundary.deny(reason)
     refuse_during_push(tool, targets, root)
+    allow()
 
 
 def run() -> None:

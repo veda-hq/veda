@@ -90,6 +90,108 @@ describe('skills/working-rules/SKILL.md', () => {
   });
 });
 
+describe('skills/slice-review/SKILL.md', () => {
+  const text = read('skills/slice-review/SKILL.md');
+  const flat = text.replace(/\s+/g, ' ');
+
+  it('opens with the frontmatter a plugin skill needs', () => {
+    frontmatter(text, 'slice-review');
+  });
+
+  it('passes the slice and its contract to a fresh reader, never the conversation', () => {
+    for (const rule of [
+      /Before `niyam propose` for a slice/,
+      /the slice's title and body, verbatim/,
+      /Leave out the conversation, your reasons/,
+      /One subagent, one pass/,
+    ]) {
+      assert.match(flat, rule);
+    }
+  });
+
+  it('runs the slice-reviewer agent, and Explore only where no copy of it is listed', () => {
+    assert.match(
+      flat,
+      /Use the `slice-reviewer` agent: `sarathi:slice-reviewer` where the sarathi plugin is enabled, else `slice-reviewer` where the project carries `\.claude\/agents\/slice-reviewer\.md`, else the `Explore` type/,
+    );
+    assert.match(flat, /no shell, where `Explore` has one/);
+    assert.match(flat, /`omitClaudeMd: true` keeps the user, project and local `CLAUDE\.md` out when Claude Code spawns it as a subagent/);
+    assert.match(flat, /Where a hook runs the call as a separate session instead, that session loads `CLAUDE\.md`, the memory index and the user's instructions unless the hook reads the agent's file and honours the key too/);
+  });
+
+  const brief = /```text\n([\s\S]*?)\n```/.exec(text)?.[1]?.replace(/\s+/g, ' ') ?? '';
+
+  it('holds an adversarial brief that asks for findings only, or says none were found', () => {
+    for (const part of [/^Adversarial review\./, /Do not validate or praise, and summarise only in the paraphrase below/, /at most five findings, most serious first, whichever check found them/, /"Nothing found" after the paraphrase/, /\*\*You will see:\*\*/, /\*\*Why:\*\*/, /\*\*Guards:\*\*/, /SLICE <title and body, verbatim>$/]) {
+      assert.match(brief, part);
+    }
+  });
+
+  it('asks for a paraphrase of the slice before the findings', () => {
+    const paraphrase = brief.indexOf('**What this proposes** and **What exists now, per this slice**');
+    assert.ok(paraphrase >= 0, 'the brief names the two paraphrase sections');
+    assert.ok(paraphrase < brief.indexOf('at most five findings'), 'the paraphrase comes before the findings');
+    assert.match(brief, /a wrong paraphrase is itself a finding/);
+    assert.match(brief, /A part you cannot paraphrase is a blocker finding/);
+  });
+
+  it('checks what the slice says exists against the files, but not what it will create', () => {
+    assert.match(brief, /a statement about how a file or the code works now that the file does not bear out: a blocker/);
+    assert.match(brief, /a file, function, command or label the slice cites as existing that does not exist\. Check every one\. Files the slice says it will create are not findings/);
+    assert.match(brief, /a named path that does not exist and that the slice does not say it creates/);
+  });
+
+  it('has the proposing agent give each finding one named answer where the owner sees it', () => {
+    for (const answer of ['FIX', 'CONTEST', 'ESCALATE', 'DECLINE']) {
+      assert.match(flat, new RegExp(`- \\*\\*${answer}:\\*\\*`));
+    }
+    assert.match(flat, /Give each finding exactly one answer/);
+    assert.match(flat, /Cite evidence the reviewer could read/);
+    assert.match(flat, /"It was intentional" is not evidence/);
+    assert.match(flat, /Do not change a severity/);
+    assert.match(flat, /on the page `niyam propose --page` names/);
+  });
+
+  it('records a reviewer that returned no report as not run, never as nothing found', () => {
+    assert.match(flat, /A reviewer that fails, times out or returns no report did not review/);
+    assert.match(flat, /Run it once more; a run that returned no report was not a pass, so this is not a second pass/);
+    assert.match(flat, /the page says "not run", never "Nothing found"/);
+    assert.match(flat, /one pass is the step/);
+  });
+
+  it('is the file veda tells its agents to use before proposing', () => {
+    const claude = readFileSync(new URL('../../../CLAUDE.md', import.meta.url), 'utf8').replace(/\s+/g, ' ');
+    assert.match(claude, /Before `niyam propose` for a slice, have it read with fresh eyes, as `packages\/sarathi\/skills\/slice-review\/SKILL\.md` says/);
+    assert.match(claude, /one `slice-reviewer` subagent \(`\.claude\/agents\/slice-reviewer\.md`, no shell\)/);
+  });
+});
+
+describe('agents/slice-reviewer.md', () => {
+  const text = read('agents/slice-reviewer.md');
+
+  it('reads and searches only, and runs without CLAUDE.md as a subagent', () => {
+    const block = /^---\n([\s\S]*?)\n---\n/.exec(text)?.[1];
+    assert.ok(block !== undefined, 'the agent starts with a --- frontmatter block');
+    const fields = new Map(
+      block.split('\n').map((line) => {
+        const at = line.indexOf(':');
+        return [line.slice(0, at).trim(), line.slice(at + 1).trim()] as const;
+      }),
+    );
+    assert.equal(fields.get('name'), 'slice-reviewer');
+    assert.deepEqual(fields.get('tools')?.split(/,\s*/), ['Read', 'Grep', 'Glob']);
+    assert.equal(fields.get('omitClaudeMd'), 'true');
+    assert.equal(fields.get('model'), 'sonnet');
+    assert.ok(!fields.has('disallowedTools'), 'an allow list, not a deny list, so no new tool slips in');
+  });
+
+  it('is the file veda carries as its project agent, byte for byte', () => {
+    // veda's sessions do not enable the sarathi plugin, so veda keeps its own copy.
+    const project = readFileSync(new URL('../../../.claude/agents/slice-reviewer.md', import.meta.url), 'utf8');
+    assert.equal(project, text);
+  });
+});
+
 describe('skills/research-first/SKILL.md', () => {
   const text = read('skills/research-first/SKILL.md');
   const flat = text.replace(/\s+/g, ' ');

@@ -4,8 +4,8 @@
 test-quality ratchets. Part of [Veda](https://github.com/veda-hq/veda).
 
 ```sh
-npx @veda-hq/pariksha@0.7.14 <check> [flags]
-npx @veda-hq/pariksha@0.7.14 --version
+npx @veda-hq/pariksha@0.8.17 <check> [flags]
+npx @veda-hq/pariksha@0.8.17 --version
 ```
 
 Every check exits 0 when the repository passes, 1 when it refuses something
@@ -15,6 +15,9 @@ stdout, as the scripts they were ported from did), and 2 on a usage or input
 error. `--root <dir>` (default:
 the current directory) names the repository. Node 24 or later. MIT; one
 ported file is ISC, see `NOTICE`.
+
+The package ships its own rules in [`standards/`](standards/README.md): each
+best-practice rule a check enforces, beside that check.
 
 ## The config file
 
@@ -186,7 +189,9 @@ have produced:
 
 - resolved: a commit id naming a commit here, or `ADR-NNNN` /
   `<adr-dir>/NNNN` naming an existing `NNNN-*.md` other than the claiming file
-  (default `docs/adr`);
+  (default `docs/adr`). In `staged` mode the ADR must already be in `HEAD` and
+  still on disk, so one the commit adds is no citation: an ADR and its first
+  citation land in two commits;
 - shape-checked: an issue id with a `--issue-prefix` (`ABC-123`), a GitHub
   pull request or issue URL, or `PR #123`.
 
@@ -199,8 +204,9 @@ Prisma, shell and Markdown files are read, outside `node_modules`, `dist`,
 
 `staged` (the default, for a pre-commit or pre-merge-commit hook) judges only
 the lines the commit adds; on a merge, only lines new against every parent,
-so text a merged branch already carried is not judged again. `tree` judges
-every tracked file. When git cannot read the change it exits 2.
+so text a merged branch already carried is not judged again, and an ADR only
+the merged branch carries is not in `HEAD`. `tree` judges every tracked file
+and reads the ADR folder on disk. When git cannot read the change it exits 2.
 
 ## `boundary`
 
@@ -219,6 +225,48 @@ the repository's deny list.
   `foo-bar`, `foo_bar` and `@Foo/bar` all contain the word `foo`.
 - Binary files (any NUL byte) are skipped. Untracked files are not read.
   Line 0 in a finding is the file's path.
+
+## `bp-rules`
+
+```sh
+pariksha bp-rules <mode> [--config <file>] [--root <dir>]
+```
+
+The mechanical half of a best-practice rule corpus: one Markdown file per
+rule, with YAML-like frontmatter (`id`, `title`, `category`, `severity`,
+`enforcement`, `enforcement_script`, `verified`, `verify_by`, `sources`,
+`applies_to`, `status`, `deprecated_at`), and an index document with a table
+per section and a Summary table derived from them. Judging a rule stays with
+people and agents; this parses, filters, compares dates and counts, each with
+one right answer. A rule is enforced when a hook or CI checks it
+(`enforcement: eslint-rule` or `validator`) and guidance otherwise; one that
+names no tier is guidance. A `README` file in the corpus is not a rule.
+
+```json
+{ "rules": "docs/standards/best-practices", "index": "docs/standards/BEST_PRACTICES.md", "idPrefix": "BP" }
+```
+
+All three are required (pariksha ships no corpus): the corpus folder and the
+index, under `--root`, and the id family, so ids read `BP-SEC-001`. A rule's
+section is the first folder under `rules`; index links are relative to the
+index's folder.
+
+| Mode | Prints | Exits 1 when |
+| ---- | ------ | ------------ |
+| `--inventory` | every rule, projected, with counts by tier | |
+| `--gaps` | active guidance rules, critical first | |
+| `--due [--within <days>] [--today <YYYY-MM-DD>]` | rules whose `verify_by` has passed, falls within the window (30 days), or is missing | |
+| `--next-id <PREFIX>` | the next `<idPrefix>-<PREFIX>-NNN` | |
+| `--corpus-fingerprint` | a sha1 over every rule file's path and bytes | |
+| `--check-wiring [--ids <a,b>]` | each `validator` rule and each rule naming an `enforcement_script`, and the scripts missing under `--root` | a script is missing, or an id names no rule |
+| `--regenerate-index` | the index with its rows, `(N rules)` counts and Summary rebuilt, everything else kept | a rule has no section to go in (named on stderr) |
+| `--check-index` | the Summary as written against the one the rows give | they differ (with the command that recomputes it) |
+
+Every mode prints JSON except `--regenerate-index`, which prints the index
+itself, written as it is so `pariksha bp-rules --regenerate-index >
+.tmp/index.md` round-trips byte for byte. Exit 2 on a usage error (no mode,
+two modes, an option outside its mode, a `--today` that is no real date),
+no settings or bad ones, or a read that fails.
 
 ## `codec-registry`
 
@@ -504,17 +552,23 @@ A line ending in `<!-- doc-ref-ok: <why> -->` (in code, a comment holding
 something absent on purpose. Placeholders (`<id>`, `NNN`) and illustrative
 names (`src/foo.ts`) are never references.
 
-Modes. `--staged` (a commit) reads the index: staged docs and comments,
-and any doc naming a path the commit deletes or renames, under
-DOC-DRIFT-01 and -02. During a merge, what the merge took unchanged from the
-merged branch is that branch's to judge. `--base` (a push, CI) reads the
+Modes. `--staged` (a commit) reads the index against `HEAD`: staged docs
+and comments, and docs naming a path the commit deletes or renames, a
+script it removes, or an identifier or `--flag` it removes that no code in
+the index still holds, under all three checks. A name still in the code
+elsewhere pulls in no doc, which keeps a commit to seconds; the push
+re-checks those, and `name:line` citations. In a doc pulled in only for what
+the commit removed, a finding `HEAD` already had is not the commit's. During
+a merge, what the merge took unchanged from the merged branch is that
+branch's to judge. `--base` (a push, CI) reads the
 `--head` tree (default `HEAD`) against its merge base with `--base`: changed
 docs, and docs naming a deleted or renamed path, a changed file by
 `name:line`, or an identifier, script or `--flag` the diff removed, under
 all three checks; a finding the merge base already had is not this push's.
 `--all` reads every reference file in the worktree; it alone may lower the
 baseline (`--update-baseline`) or seed it (`--write-baseline`). `--checks`
-takes a comma-separated subset (`01,02`).
+takes a comma-separated subset (`01,02`). A finding the merge base or
+`HEAD` might excuse is looked up there under its own check only.
 
 The baseline is a JSON file of per-file counts, `{ "version": 1, "files":
 { "docs/old.md": { "DOC-DRIFT-01": 3 } } }`, for references that predate
@@ -656,7 +710,12 @@ each claim to the repository's real configuration. The JSON `--config`
   "dispatcher": { "path": "scripts/run-validation.sh" },
   "packageRunner": { "path": "scripts/validate-package.sh", "call": "run_validator", "validatorsDir": "scripts/validators" },
   "stageRoots": { "hooks": [".husky"], "workflows": [".github/workflows"], "actions": [".github/actions"] },
-  "runnable": { "prefixes": ["scripts/", ".claude/scripts/", "apps/*/scripts/"], "extensions": ["sh", "ts", "mjs", "js"], "bin": "node_modules/.bin" },
+  "runnable": {
+    "prefixes": ["scripts/", ".claude/scripts/", "apps/*/scripts/"],
+    "extensions": ["sh", "ts", "mjs", "js"],
+    "bin": "node_modules/.bin",
+    "programs": { "tool": ["node_modules/@scope/tool/src/cli.ts", "node_modules/@scope/tool/dist/cli.js"] }
+  },
   "workspaceList": { "pnpm": "pnpm-workspace.yaml", "turbo": "turbo.json" },
   "tests": { "file": "\\.test\\.tsx?$", "runner": "\\bvitest\\b|\\s--test\\b" }
 }
@@ -669,7 +728,7 @@ YAML frontmatter is the contract:
 | --- | --- |
 | `id` | the standard's id, printed with its problems |
 | `enforcement` | `eslint-rule` and `validator` are checked; other values (`guidance`, …) claim no gate. A file with none is not a standard |
-| `enforcement_config` | for `eslint-rule`, the rules, comma-separated; for `validator`, may cite `<dispatcher file name> <target>` |
+| `enforcement_config` | for `eslint-rule`, the rules, comma-separated; for `validator`, may cite `<dispatcher file name> <target>`, or begin `<program> <subcommand>` |
 | `partial_gates` | rules that gate part of a standard, on any `enforcement`; checked like `enforcement_config` |
 | `applies_to` | workspace paths or prefixes, a list or one string |
 | `enforcement_script` | for `validator`, the script or test file the claim runs |
@@ -712,9 +771,28 @@ skipped, not counted.
   `echo`/`printf` lines are not calls. A cited test
   file (`tests.file`) counts as run when a reached script of its workspace
   matches `tests.runner`.
+- **A subcommand.** A bin with many subcommands is reached while any one of
+  them runs, so a claim on it would pass after its own subcommand stopped
+  running. When a validator claim's `enforcement_config` begins
+  `<program> <subcommand>` (`tool check, in pre-commit`) and its
+  `enforcement_script` is that program, the claim passes only when a reached
+  hook, script or workflow step runs the program with that subcommand as its
+  first argument; the refusal names the subcommand (`tool check`). The
+  program is `<name>` for a `<bin>/<name>` script, or the name
+  `runnable.programs` lists the script under. A program runs as `<bin>/<name> <subcommand>` in command
+  position, or as `<path> <subcommand>` anywhere on a line for a path
+  `runnable.programs` lists for it (`tsx <path> check`), resolved from the
+  caller's folder like any path. The first argument is a lower-case word,
+  quoted or not, after spaces or a `\` line continuation; an option before
+  it (`tool --x check`) hides the subcommand. A path behind a variable
+  (`"$DIR/cli.ts" check`) is not read. Any other claim keeps the file-level
+  check above.
 
 `id` is optional and only labels the output. `dispatcher`, `packageRunner`,
-`bin` and `turbo` are optional (absent or `null`: none, so less is reached).
+`bin`, `programs` and `turbo` are optional (absent or `null`: none, so less is
+reached). `programs` maps a program name (letters, digits, `.`, `_`, `-`, not
+starting with a symbol) to a non-empty list of root-relative paths, and one
+path runs one program.
 Without a `dispatcher`, a claim's `enforcement_config` is prose, and the
 claim is judged by its `enforcement_script` alone: a repository whose stages
 call each check directly names the binary or script they call there. Exit 0
@@ -874,9 +952,10 @@ An agent that removes a public function can remove its callers and their
 tests too: everything typechecks and passes, so only a statement of intent
 tells a correct removal from a coherent mistake. This check compares
 `<base>...HEAD` and refuses an exported declaration (`export const`,
-`function`, `class`, `interface`, `type`, `enum`) that is gone from every
-TypeScript and JavaScript file at HEAD, unless a commit body in the range
-declares it:
+`function`, `class`, `interface`, `type`, `enum`), or an alias an export list
+loses (`export { internal as publicApi } from './internal.js'` exports
+`publicApi`), that is gone from every TypeScript and JavaScript file at HEAD
+but the tests, unless a commit body in the range declares it:
 
 ```text
 Removes-Export: <symbol> — <why it is safe to remove>
@@ -889,9 +968,12 @@ line covers a module's exports and the commit body stays short; anything else
 declares its first word only, so a word in the reason never declares a
 symbol. `Removes-File` covers every export of a file that no longer exists at HEAD.
 A symbol still used anywhere (a move, a rename with its callers, a re-export)
-is never reported; a mention in a comment does not count as a use. Bare
-`export { a, b }` lists and files under `node_modules`, `dist`, `build`,
-`coverage` and `generated` are not read. Without `--base`, the base is the
+is never reported; a mention in a comment, or in a test (`*.test.*`,
+`*.spec.*`), does not count as a use, so a test asserting the export is gone
+keeps nothing quiet. The bare names of an `export { a, b }` list,
+`x as default`, an alias on a line dropped from a multi-line list that stays,
+and files under `node_modules`, `dist`, `build`, `coverage` and `generated` are not
+read. Without `--base`, the base is the
 first of `origin/main`, `origin/develop`, `origin/master` and `main` that
 exists. It reads the whole repository from any directory inside it, and
 renames, colour, external diff tools and textconv in a user's git config
@@ -1127,6 +1209,57 @@ repository is needed only when there is a document to read; without it, the
 documents come from `git ls-files`, so a root that is not a repository exits
 2 even when it holds no document.
 
+## `own-provenance`
+
+```sh
+pariksha own-provenance --config <file> [--root <dir>]
+```
+
+What stands in for pnpm's release age on the repository's own scope. A
+repository that exempts its own packages from `minimumReleaseAge` (nobody
+else watches those releases, so the day's wait buys nothing) names the scope
+here. Every package of it that the lockfile resolves must carry npm
+provenance saying the repository's release workflow built it from the tag of
+its own version (`refs/tags/v<version>`), for the very tarball the lockfile
+installs. A release published any other way, from a stolen token, a fork or
+another workflow, fails.
+
+The statement's workflow fields are written by whoever ran `npm publish`, so
+they alone prove nothing. What binds them is the Sigstore bundle around the
+statement, verified offline: the DSSE signature, the certificate's chain to
+Sigstore's public-good Fulcio, its signed certificate timestamp and Rekor
+entry, and the certificate's identity (its SAN names the release workflow at
+the version's tag; its issuer is GitHub Actions). The trust anchors are
+`baselines/sigstore-trusted-root.json`, shipped with pariksha: Sigstore's
+public-good `trusted_root.json`, whose sha256 (`6494e21e…0b66`) matched the
+`trusted_root.json` entry of Sigstore's TUF targets v14 on 2026-11-14. When
+Sigstore rotates a key, new releases fail until the file is refreshed (take
+`targets/trusted_root.json` from `sigstore/root-signing` and check its sha256
+against the latest `targets.json` on `tuf-repo-cdn.sigstore.dev`).
+
+```json
+{ "scope": "@acme/", "repository": "https://github.com/acme/tools", "workflow": ".github/workflows/release.yml" }
+```
+
+- `scope`, `repository` and `workflow` are required; pariksha ships none.
+- `lockfile` (default `pnpm-lock.yaml`) and `trustedRoot` (default the one
+  pariksha ships) are paths under `--root`.
+
+It fails closed. An own key it cannot read fails: a prerelease, a tarball or
+git resolution, a shape it does not know. So do a lockfile that resolves no
+package of the scope, a registry it cannot reach or that stalls past 30
+seconds, an answer with no SLSA provenance, and an integrity that is not a
+SHA-512 digest.
+
+`@sigstore/bundle` (>=5 <6), `@sigstore/protobuf-specs` (>=0.5 <0.6) and
+`@sigstore/verify` (>=4.1 <5) are optional peers: install them beside
+pariksha. The output keeps the `own-provenance:` prefix of the script it was
+ported from. Exit 0 when every own package is the repository's signed build,
+naming them on stdout; 1 when one is not or could not be checked (each reason
+on stderr, then a line saying why the scope must pass), the lockfile or the
+trusted root cannot be read, or the peers are missing; 2 with no settings or
+bad ones.
+
 ## `pnpm-settings`
 
 ```sh
@@ -1171,6 +1304,52 @@ refuse is not passed: it is printed as a selector not version-checked.
 `semver`'s loose mode is not read. Notes and failures go to stderr, the clean
 line to stdout; a missing input file is a failure (exit 1), a bad config or
 an unreadable `package.json` exits 2.
+
+## `pr-title`
+
+```sh
+PR_TITLE=<title> [PR_NUMBER=<n>] [HEAD_REF=<branch>] pariksha pr-title [--config <file>] [--root <dir>]
+```
+
+A repository that squash-merges keeps the pull request title as the commit
+subject, with ` (#N)` appended, and never the branch's own commits. So the
+title must pass the rules a commit subject does. It is held to:
+
+1. the repository's commitlint config, found from `--root` and loaded by
+   commitlint itself, so the check cannot drift from the config every commit
+   is linted with. It lints the subject the squash writes, `<title> (#N)`,
+   with `PR_NUMBER` as `N` (a five-digit stand-in without one), so a title
+   that passes cannot become a subject over `header-max-length`. Warnings do
+   not refuse;
+2. with `shape` in the settings, the shape a commit-msg hook may enforce on
+   top: one of the listed emoji, a space, one of the listed types, an
+   optional `(scope)`, `: `, then a summary of at most `summaryMax`
+   characters (code points) that does not end with a period.
+
+The title, number and head branch come from the environment, as a workflow
+passes them (`PR_TITLE: ${{ github.event.pull_request.title }}`): a title in
+an argument would be one shell quote away from running. A workflow runs it on
+`edited` as well as on pushes, since CI does not rerun on a title edit.
+
+```json
+{
+  "shape": { "gitmoji": ["✨", "🐛", "♻️", "♻"], "types": ["feat", "fix", "refactor"], "summaryMax": 70 },
+  "skipHeadPrefixes": ["mergify/merge-queue/"],
+  "guide": "docs/COMMIT_GUIDE.md"
+}
+```
+
+- `shape` (default none: commitlint alone) lists each emoji exactly as
+  written, so list one with and without U+FE0F to accept both.
+- `skipHeadPrefixes` (default none) are head branches whose title is not
+  checked, such as a merge queue's drafts, whose titles are the queue's.
+- `guide` (default none) is named on the refusal's last line.
+
+`@commitlint/load` and `@commitlint/lint` (>=20 <21) are optional peers:
+install them beside pariksha. Exit 0 when the title passes or its branch is
+skipped, saying so on stdout; 1 when it fails, each problem on stderr; 2 when
+`PR_TITLE` is unset or empty, the settings are bad, the peers are missing,
+or the commitlint config does not load.
 
 ## `python-floor`
 
@@ -1533,6 +1712,31 @@ each finding as `file:line  <id> <rule>` and its message, then the
 guidance. It exits 1 on any ShellCheck or rule finding, or when ShellCheck
 is not installed; 2 on a bad config, two modes, an empty list, or a
 selection or git failure, since nothing was checked.
+
+## `baseline-ratchet`, a module
+
+```ts
+import { atMergeBase, fileAt, mergeBaseOf, parseRenames, renamedSinceMergeBase, trackedFiles } from '@veda-hq/pariksha/baseline-ratchet';
+```
+
+Not a check but the git reads a repository's own list-shaped ratchet needs,
+so its baseline can only shrink: refuse an entry the merge base's copy does
+not have, and read an entry that only moved as the same debt under a new
+name. Typed (the package ships declarations).
+
+| Export | Gives |
+| ------ | ----- |
+| `trackedFiles(root, env, pathspecs)` | the tracked paths under `pathspecs` that still exist in the working tree |
+| `mergeBaseOf(root, base?, env?)` | the merge base of HEAD and `base` as a full sha; `null` when `base` is `''` (a first push, no base branch) |
+| `fileAt(root, commit, path, env?)` | `path` as committed at `commit`; `null` only when the commit does not have it |
+| `atMergeBase(root, path, base?, env?)` | `path` as the merge base has it; `null` when it does not, or with no base |
+| `renamedSinceMergeBase(root, base?, env?)` | new path → old path for each file git sees renamed since the merge base, the working tree and index included; empty with no base |
+| `parseRenames(nameStatus)` | the renames in `git diff --name-status -z` output (a copy is not one) |
+
+`base` defaults to `BASE_BRANCH` from the environment, else `origin/main`;
+`env`, the environment git runs with, to `process.env`. A base that is named
+but does not resolve, and any other git failure, throws with git's reason
+rather than reading as an empty baseline.
 
 ## markdownlint rules
 

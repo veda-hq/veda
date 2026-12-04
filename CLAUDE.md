@@ -33,8 +33,11 @@ lists, kavach's guards among them.
   `niyam onboard <owner> <agent> --dry-run`); a
   `--reply "<text>"` with quotes does not.
 - **Command guard.** kavach refuses any bypass of git's hooks
-  (`--no-verify`, `-c core.hooksPath=…`), and any push that rewrites or
-  deletes history.
+  (`--no-verify`, `-c core.hooksPath=…`), and any push that rewrites
+  history: a force push (`-f`, `--force`, `--force-with-lease`), a `+`
+  refspec, or `--mirror`. Deleting a branch rewrites no history, and kavach
+  lets `git push origin --delete <branch>` through. Delete your own
+  superseded or closed pull request branches yourself; never ask Alok to.
 - **The advisor stays on.** sarathi refuses a command that sets
   `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`.
 
@@ -66,14 +69,24 @@ onboard now reads `.githooks/pre-push` as its own and leaves it alone. A
 Claude cloud session's fresh clone has no such config, so niyam's session
 start writes its own pre-push into that clone's git directory. Check the
 setting with `git config --show-scope --show-origin --get-all core.hooksPath`,
-run inside the checkout or worktree you mean. Outside a repository it reads
+run inside the checkout or worktree you mean, or pointed at it with
+`git -C <dir> config …`: kavach lets a config read through wherever `-C`
+points (veda#436). Outside a repository it reads
 only global and system config. It should print one `local` line, from the
 main checkout's config file, with the value `.githooks`. git uses the last
 line it prints. A `global` or `system` line comes first and loses to the
 `local` one. The repository has `extensions.worktreeConfig` on, so a
 `worktree` line, from that worktree's own `config.worktree`, comes last and
-wins there, and that worktree skips `.githooks`. For either, tell Alok,
-and leave the setting alone.
+wins there, and that worktree skips its own branch's `.githooks`. Tools
+that create worktrees write one. The Claude desktop app writes an absolute
+path to the main checkout's `.githooks` into each worktree it creates, and
+again when a session opens there. Claude Code's EnterWorktree and Codex
+have been seen doing it too. sarathi's `worktree-hooks-path.sh`, the first
+SessionStart handler in `.claude/sarathi.json`, clears the scoped line in
+the session's own checkout, whatever wrote it, and says so (veda#425). A `worktree` line still there after
+session start, or a `global` or `system` one: tell Alok, and leave the
+setting alone. Read another worktree's config as you like, but never write
+it: no `--unset`, `--add`, `set` or `key value` there.
 
 **Agents do not change the hooks or what they run** (veda#235). That is
 `.githooks/`, `scripts/guards.sh`, `scripts/released-pins.mjs`,
@@ -97,6 +110,16 @@ does one with a merge conflict in such a file. Pins in
 `package.json` stay agents' work: `released-pins.mjs` holds each one to an
 exact release.
 
+## Proposing a slice
+
+Before `niyam propose` for a slice, have it read with fresh eyes, as
+`packages/sarathi/skills/slice-review/SKILL.md` says (the plugin's
+`sarathi:slice-review`): one `slice-reviewer` subagent
+(`.claude/agents/slice-reviewer.md`, no shell) gets the slice's body, the
+files it names and its contract, never the conversation or your reasons,
+and reports what is wrong, missing or unclear. Answer each finding (fix the
+slice, or say why not) on the page `--page` names, then propose.
+
 ## Merging
 
 Right after `gh pr create`, turn on auto-merge: `gh pr merge --auto --squash`
@@ -106,9 +129,14 @@ review thread is resolved. Nobody clicks merge.
 
 Cubic reviews pull requests again: its monthly review allowance reset, Alok
 said on 2026-11-19. `cubic.yaml` at the root lists the files it skips, so
-the allowance goes on sources, tests, scripts, guards and hooks; what it
-skips is Alok's call. Each Cubic finding is a review thread, and the merge
-waits for all of them:
+the allowance goes on sources, scripts, guards and hooks; what it skips is
+Alok's call. It skips TypeScript and JavaScript test files (`*.test.ts`,
+`*.test.tsx`, `*.test.mjs`): agnipariksha's mutation gate judges them, at
+pre-push and in the required `Mutation` check (#274). The gate runs only
+the suite that owns a changed source, so a qualified suite
+(`x.integration.test.ts`) or a suite outside every lane is neither judged
+nor reviewed; Alok chose that. kavach's Python tests stay reviewed. Each
+Cubic finding is a review thread, and the merge waits for all of them:
 
 - Fix a real finding, push the fix and wait for green before resolving its
   thread. With auto-merge on, resolving the last thread merges the head as
@@ -134,21 +162,30 @@ If the allowance runs out, the check reports neutral and the pull request
 goes unreviewed: tell Alok rather than assume that is fine.
 `docs/lessons/review-bots.md` has the rest.
 
-One exception waits for a person: the ruleset requires code-owner review,
-so a pull request touching any path `.github/CODEOWNERS` names for Alok
-also waits for his approving review, then merges by itself. Those paths are
-the release rules (`.github/workflows/release.yml`,
-`.github/workflows/version-rule.yml`, `scripts/version-rule.mjs`,
-`README.md`), the lint rules and their suppressions
-(`eslint.config.js`, `eslint-suppressions.json`), and `.github/CODEOWNERS`
-itself; a change to any one of them alone waits too. Until he approves, it
-is open, not done. Every other path, the other workflows included, has no
-owner: his approval of the slice, state or work item is the review. The
-files that run the required checks (`.github/workflows/ci.yml`,
-`.github/workflows/niyam.yml`, `.github/niyam.json`) have no owner either:
-niyam's shared Guard judges a change to them against the approved slice, as
-it does any other `.github/` change. It runs on `pull_request_target`, from
-main's copy, so the pull request's own copy cannot weaken it.
+No pull request waits for Alok's review: the ruleset requires none.
+`.github/CODEOWNERS` names him as the owner of the release, mutation and
+lint rules, for the record only: GitHub requests his review on a pull
+request that touches them, and nothing waits for it. His approval of the
+slice, state or work item is the review, and niyam's shared Guard holds a
+pull request to it. Guard
+runs on `pull_request_target`, from main's copy and with main's
+`.github/niyam.json`, so the pull request's own copy cannot weaken it. It
+passes a change to a guard file only when the approved slice names that
+file in its `**Guards:**` section; a name added after his answer counts
+for nothing. The guard files are everything under `.github/` (the
+workflows that run the required checks and the release rules among them),
+`.githooks/`, `.dvara.json`, `.gitleaks.toml`, `.trufflehog-exclude` and
+`package.json`'s scripts, and the paths
+`"guard"` in `.github/niyam.json` lists: the release rules' script and
+`README.md`, what the mutation gate judges (`agnipariksha.json`,
+`stryker/`, each package's `stryker.config.mjs`,
+`scripts/mutation-lanes.mjs`), the lint rules and their suppressions
+(`eslint.config.js`, `eslint-suppressions.json`), and the hook files
+agents leave alone (`scripts/guards.sh`, `scripts/released-pins.mjs`,
+`.veda/records-baseline.json`, `.veda/required-settings.json`). A slice
+that changes one names it before Alok approves it. The sources the gate
+mutates are not guard files; veda's lint refuses a `// Stryker disable`
+comment in them (`docs/lessons/stryker.md`).
 
 Leave auto-merge off only to hold a pull request on purpose (say why in it),
 or for a change that needs Alok's yes first, such as a major release

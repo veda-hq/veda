@@ -15,7 +15,9 @@ import assert from 'node:assert/strict';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 
 import {
+  DEFAULT_SOURCES,
   hasShellShebang as hasShebang,
+  indexSources,
   isHook,
   isShellTarget as isTarget,
   readIndexBlobs,
@@ -104,6 +106,12 @@ const git = (...args: string[]) =>
       'user.name=Fixture',
       '-c',
       'user.email=fixture@example.test',
+      // A commit otherwise starts a detached `git maintenance run --auto`,
+      // which can write into the fixture while afterEach removes it.
+      '-c',
+      'maintenance.auto=false',
+      '-c',
+      'gc.auto=0',
       ...args,
     ],
     {
@@ -120,11 +128,28 @@ const write = (path: string, text: string) => {
 
 const staged = () => selectStaged(repo).sources.map(source => source.path);
 
+// Every folder beforeEach makes, recorded before anything else can throw, so
+// the cleanup never depends on `repo` (an unset `repo` gives `dirname` '.').
+// afterEach removes them; one it could not remove stays recorded, and after()
+// tries it again, so a throwing afterEach strands nothing.
+const made: string[] = [];
+const removeMade = () => {
+  const failed = made.splice(0).flatMap(dir => {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      return [];
+    } catch (error) {
+      return [{ dir, error }];
+    }
+  });
+  made.push(...failed.map(({ dir }) => dir));
+  if (failed[0]) throw failed[0].error;
+};
+
 beforeEach(() => {
-  repo = join(
-    realpathSync(mkdtempSync(join(tmpdir(), 'shell-sources-'))),
-    'repo',
-  );
+  const dir = mkdtempSync(join(tmpdir(), 'shell-sources-'));
+  made.push(dir);
+  repo = join(realpathSync(dir), 'repo');
   mkdirSync(repo);
   git('init', '-q', '-b', 'main');
   write('scripts/a.sh', OK);
@@ -136,9 +161,8 @@ beforeEach(() => {
   git('commit', '-qm', 'base');
 });
 
-afterEach(() => {
-  rmSync(dirname(repo), { recursive: true, force: true });
-});
+afterEach(removeMade);
+after(removeMade);
 
 describe('selectStaged', () => {
   it('selects nothing when nothing is staged', () => {
@@ -377,5 +401,119 @@ describe('target classification', () => {
     assert.equal(isShellTarget('x.sh', ''), true);
     assert.equal(isHuskyHook('.husky/pre-commit'), true);
     assert.equal(isHuskyHook('scripts/pre-commit'), false);
+  });
+
+  it('reads the shebang from the first line only, at its start, with any spacing', () => {
+    for (const [text, expected] of [
+      ['#!/usr/bin/env -vS bash\n', true],
+      ['#!/usr/bin/env  bash\n', true],
+      ['#!/usr/bin/env -S  bash -e\n', true],
+      ['# see #!/bin/sh\n', false],
+      ['#!/usr/bin/env\nbash\n', false],
+      ['#!\n/bin/sh\n', false],
+    ] as const) {
+      assert.equal(hasShellShebang(text), expected, text);
+    }
+    assert.equal(shellByName('scripts/x.sh.bak'), false);
+  });
+
+  it('the default sources judge the husky hooks and skip node_modules and husky internals', () => {
+    for (const [path, expected] of [
+      ['.husky/pre-commit', true],
+      ['node_modules/a/b.sh', false],
+      ['.husky/_/husky.sh', false],
+      ['apps/web/node_modules/a/b.sh', false],
+      ['scripts/x.sh', true],
+    ] as const) {
+      assert.equal(byName(path, DEFAULT_SOURCES), expected, path);
+    }
+  });
+});
+
+describe('selection edges', () => {
+  /** Runs `run` with a stand-in `git` (a sh script) first on PATH, so the selectors spawn it. */
+  const withGit = <T,>(script: string, run: (dir: string) => T): T => {
+    const dir = mkdtempSync(join(tmpdir(), 'shell-sources-git-'));
+    made.push(dir);
+    writeFileSync(join(dir, 'git'), script, { mode: 0o755 });
+    const saved = process.env.PATH as string;
+    process.env.PATH = `${dir}:${saved}`;
+    try {
+      return run(dir);
+    } finally {
+      process.env.PATH = saved;
+    }
+  };
+
+  it('reads a blob size only from a whole `<oid> blob <size>` header', () => {
+    // The stand-in drains its input before it prints, so the write never races its exit.
+    const catFile = (out: string): string => `#!/bin/sh\ncat >/dev/null\nprintf '${out}'\n`;
+    assert.deepEqual(withGit(catFile(String.raw`0a blob 3\nabc\n`), dir => readIndexBlobs(dir, ['a.sh'])), new Map([['a.sh', 'abc']]));
+    assert.throws(() => withGit(catFile(String.raw`x0a blob 3\nabc\n`), dir => readIndexBlobs(dir, ['a.sh'])), { message: 'git cat-file could not read staged a.sh: x0a blob 3' });
+    assert.throws(() => withGit(catFile(String.raw`0a blob 3x\nabc\n`), dir => readIndexBlobs(dir, ['a.sh'])), { message: 'git cat-file could not read staged a.sh: 0a blob 3x' });
+  });
+
+  it('reads a regular-file mode only at the start of an index entry', () => {
+    // A symlink entry whose name holds a regular entry's text.
+    const lsFiles = `#!/bin/sh\ncat >/dev/null\nprintf '120000 0a 0\\tl 100644 0b 0\\tx.sh\\0'\n`;
+    assert.deepEqual(withGit(lsFiles, dir => indexSources(dir, ['x.sh'], SOURCES)), []);
+  });
+
+  it('readIndexBlobs runs no git for no paths', () => {
+    assert.deepEqual(readIndexBlobs(join(dirname(repo), 'absent'), []), new Map());
+  });
+
+  it('takes no dotted path as a candidate, even one the index holds as a directory', () => {
+    write('pack.d/run.sh', OK);
+    git('add', 'pack.d/run.sh');
+    assert.deepEqual(indexSources(repo, ['pack.d'], SOURCES), []);
+    assert.deepEqual(indexSources(repo, ['pack.d/run.sh'], SOURCES), [{ path: 'pack.d/run.sh', text: OK }]);
+  });
+
+  it('selectChangedSince takes no dotted path the branch changed that the index holds as a directory', () => {
+    write('pack.d', 'x\n');
+    git('add', 'pack.d');
+    git('commit', '-qm', 'pack');
+    git('checkout', '-q', '-b', 'feature');
+    write('pack.d', 'y\n');
+    git('commit', '-qam', 'change pack');
+    git('rm', '-q', '--cached', 'pack.d');
+    unlinkSync(join(repo, 'pack.d'));
+    write('pack.d/run.sh', OK);
+    git('add', 'pack.d/run.sh');
+    assert.deepEqual(selectChangedSince(repo, 'main'), []);
+  });
+
+  it('workingTreeSources reads no file it rules out by name, and keeps only shell targets, sorted', () => {
+    assert.deepEqual(workingTreeSources(repo, ['docs/missing.md']), []);
+    write('tools/data', 'not a script\n');
+    assert.deepEqual(workingTreeSources(repo, ['tools/data']), []);
+    assert.deepEqual(workingTreeSources(repo, ['scripts/b.sh', 'scripts/a.sh']), [
+      { path: 'scripts/a.sh', text: OK },
+      { path: 'scripts/b.sh', text: OK },
+    ]);
+  });
+
+  it('sorts staged sources by path, a newline-named one among them', () => {
+    write('scripts/z\nname.sh', OK);
+    write('scripts/a.sh', BAD);
+    git('add', '-A');
+    assert.deepEqual(selectStaged(repo).sources, [
+      { path: 'scripts/a.sh', text: BAD },
+      { path: 'scripts/z\nname.sh', text: OK },
+    ]);
+  });
+
+  it('takes a staged path holding a space whole', () => {
+    write('scripts/my script.sh', BAD);
+    git('add', '-A');
+    assert.deepEqual(selectStaged(repo).sources, [{ path: 'scripts/my script.sh', text: BAD }]);
+  });
+
+  it('re-judges the whole index when a staged path is under any one gate input', () => {
+    write(`${GATE_INPUT_PREFIX}gate.ts`, 'export const changed = 1;\n');
+    git('add', '-A');
+    assert.equal(stagedSelection(repo, { ...SOURCES, gateInputs: ['other/', GATE_INPUT_PREFIX] }).gateChanged, true);
+    assert.deepEqual(stagedSelection(repo, DEFAULT_SOURCES), { sources: [], gateChanged: false });
   });
 });

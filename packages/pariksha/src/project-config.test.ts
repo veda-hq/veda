@@ -7,6 +7,22 @@ import { after, describe, it } from 'node:test';
 import { CONFIG_ENV, CONFIG_FILE, configLocation, entryObject, entryText, loadProjectConfig, NO_CONFIG, parseProjectConfig } from './project-config.ts';
 
 const KNOWN = ['absolute-paths', 'doc-budgets'];
+// git here reads no user or system config, and writes no trace2 events. A
+// config can start a process on every git command (a trace2 event target, as
+// git-ai's daemon is), and one that writes into a fixture's .git after git
+// returns races the removal in after(): under load it failed this file with
+// ENOTEMPTY (veda#743). It is set on process.env, not passed per call,
+// because pariksha's own git (topOf) runs in this process too. Each suite
+// runs in its own process, so this reaches no other suite.
+Object.assign(process.env, {
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_SYSTEM: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TRACE2: '0',
+  GIT_TRACE2_EVENT: '0',
+  GIT_TRACE2_PERF: '0',
+});
+
 const temps: string[] = [];
 /** A fresh temporary directory, by its real path, removed when this file's tests end. */
 const dir = (): string => {
@@ -62,6 +78,7 @@ describe('configLocation', () => {
 describe('loadProjectConfig', () => {
   it('is no settings when there is no file', () => {
     assert.equal(loadProjectConfig(dir(), {}, KNOWN, '1.0.0'), NO_CONFIG);
+    assert.deepEqual(loadProjectConfig(dir(), {}, KNOWN, '1.0.0'), { file: undefined, checks: new Map() });
   });
 
   it('reads the file it finds', () => {
@@ -95,5 +112,19 @@ describe('entryText and entryObject', () => {
     assert.deepEqual(entryObject(at('ok.json'), 'doc-budgets', '1.0.0'), { table: 't.md' });
     assert.throws(() => entryObject(at('list.json'), 'doc-budgets', '1.0.0'), /checks\.doc-budgets \(list\.json, pariksha 1\.0\.0\): must be a JSON object/);
     assert.throws(() => entryObject(at('bad.json'), 'doc-budgets', '1.0.0'), /checks\.doc-budgets \(bad\.json, pariksha 1\.0\.0\): /);
+  });
+
+  it("name the file and the reader's own reason when a file entry is not JSON or cannot be read", () => {
+    const root = dir();
+    writeFileSync(join(root, 'bad.json'), '{');
+    const at = (name: string) => ({ kind: 'file', path: join(root, name), shown: name }) as const;
+    let notJson = '';
+    try {
+      JSON.parse('{');
+    } catch (e) {
+      notJson = (e as Error).message;
+    }
+    assert.throws(() => entryObject(at('bad.json'), 'doc-budgets', '1.0.0'), { message: `checks.doc-budgets (bad.json, pariksha 1.0.0): ${notJson}` });
+    assert.throws(() => entryObject(at('gone.json'), 'doc-budgets', '1.0.0'), { message: `checks.doc-budgets (gone.json, pariksha 1.0.0): ENOENT: no such file or directory, open '${join(root, 'gone.json')}'` });
   });
 });

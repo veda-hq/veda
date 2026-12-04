@@ -271,4 +271,3 @@ without suppressing them, and the traps of a gate scoped to a diff.
   `git fetch origin main` and point the gate's base setting at local `main`; never repair it
   with `git update-ref`. CI diffs against the real PR base and is unaffected.
   <!-- held by: agnipariksha changed-files (refuses an origin/ base when remote.origin.fetch writes refs/heads/* directly); a gate other than agnipariksha is not checked -->
-

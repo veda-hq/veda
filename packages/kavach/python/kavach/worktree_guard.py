@@ -807,14 +807,21 @@ def unreadable_constructs(
             continue
         line = [word.text for word in each.words]
         started, *_rest = boundary.effective_segment(line) or ([],)
-        if not boundary.runner_prefix_is_inert(line) and any(
-            name in boundary.GENERIC_SCOPED_COMMANDS for name in started[:1]
-        ):
-            add(
-                f"`{started[0]}` with `GIT_CONFIG_*`, `GIT_SSH_COMMAND` or `CURL_HOME` set, "
-                "which steers any git, ssh or curl it starts"
-            )
-            continue
+        if any(name in boundary.GENERIC_SCOPED_COMMANDS for name in started[:1]):
+            if not boundary.runner_prefix_is_inert(line):
+                add(
+                    f"`{started[0]}` with `CURL_HOME` or a git variable such as `GIT_CONFIG_*`, "
+                    "`GIT_SSH` or `GIT_DIR` set, which steers any git, ssh or curl it starts"
+                )
+                continue
+            if started[0] not in boundary.UNREAD_ASSIGNMENTS and any(
+                word.dynamic for word in each.words[: -len(started)]
+            ):
+                add(
+                    f"`{started[0]}` with a variable whose value the shell fills in (`X=$Y`), "
+                    "which may name a folder outside this worktree"
+                )
+                continue
         head = os.path.basename(words[0].text)
         texts = [word.text for word in words]
         curl_at = next((i for i, text in enumerate(texts) if os.path.basename(text) == "curl"), None)

@@ -447,6 +447,8 @@ class WritersAndInstallsTest(CompilesCleanly):
         context = self.context()
         for words in (
             ("yarn", "test"),
+            ("yarn", "--version"),
+            ("yarn", "--emoji", "false", "test"),
             ("npm",),
             ("npm", "test"),
             ("bun", "test"),
@@ -466,6 +468,8 @@ class WritersAndInstallsTest(CompilesCleanly):
                 self.assertIsNone(clone_writers.judge_segment(segment(*words), context))
         for words, part in (
             (("yarn",), "`yarn` installs packages"),
+            (("yarn", "--flat"), "`yarn` installs packages"),
+            (("yarn", "--emoji", "false"), "`yarn` installs packages"),
             (("npx", "x"), "installs and runs packages"),
             (("npm", "install"), "`npm install`"),
             (("yarn", "add", "x"), "`yarn add`"),

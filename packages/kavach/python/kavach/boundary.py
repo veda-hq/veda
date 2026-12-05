@@ -3307,14 +3307,54 @@ def git_prefix_is_inert(prefix: list[str]) -> bool:
 
 # Variables that steer the git, ssh or curl a runner's own scripts start
 # (`GIT_CONFIG_COUNT=1 … pnpm check`, #264), refused before any of
-# GENERIC_SCOPED_COMMANDS as before `git` and `curl` themselves.
-RUNNER_STEERING = re.compile(r"(?:GIT_CONFIG(?:_[A-Z0-9_]*)?|GIT_SSH_COMMAND|CURL_HOME)=")
+# GENERIC_SCOPED_COMMANDS as before `git` and `curl` themselves: those that
+# choose a program, a repository, its index or objects, or a template
+# folder (#934). Not every `GIT_*` name, as before `git`: builds have names
+# of their own (`GIT_SHA=abc123 make`). `GIT_TRACE=<file>` is read as a path
+# (`assigned_paths`), so `GIT_TRACE=1` runs.
+RUNNER_STEERING = re.compile(
+    r"(?:GIT_(?:CONFIG(?:_[A-Z0-9_]*)?|SSH|SSH_COMMAND|ASKPASS|PROXY_COMMAND|EXTERNAL_DIFF"
+    r"|EXEC_PATH|TEMPLATE_DIR|DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY"
+    r"|ALTERNATE_OBJECT_DIRECTORIES|EDITOR|SEQUENCE_EDITOR|PAGER)|CURL_HOME)="
+)
 
 
 def runner_prefix_is_inert(prefix: list[str]) -> bool:
     """Whether no word before a runner, bare or through `env`, assigns a
-    variable of `RUNNER_STEERING`."""
-    return not any(RUNNER_STEERING.match(word) for word in prefix)
+    variable of `RUNNER_STEERING`, but for the editors and pagers of
+    `GIT_INERT_VALUES`."""
+    return not any(
+        RUNNER_STEERING.match(word)
+        and shell_option_value(word) not in GIT_INERT_VALUES.get(word.partition("=")[0], ())
+        for word in prefix
+    )
+
+
+# The runners whose assignments `assigned_paths` does not read: each only
+# takes a setting or a token from them (`GH_TOKEN=$X gh pr list`).
+UNREAD_ASSIGNMENTS = frozenset({"curl", "gh", "rsync", "tar"})
+
+
+def assigned_paths(
+    prefix: list[str], cwd: Path, read_namespaces: tuple[Path, ...] = ()
+) -> list[Path] | None:
+    """The paths the assignments before a runner name, bare or through `env`,
+    read as the same words after `pnpm exec env` are (#934): `TMPDIR=<dir>
+    pnpm check` and `NODE_V8_COVERAGE=<dir> make` write there. None when a
+    value cannot be read (`TMPDIR=$X`). The shell expands no glob or brace in
+    an assignment of its own, so one is the text it is (`DEBUG=* pnpm test`);
+    in what `env` is given it does (`env TMPDIR={a,/b} make`)."""
+    assignments: list[str] = []
+    bare = True
+    for word in prefix:
+        if not re.match(r"[A-Za-z_][A-Za-z0-9_]*=", word):
+            bare = False
+        elif bare and isinstance(word, ShellWord):
+            literal = tuple(kept or character in "*?[{}" for kept, character in zip(word.protected, word))
+            assignments.append(ShellWord(word, literal))
+        else:
+            assignments.append(word)
+    return generic_mutation_paths("env", assignments, cwd, read_namespaces=read_namespaces)
 
 
 def git_runner_programs(words: list[str], command_index: int) -> list[str] | None:
@@ -5969,11 +6009,7 @@ def generic_mutation_paths(
             continue
         attached = "=" in item
         candidate = shell_option_value(item) if attached else item
-        path_like = (
-            candidate in {".", ".."}
-            or candidate.startswith(("/", "./", "../", "~/"))
-            or "/" in candidate
-        )
+        path_like = candidate in {".", "..", "~"} or "/" in candidate
         dynamic = has_dynamic_markers(candidate)
         if dynamic and (attached or path_like or not item.startswith("-")):
             return None
@@ -5990,8 +6026,10 @@ def generic_mutation_paths(
         if path_like:
             destinations.append(candidate)
     resolved = resolve_mutation_paths(destinations, cwd)
-    if resolved is None or not read_namespaces:
-        return resolved
+    folders = yarn_folders(args, cwd) if name in {"yarn"} else []
+    if resolved is None or folders is None:
+        return None
+    resolved += folders
     return [
         target
         for target in resolved
@@ -6401,8 +6439,10 @@ MISE_EXEC_FLAGS = frozenset({
 # yarn's commands, classic's (`src/cli/commands/index.js`) and the current
 # one's (each plugin's `sources/commands/`), read 2026-12-04: any other word
 # is a script or a bin. Then its options before that word, classic's from
-# `src/cli/index.js`: those that take nothing, and those that take the next
-# word.
+# `src/cli/index.js` and its `install` and `add`, and the current one's
+# `install`: those that take nothing, and those that take the next word
+# unless it is an option (`--emoji [bool]` too). `--use-yarnrc` is left out
+# on purpose: the file it names can name the yarn to run.
 YARN_COMMANDS = frozenset({
     "access", "add", "audit", "autoclean", "bin", "cache", "check", "config", "constraints", "create",
     "dedupe", "dlx", "exec", "explain", "generate-lock-entry", "generateLockEntry",
@@ -6413,15 +6453,62 @@ YARN_COMMANDS = frozenset({
     "workspace", "workspaces",
 })
 YARN_GLOBAL_FLAGS = frozenset({
-    "--check-files", "--force", "--frozen-lockfile", "--ignore-engines", "--ignore-optional",
-    "--ignore-platform", "--ignore-scripts", "--immutable", "--json", "--no-lockfile", "--no-progress",
-    "--non-interactive", "--offline", "--prefer-offline", "--pure-lockfile", "-s", "--silent", "--verbose",
-    "-v", "--version", "-h", "--help",
+    "--check-cache", "--check-files", "--check-resolutions", "--disable-pnp", "--enable-pnp", "--flat",
+    "--focus", "--force", "--frozen-lockfile", "--har", "--ignore-engines", "--ignore-optional",
+    "--ignore-platform", "--ignore-scripts", "--immutable", "--immutable-cache", "--inline-builds", "--json",
+    "--link-duplicates", "--no-bin-links", "--no-default-rc", "--no-lockfile", "--no-node-version-check",
+    "--no-progress", "--non-interactive", "--offline", "--pnp", "--prefer-offline", "--pure-lockfile",
+    "--refresh-lockfile", "-s", "--silent", "--skip-integrity-check", "--strict-semver", "--update-checksums",
+    "--verbose", "-v", "--version", "-h", "--help",
+    "-W", "--ignore-workspace-root-check", "-D", "--dev", "-P", "--peer", "-O", "--optional", "-E", "--exact",
+    "-T", "--tilde", "-A", "--audit",
+})
+# Those that name a folder yarn writes in, read from `--cwd`'s.
+YARN_FOLDERS = frozenset({
+    "--cache-folder", "--global-folder", "--link-folder", "--modules-folder", "--preferred-cache-folder",
 })
 YARN_GLOBAL_VALUES = frozenset({
-    "--cache-folder", "--cwd", "--mutex", "--network-concurrency", "--network-timeout", "--prod",
-    "--production", "--registry",
+    *YARN_FOLDERS, "--cwd", "--emoji", "--https-proxy", "--mutex", "--network-concurrency",
+    "--network-timeout", "--otp", "--prod", "--production", "--proxy", "--registry",
+    "--scripts-prepend-node-path",
 })
+
+
+def yarn_command(args: list[str]) -> int:
+    """Where yarn's command sits in ``args``: the first word that is neither
+    an option nor the value of the option before it (`src/cli/index.js`);
+    past the last when there is none, and yarn installs."""
+    return next(
+        (
+            index
+            for index, (before, word) in enumerate(zip(["", *args], args))
+            if not word.startswith("-") and before not in YARN_GLOBAL_VALUES
+        ),
+        len(args),
+    )
+
+
+def yarn_option_paths(args: list[str], options: frozenset[str], cwd: Path) -> list[Path] | None:
+    """The paths ``args`` gives the listed options, a bare name too; None when
+    one has none, or cannot be read."""
+    values: list[str] = []
+    for word, following in zip(args, [*args[1:], ""]):
+        option, attached, value = word.partition("=")
+        if option in options:
+            values.append(value if attached else following)
+    return resolve_mutation_paths(values, cwd)
+
+
+def yarn_folders(args: list[str], cwd: Path) -> list[Path] | None:
+    """The folders yarn's options name, which `generic_mutation_paths` reads
+    as paths only when they look like one (`--modules-folder vendor`); None
+    when one cannot be read. yarn reads the others from the last `--cwd`."""
+    moved = yarn_option_paths(args, frozenset({"--cwd"}), cwd)
+    if moved is None:
+        return None
+    *_before, place = cwd, *moved
+    read = yarn_option_paths(args, YARN_FOLDERS, place)
+    return None if read is None else moved + read
 
 
 class RunnerProgram(NamedTuple):
@@ -6512,24 +6599,20 @@ def runner_program(name: str, args: list[str], cwd: Path) -> RunnerProgram | boo
         words = args[: args.index("--")] if "--" in args else args
         if "dlx" in (words[2:] if words[:1] == ["run"] else words):
             return None
-        folder = cwd
-        slot = enumerate(words)
-        for index, word in slot:
-            if not word.startswith("-"):
-                break
-            option, attached, value = word.partition("=")
-            if option in YARN_GLOBAL_VALUES:
-                if not attached:
-                    _at, value = next(slot, (None, ""))
-                if option in {"--cwd"}:
-                    place = resolve_shell_path(value, folder)
-                    if place is None:
-                        return None
-                    folder = place
-            elif option not in YARN_GLOBAL_FLAGS:
-                return None
-        else:
+        index = yarn_command(words)
+        leading = words[:index]
+        if any(
+            word.startswith("-") and word.partition("=")[0] not in {*YARN_GLOBAL_FLAGS, *YARN_GLOBAL_VALUES}
+            for word in leading
+        ):
+            return None
+        moved = yarn_option_paths(leading, frozenset({"--cwd"}), cwd)
+        if moved is None:
+            return None
+        if not words[index:]:
             return False
+        word = words[index]
+        *_before, folder = cwd, *moved
         if word in YARN_COMMANDS or word in package_scripts(folder):
             return False
         # yarn runs only a script or a bin, in its package's or the
@@ -8147,9 +8230,15 @@ def mutation_directories(
             # on its own, because `shell_is_read_only` needs EVERY segment to
             # be read-only and the whole command therefore arrives here.
             continue
-        if name in {*GENERIC_SCOPED_COMMANDS, *SHELL_INTERPRETERS} and not runner_prefix_is_inert(prefix):
+        if name in {*GENERIC_SCOPED_COMMANDS, *SHELL_INTERPRETERS}:
             # A shell hands the variable on to the runner it starts.
-            return None
+            if not runner_prefix_is_inert(prefix):
+                return None
+            if name not in UNREAD_ASSIGNMENTS:
+                assigned = assigned_paths(prefix, current, read_namespaces)
+                if assigned is None:
+                    return None
+                mutations.extend(assigned)
         if name in SHELL_INTERPRETERS:
             program = nested_shell_program(words[1:])
             if program is None or has_dynamic_markers(program):

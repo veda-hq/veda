@@ -293,6 +293,156 @@ class HarmlessCommandsTest(BoundaryFixture):
         self.assertIn(f"mutation target {(self.external / 'x.sh').resolve()} is outside", result.stderr)
 
 
+class RunnerAssignmentsTest(BoundaryFixture):
+    """veda#934: a variable before a runner cannot send its writes outside."""
+
+    def verdict(self, command: str) -> tuple[int, str]:
+        result = self.claude_bash(self.claude, command)
+        return result.returncode, result.stderr
+
+    def test_an_outside_path_is_refused_as_after_pnpm_exec_env(self) -> None:
+        out = self.external.resolve()
+        for assignment, target in (
+            (f"NODE_V8_COVERAGE={out}", out),
+            (f"npm_config_store_dir={out}", out),
+            (f"TMPDIR={out}", out),
+            (f"HOME='{out}'", out),
+            (f"GIT_TRACE={out}/t", out / "t"),
+            (f"CI=1 TMPDIR={out}", out),
+            ("TMPDIR=..", self.claude.resolve().parent),
+            ("TMPDIR=~", Path.home().resolve()),
+        ):
+            for line in (
+                "{} pnpm check",
+                "{} make",
+                "env {} pnpm check",
+                "{} bash -c 'pnpm check'",
+                "bash -c \"{} pnpm check\"",
+                "pnpm exec env {} vitest run",
+            ):
+                command = line.format(assignment)
+                with self.subTest(command=command):
+                    code, stderr = self.verdict(command)
+                    self.assertEqual(code, 2, stderr)
+                    self.assertIn(f"mutation target {target} is outside", stderr)
+
+    def test_an_assignment_names_a_path_from_the_folder_it_runs_in(self) -> None:
+        self.assertEqual(self.verdict("cd pkg && TMPDIR=../x pnpm check")[0], 0)
+        self.assertEqual(self.verdict("cd pkg && TMPDIR=../../x pnpm check")[0], 2)
+
+    def test_what_the_shell_fills_in_is_refused(self) -> None:
+        for command in (
+            "FOO=$X pnpm check",
+            "FOO=`date` make",
+            "env FOO=$X pnpm check",
+            'A=1 FOO="$X" pnpm check',
+            # `env` is given what the shell expands, braces and globs too.
+            f"env TMPDIR={{.tmp,{self.external}}} pnpm check",
+            "A=1 env DEBUG=* pnpm test",
+        ):
+            with self.subTest(command=command):
+                code, stderr = self.verdict(command)
+                self.assertEqual(code, 2, stderr)
+                self.assertIn("mutation targets could not be resolved", stderr)
+
+    def test_a_steering_git_variable_is_refused_before_any_runner(self) -> None:
+        for name in (
+            "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_PROXY_COMMAND",
+            "GIT_EXTERNAL_DIFF", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_DIR", "GIT_WORK_TREE",
+            "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "CURL_HOME",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(MODULE.runner_prefix_is_inert(["CI=1", f"{name}=x"]))
+                self.assertTrue(MODULE.runner_prefix_is_inert([f"MY_{name}=x", name]))
+        self.assertTrue(MODULE.runner_prefix_is_inert(["GIT_SSHX=x", "GIT_DIRECTORY=x", "GIT_SHA=x"]))
+        for command in ("GIT_SSH=.tmp/x pnpm check", "env GIT_DIR=.git make", "GIT_ASKPASS=x bash -c 'pnpm check'"):
+            with self.subTest(command=command):
+                code, stderr = self.verdict(command)
+                self.assertEqual(code, 2, stderr)
+                self.assertIn("mutation targets could not be resolved", stderr)
+
+    def test_harmless_assignments_run(self) -> None:
+        for command in (
+            "CI=1 pnpm test",
+            "DEBUG=* pnpm test",
+            "A=1 X={a,/b} pnpm test",
+            "env 'DEBUG=*' pnpm test",
+            "FILES=src/*.ts pnpm test",
+            "X='$HOME' make",
+            "GIT_SHA=abc123 make",
+            "GIT_TRACE=1 pnpm install",
+            "GIT_EDITOR=true GIT_SEQUENCE_EDITOR=: GIT_PAGER=cat pnpm check",
+            "TMPDIR=.tmp/scratch pnpm check",
+            "DATABASE_URL=postgres://localhost/x?schema=public pnpm test",
+            "GH_TOKEN=$X gh pr create -t x -b y",
+        ):
+            with self.subTest(command=command):
+                code, stderr = self.verdict(command)
+                self.assertEqual(code, 0, stderr)
+
+    def test_a_plain_word_hides_nothing(self) -> None:
+        self.assertIsNone(MODULE.assigned_paths(["TMPDIR=$X"], self.claude))
+        self.assertEqual(MODULE.assigned_paths(["DEBUG=1", "env", "-u", "/x"], self.claude), [])
+
+    def test_a_session_folder_may_be_named(self) -> None:
+        space = self.external.resolve()
+        for prefix, expected in (([f"TMPDIR={space}/t"], []), (["TMPDIR=/elsewhere"], [Path("/elsewhere")])):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(MODULE.assigned_paths(prefix, self.claude, (space,)), expected)
+
+    def test_yarn_options_before_the_command(self) -> None:
+        for command in (
+            "yarn --immutable-cache",
+            "yarn --flat",
+            "yarn --modules-folder vendor",
+            "yarn --emoji false install",
+            "yarn --emoji",
+            "yarn -W add x",
+            "yarn --cwd=pkg --modules-folder vendor install",
+            "yarn --production --silent install",
+            "yarn install --emoji --cwd pkg",
+        ):
+            with self.subTest(command=command):
+                code, stderr = self.verdict(command)
+                self.assertEqual(code, 0, stderr)
+        for command in (
+            "yarn --flat cowsay",
+            "yarn --modules-folder vendor cowsay",
+            # `add` is the folder here, and `cowsay` the bin.
+            "yarn --emoji --modules-folder add cowsay",
+            # The file can name the yarn to run.
+            "yarn --use-yarnrc .tmp/rc install",
+            "yarn --cwd",
+            "yarn install --cwd",
+            "yarn install --modules-folder",
+            "yarn install --modules-folder $X",
+        ):
+            with self.subTest(command=command):
+                code, stderr = self.verdict(command)
+                self.assertEqual(code, 2, stderr)
+                self.assertIn("mutation targets could not be resolved", stderr)
+
+    def test_a_folder_yarn_names_stays_inside(self) -> None:
+        out = self.external.resolve()
+        (self.claude / "away").symlink_to(out)
+        (self.claude / "pkg" / "far").symlink_to(out)
+        for option in (
+            "--cache-folder", "--global-folder", "--link-folder", "--modules-folder", "--preferred-cache-folder",
+            "--cwd",
+        ):
+            for named in (f"{option} {out}", f"{option}={out}", f"{option} away", f"{option}=away"):
+                for command in (f"yarn {named} install", f"yarn install {named}"):
+                    with self.subTest(command=command):
+                        code, stderr = self.verdict(command)
+                        self.assertEqual(code, 2, stderr)
+                        self.assertIn(f"mutation target {out} is outside", stderr)
+        # Yarn reads the folder from `--cwd`'s.
+        code, stderr = self.verdict("yarn --cwd pkg --modules-folder far install")
+        self.assertEqual(code, 2, stderr)
+        self.assertIn(f"mutation target {out} is outside", stderr)
+
+
 class WorktreeBoundaryTest(BoundaryFixture):
     def test_classifies_all_checkout_types(self) -> None:
         main_state = MODULE.checkout_state(self.main)

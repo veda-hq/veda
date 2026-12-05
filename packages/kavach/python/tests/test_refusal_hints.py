@@ -99,11 +99,22 @@ class UnresolvedNamesTheConstruct(BoundaryFixture):
             ("yarn dlx cowsay", "uses `yarn` starting a program"),
             (
                 "GIT_SSH_COMMAND=x pnpm check",
-                "uses `pnpm` with `GIT_CONFIG_*`, `GIT_SSH_COMMAND` or `CURL_HOME` set, "
-                "which steers any git, ssh or curl it starts, so the guard",
+                "uses `pnpm` with `CURL_HOME` or a git variable such as `GIT_CONFIG_*`, `GIT_SSH` or "
+                "`GIT_DIR` set, which steers any git, ssh or curl it starts, so the guard",
             ),
-            ("env CURL_HOME=.tmp pnpm check", "uses `pnpm` with `GIT_CONFIG_*`, `GIT_SSH_COMMAND` or"),
-            ("pnpm exec env GIT_SSH_COMMAND=x node x.js", "uses `pnpm` with `GIT_CONFIG_*`, `GIT_SSH_COMMAND` or"),
+            ("env CURL_HOME=.tmp pnpm check", "uses `pnpm` with `CURL_HOME` or a git variable such as"),
+            ("pnpm exec env GIT_SSH_COMMAND=x node x.js", "uses `pnpm` with `CURL_HOME` or a git variable"),
+            (
+                "FOO=$X pnpm check",
+                "this command uses `pnpm` with a variable whose value the shell fills in (`X=$Y`), "
+                "which may name a folder outside this worktree, so the guard",
+            ),
+            ("FOO=$X pnpm check && frobnicate y", "outside this worktree, `frobnicate`, a program whose writes"),
+            ("CI=1 B=2 FOO=$X make", "this command uses `make` with a variable whose value the shell fills in"),
+            ("env FOO=$X make", "this command uses `make` with a variable whose value the shell fills in"),
+            # Not the reason where the value is not read, or is none.
+            ("FOO=$X gh frobnicate > x", "this command uses an output redirection (`>` to x), so the guard"),
+            ("FOO=x pnpm check $Y > x", "this command uses an output redirection (`>` to x), so the guard"),
             # The rest of the chain is read too.
             ("GIT_SSH_COMMAND=x pnpm check && frobnicate y", "it starts, `frobnicate`, a program whose writes"),
             ("GIT_SSH_COMMAND=x frobnicate pnpm", "uses `frobnicate`, a program whose writes"),

@@ -443,6 +443,190 @@ class RunnerAssignmentsTest(BoundaryFixture):
         self.assertIn(f"mutation target {out} is outside", stderr)
 
 
+# Runs the guard as `invoke` does, with the user lookup the test gives in
+# argv[1]: a JSON map of user names to home folders, where "*" answers any
+# other name and a null one is a user this machine lacks.
+LOOKUP_LAUNCHER = """
+import json, pwd, runpy, sys
+homes = json.loads(sys.argv[1])
+def getpwnam(name):
+    home = homes.get(name, homes["*"])
+    if home is None:
+        raise KeyError(name)
+    return pwd.struct_passwd((name, "x", 4321, 20, "", home, "/bin/sh"))
+pwd.getpwnam = getpwnam
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+class TildeAndNullValuesTest(BoundaryFixture):
+    """veda#937: a `~` or /dev/null value before a runner gets the right
+    verdict, and no `~` makes the guard fail."""
+
+    def verdict(self, command: str, cwd: Path | None = None) -> tuple[int, str]:
+        # `user` lives outside the worktree; `nosuchuser` is no user; every
+        # other name has a home inside the worktree, so only the guard's own
+        # reading refuses `~-` and the directory stack.
+        homes = {"user": str(self.external), "nosuchuser": None, "*": str(self.claude / "home")}
+        payload = {"cwd": str(cwd or self.claude), "tool_name": "Bash", "tool_input": {"command": command}}
+        result = subprocess.run(
+            [sys.executable, "-c", LOOKUP_LAUNCHER, json.dumps(homes), str(ADAPTER_PATH)],
+            input=json.dumps(payload),
+            cwd=outside(self),
+            capture_output=True,
+            text=True,
+            check=False,
+            env=hermetic_git_env(),
+        )
+        self.assertNotIn("ownership guard failed", result.stderr)
+        self.assertNotIn("Could not determine home directory", result.stderr)
+        return result.returncode, result.stderr
+
+    def test_another_users_home_is_outside(self) -> None:
+        out = self.external.resolve()
+        for command in (
+            "TMPDIR=~user pnpm check",
+            "HOME=~user make",
+            "env TMPDIR=~user pnpm check",
+            "TMPDIR=~user/x pnpm check",
+            "pnpm check ~user",
+            f"if TMPDIR={out} pnpm check; then echo ok; fi",
+        ):
+            with self.subTest(command=command):
+                code, stderr = self.verdict(command)
+                self.assertEqual(code, 2, stderr)
+                self.assertIn(f"mutation target {out}", stderr)
+                self.assertIn("is outside", stderr)
+
+    def test_a_folder_the_guard_cannot_know_is_refused(self) -> None:
+        for command in (
+            "TMPDIR=~- pnpm check",
+            "TMPDIR=~-/x pnpm check",
+            "TMPDIR=~+1 pnpm check",
+            "TMPDIR=~-1/x pnpm check",
+            "X=~nosuchuser/x make",
+            "pnpm check ~nosuchuser",
+            # The shell expands a `~` right after a `:`, and the value is
+            # read as one path.
+            "X=a:~user/b make",
+            # A quoted character in the prefix keeps the shell from
+            # expanding it; the guard does not read that either.
+            "X=~'user'/x make",
+            "if env DEBUG=* pnpm test; then echo ok; fi",
+            "env X=a$Y pnpm check",
+        ):
+            with self.subTest(command=command):
+                code, stderr = self.verdict(command)
+                self.assertEqual(code, 2, stderr)
+                self.assertIn("mutation targets could not be resolved", stderr)
+
+    def test_the_working_folder_is_inside(self) -> None:
+        for command, cwd in (
+            ("TMPDIR=~+/x pnpm check", None),
+            ("pnpm check ~+/x", None),
+            ("TMPDIR=~+ pnpm check", None),
+            ("cd pkg && TMPDIR=~+/../x pnpm check", None),
+            ("TMPDIR=~+/../x pnpm check", self.claude / "pkg"),
+        ):
+            with self.subTest(command=command):
+                code, stderr = self.verdict(command, cwd)
+                self.assertEqual(code, 0, stderr)
+        # `~+` is the shell's folder, not the one pnpm runs a package in.
+        above = (self.claude / "..").resolve()
+        for command in (
+            "cd pkg && TMPDIR=~+/../../x pnpm check",
+            "pnpm --dir pkg exec vitest ~+/../x",
+        ):
+            with self.subTest(command=command):
+                code, stderr = self.verdict(command)
+                self.assertEqual(code, 2, stderr)
+                self.assertIn(f"mutation target {above}", stderr)
+
+    def test_values_that_write_nothing_outside_run(self) -> None:
+        for command in (
+            "npm_config_userconfig=/dev/null npm ci",
+            "GIT_TRACE=/dev/null pnpm install",
+            "env GIT_TRACE=/dev/null pnpm install",
+            "GIT_TRACE='/dev/null' TMPDIR=.tmp/x pnpm install",
+            "URL=https://example.com/~user/x pnpm test",
+            "env URL=https://example.com/~user/x pnpm test",
+            "X=a~b make",
+            "TMPDIR=a~/b pnpm check",
+            "X='~user' make",
+            "if DEBUG=* pnpm test; then echo ok; fi",
+            "if true; then DEBUG=* pnpm test; fi",
+            "while true; do DEBUG=* pnpm test; done",
+        ):
+            with self.subTest(command=command):
+                code, stderr = self.verdict(command)
+                self.assertEqual(code, 0, stderr)
+
+    def test_only_null_itself_passes(self) -> None:
+        for command in ("X=/dev/null/../x make", "X=/dev/nul make", "pnpm check /dev/null"):
+            with self.subTest(command=command):
+                code, stderr = self.verdict(command)
+                self.assertEqual(code, 2, stderr)
+                self.assertIn("is outside", stderr)
+
+    def test_tilde_folders(self) -> None:
+        base = Path(self.temporary.name).resolve()
+        homes = {"user": str(base / "user"), "relative": "home", "-": str(base), "+1": str(base)}
+
+        def lookup(name: str) -> object:
+            if name not in homes:
+                raise KeyError(name)
+            return mock.Mock(pw_dir=homes[name])
+
+        with mock.patch.object(MODULE.pwd, "getpwnam", lookup):
+            for name, shell_cwd, folder in (
+                ("user", None, str(base / "user")),
+                ("relative", None, None),
+                ("missing", None, None),
+                ("+", base, str(base)),
+                ("+", None, None),
+                ("-", base, None),
+                ("+1", base, None),
+            ):
+                with self.subTest(name=name, shell_cwd=shell_cwd):
+                    self.assertEqual(MODULE.tilde_folder(name, shell_cwd), folder)
+            with mock.patch.object(MODULE.os.path, "expanduser", return_value="~"):
+                self.assertIsNone(MODULE.tilde_folder("", base))
+            with mock.patch.object(MODULE.os.path, "expanduser", return_value="/home/me"):
+                self.assertEqual(MODULE.tilde_folder("", base), "/home/me")
+            for word, shell_cwd, path in (
+                ("~user/a", None, base / "user/a"),
+                ("~user", None, base / "user"),
+                ("~+/a", base, base / "a"),
+                ("~+/a", None, None),
+                ("~user/a~b", None, None),
+                (MODULE.ShellWord("~user/a~b", (False,) * 7 + (True, False)), None, base / "user/a~b"),
+                (MODULE.ShellWord("~user", (False, False, True, False, False)), None, None),
+                (MODULE.ShellWord("~user", (True,) + (False,) * 4), None, base / "~user"),
+                (MODULE.ShellWord("a~b", (False, True, False)), None, base / "a~b"),
+            ):
+                with self.subTest(word=word, shell_cwd=shell_cwd):
+                    self.assertEqual(MODULE.resolve_shell_path(word, base, shell_cwd=shell_cwd), path)
+
+    def test_assigned_values(self) -> None:
+        base = Path(self.temporary.name).resolve()
+        for prefix, paths in (
+            (["X=/dev/null"], []),
+            (["X=/dev/null", "Y=a/b"], [base / "a/b"]),
+            (["if", "X=a/b"], [base / "a/b"]),
+            (["then", "X=*"], []),
+            (["if", "env", "X=*"], None),
+            (["X=https://h/~u/x"], [base / "https:/h/~u/x"]),
+            (["X=a/~b"], [base / "a/~b"]),
+            (["X=a:~b"], None),
+            (["X=a=~b/c"], None),
+            (["X=a:b~c/d"], [base / "a:b~c/d"]),
+            (["X=~+/a"], [base / "a"]),
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(MODULE.assigned_paths(prefix, base), paths)
+
+
 class WorktreeBoundaryTest(BoundaryFixture):
     def test_classifies_all_checkout_types(self) -> None:
         main_state = MODULE.checkout_state(self.main)

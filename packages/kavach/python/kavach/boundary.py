@@ -9,6 +9,7 @@ the caller, so the module imports and tests without any configuration.
 from __future__ import annotations
 
 import ipaddress
+import itertools
 import json
 import os
 import pwd
@@ -3343,18 +3344,32 @@ def assigned_paths(
     pnpm check` and `NODE_V8_COVERAGE=<dir> make` write there. None when a
     value cannot be read (`TMPDIR=$X`). The shell expands no glob or brace in
     an assignment of its own, so one is the text it is (`DEBUG=* pnpm test`);
-    in what `env` is given it does (`env TMPDIR={a,/b} make`)."""
+    in what `env` is given it does (`env TMPDIR={a,/b} make`). An assignment
+    after `if` or `then` is one all the same (#937).
+
+    A `~` in a value names a folder only at its start or right after a `:`,
+    so `URL=https://example.com/~user/x` names none; a `~` right after a
+    `:` or a later `=` stays unread (`X=a:~user/b`, `X=a=~b/c`). A value of exactly /dev/null writes
+    nothing anywhere (`GIT_TRACE=/dev/null pnpm install`)."""
     assignments: list[str] = []
     bare = True
-    for word in prefix:
+    for word in itertools.dropwhile(lambda word: word in SHELL_CONTROL_WORDS, prefix):
         if not re.match(r"[A-Za-z_][A-Za-z0-9_]*=", word):
             bare = False
-        elif bare and isinstance(word, ShellWord):
-            literal = tuple(kept or character in "*?[{}" for kept, character in zip(word.protected, word))
-            assignments.append(ShellWord(word, literal))
-        else:
-            assignments.append(word)
-    return generic_mutation_paths("env", assignments, cwd, read_namespaces=read_namespaces)
+            continue
+        if shell_option_value(word) in {"/dev/null"}:
+            continue
+        protected = word.protected if isinstance(word, ShellWord) else (False,) * len(word)
+        literal = tuple(
+            kept
+            or (bare and character in "*?[{}")
+            or (character in {"~"} and word[index - 1] not in {"=", ":"})
+            for index, (kept, character) in enumerate(zip(protected, word))
+        )
+        assignments.append(ShellWord(word, literal))
+    return generic_mutation_paths(
+        "env", assignments, cwd, read_namespaces=read_namespaces, shell_cwd=cwd,
+    )
 
 
 def git_runner_programs(words: list[str], command_index: int) -> list[str] | None:
@@ -3433,19 +3448,51 @@ def git_command(words: list[str], cwd: Path | None) -> tuple[int | None, Path | 
     return index, target
 
 
+def tilde_folder(name: str, shell_cwd: Path | None) -> str | None:
+    """The folder the shell puts for `~<name>` (#937): the home folder for
+    `~`, the shell's own folder for `~+`, that user's home for `~user`.
+    None where it cannot be known here: `~+` with no ``shell_cwd``, `~-`
+    (the folder before the last `cd`), the directory stack (`~+1`, `~-1`),
+    a user this machine lacks (`~nosuchuser`), or a home that is not
+    absolute."""
+    if name in {"+"}:
+        return None if shell_cwd is None else str(shell_cwd)
+    if name[:1] in {"+", "-"}:
+        return None
+    if name:
+        try:
+            home = pwd.getpwnam(name).pw_dir
+        except KeyError:
+            return None
+    else:
+        home = os.path.expanduser("~")
+    return home if os.path.isabs(home) else None
+
+
 def resolve_shell_path(
-    raw_value: str, base: Path, empty_is_current: bool = False
+    raw_value: str, base: Path, empty_is_current: bool = False, shell_cwd: Path | None = None
 ) -> Path | None:
+    """Where ``raw_value`` points from ``base``, as the shell reads it; None
+    where that cannot be known. A leading unquoted `~` prefix is expanded
+    (`tilde_folder`; ``shell_cwd`` is the folder `~+` names), a quoted one
+    is a folder named `~`, and any other unquoted `~` is unread."""
     if empty_is_current and not raw_value:
         return base.resolve()
     if not raw_value or raw_value == "-" or has_dynamic_markers(raw_value):
         return None
-    raw = Path(raw_value)
-    literal_tilde = isinstance(raw_value, ShellWord) and raw_value.protected[0]
-    if not literal_tilde:
-        raw = raw.expanduser()
-        if "~" in raw.as_posix():
+    protected = raw_value.protected if isinstance(raw_value, ShellWord) else (False,) * len(raw_value)
+    text: str = raw_value
+    if raw_value.startswith("~") and not protected[0]:
+        prefix, slash, rest = raw_value.partition("/")
+        folder = None if any(protected[: len(prefix)]) else tilde_folder(prefix[1:], shell_cwd)
+        if folder is None:
             return None
+        text = folder + slash + rest
+        protected = protected[len(prefix) :]
+        raw_value = raw_value[len(prefix) :]
+    if any(character in {"~"} and not kept for kept, character in zip(protected, raw_value)):
+        return None
+    raw = Path(text)
     return (raw if raw.is_absolute() else base / raw).resolve()
 
 
@@ -5571,10 +5618,12 @@ def goes_through(words: list[str], cwd: Path, relinked: list[Path]) -> bool:
     return False
 
 
-def resolve_mutation_paths(raw_values: list[str], cwd: Path) -> list[Path] | None:
+def resolve_mutation_paths(
+    raw_values: list[str], cwd: Path, shell_cwd: Path | None = None
+) -> list[Path] | None:
     targets: list[Path] = []
     for raw_value in raw_values:
-        target = resolve_shell_path(raw_value, cwd)
+        target = resolve_shell_path(raw_value, cwd, shell_cwd=shell_cwd)
         if target is None:
             return None
         targets.append(target)
@@ -5927,8 +5976,12 @@ def generic_mutation_paths(
     cwd: Path,
     read_namespaces: tuple[Path, ...] = (),
     program_at: int | None = None,
+    shell_cwd: Path | None = None,
 ) -> list[Path] | None:
     """Conservatively resolve path-like operands for an unknown mutator.
+
+    ``shell_cwd`` is the shell's own folder, which `~+` names
+    (`resolve_shell_path`); `cwd` is not, where pnpm runs in a package's.
 
     Every path-shaped operand counts as a destination, because argv semantics
     are command-specific and this parser cannot tell an input from an output.
@@ -5980,9 +6033,12 @@ def generic_mutation_paths(
                     program = None
             case _:
                 program = None
-        before = generic_mutation_paths(name, args[:subcommand], cwd, read_namespaces=read_namespaces)
+        before = generic_mutation_paths(
+            name, args[:subcommand], cwd, read_namespaces=read_namespaces, shell_cwd=shell_cwd,
+        )
         after = generic_mutation_paths(
             name, after_words, folder, read_namespaces=read_namespaces, program_at=program,
+            shell_cwd=shell_cwd,
         )
         if before is None or after is None:
             return None
@@ -6009,7 +6065,12 @@ def generic_mutation_paths(
             continue
         attached = "=" in item
         candidate = shell_option_value(item) if attached else item
-        path_like = candidate in {".", "..", "~"} or "/" in candidate
+        # The shell reads any word that starts with `~` as a folder
+        # (`~user`, `~-`), not only `~` alone, and an assignment's `~`
+        # after a `:` too (#937).
+        path_like = (
+            candidate in {".", ".."} or candidate.startswith("~") or ":~" in candidate or "/" in candidate
+        )
         dynamic = has_dynamic_markers(candidate)
         if dynamic and (attached or path_like or not item.startswith("-")):
             return None
@@ -6025,7 +6086,7 @@ def generic_mutation_paths(
             continue
         if path_like:
             destinations.append(candidate)
-    resolved = resolve_mutation_paths(destinations, cwd)
+    resolved = resolve_mutation_paths(destinations, cwd, shell_cwd)
     folders = yarn_folders(args, cwd) if name in {"yarn"} else []
     if resolved is None or folders is None:
         return None
@@ -8036,7 +8097,7 @@ def mutation_path_operands(
         )
         if program is None:
             return None
-        operands = generic_mutation_paths(name, args, cwd, read_namespaces=read_namespaces)
+        operands = generic_mutation_paths(name, args, cwd, read_namespaces=read_namespaces, shell_cwd=cwd)
         return None if operands is None else operands + program
     if name in ALL_OPERAND_MUTATORS:
         value_options = {
@@ -8069,7 +8130,7 @@ def mutation_path_operands(
             [target_directory] if target_directory is not None else []
         )
         return resolve_mutation_paths(path_values, cwd)
-    return generic_mutation_paths(name, args, cwd, read_namespaces=read_namespaces)
+    return generic_mutation_paths(name, args, cwd, read_namespaces=read_namespaces, shell_cwd=cwd)
 
 
 def mutation_directories(

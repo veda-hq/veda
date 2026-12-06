@@ -290,11 +290,17 @@ own forms are not read this way (it is not installed here to probe). yarn's
 and bun's `exec` are refused.
 
 A variable set before a runner, bare or through `env`, is read as one set
-after `pnpm exec env`: a value that is `.`, `..` or `~`, or holds a `/`, is a
-path, so `TMPDIR=<outside folder> pnpm check` is refused, and so is a value
-the shell fills in (`TMPDIR=$X make`). `bash -c` reads its own the same way.
-`CI=1 pnpm test`, `DEBUG=* pnpm test` and a URL run. `curl`, `gh`, `rsync`
-and `tar` only take a setting or a token from theirs, which are not read.
+after `pnpm exec env`: a value that is `.` or `..`, starts with `~`, or holds
+a `/`, is a path, so `TMPDIR=<outside folder> pnpm check` and
+`TMPDIR=~user pnpm check` are refused, and so is a value the shell fills in
+(`TMPDIR=$X make`). `~+` is the shell's folder; `~-`, the directory stack, a
+user the machine lacks and a `~` right after a `:` or a later `=` are unknown,
+and refused. A `~` anywhere else in a value is the character itself. `bash -c` reads its
+own the same way, and a variable set after `if` or `then` is read as one set
+after `;`. `CI=1 pnpm test`,
+`DEBUG=* pnpm test`, a URL and a value of exactly `/dev/null` run. `curl`,
+`gh`, `rsync` and `tar` only take a setting or a token from theirs, which are
+not read.
 
 Variables that steer any git, ssh or curl the runner's scripts start are
 refused whatever their value, before a runner or given to what it starts

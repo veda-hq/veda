@@ -197,8 +197,8 @@ importers:
         specifier: 0.7.10
         version: 0.7.10(eslint@9.39.1(jiti@2.6.1)(supports-color@7.2.0))(typescript@5.9.3)
       '@veda-hq/sarathi':
-        specifier: 0.9.6
-        version: 0.9.6
+        specifier: 0.9.7
+        version: 0.9.7
       eslint:
         specifier: 9.39.1
         version: 9.39.1(jiti@2.6.1)(supports-color@7.2.0)
@@ -1057,8 +1057,8 @@ packages:
       typescript:
         optional: true
 
-  '@veda-hq/kavach@0.9.6':
-    resolution: {integrity: sha512-PW3fwRhnizTba5jzDJ6Dv5JaTLqkPPPovfPSU6oiN7kvP+SQZGx1SlgeYCnh7LHKq3c3VJxyM+OVtUlbjcjRCw==}
+  '@veda-hq/kavach@0.9.7':
+    resolution: {integrity: sha512-WYHbs1C97UHWZV1rFv2OO8oJLAmDKozg6x4THQrJZTEwBbGiEwE+8CglyQrR8eGnuN3tZ9TdJbSMy5xMHgOVFA==}
     engines: {node: '>=24.15'}
     hasBin: true
 
@@ -1080,8 +1080,8 @@ packages:
       typescript:
         optional: true
 
-  '@veda-hq/sarathi@0.9.6':
-    resolution: {integrity: sha512-1GpipzAGBErzrmBz2qYAmjQgoMhTNVLI7jbwadisiGrknq/4wYia3J1Nla5evHe3Ox02vtblMI+VdbWwYNNHeQ==}
+  '@veda-hq/sarathi@0.9.7':
+    resolution: {integrity: sha512-zWaIDJ0Dilvcy5Fpt300M/IXU0C3RkwknkNT4TobdQICNnXf9kTJg0rkDcF2NXEc1ccLu2Buez3ok9wj/OrTHg==}
     engines: {node: '>=24.15'}
     hasBin: true
 
@@ -2827,7 +2827,7 @@ snapshots:
     optionalDependencies:
       typescript: 5.9.3
 
-  '@veda-hq/kavach@0.9.6': {}
+  '@veda-hq/kavach@0.9.7': {}
 
   '@veda-hq/niyam@0.7.20':
     dependencies:
@@ -2842,9 +2842,9 @@ snapshots:
       eslint: 9.39.1(jiti@2.6.1)(supports-color@7.2.0)
       typescript: 5.9.3
 
-  '@veda-hq/sarathi@0.9.6':
+  '@veda-hq/sarathi@0.9.7':
     dependencies:
-      '@veda-hq/kavach': 0.9.6
+      '@veda-hq/kavach': 0.9.7
 
   acorn-jsx@5.3.2(acorn@8.19.0):
     dependencies:

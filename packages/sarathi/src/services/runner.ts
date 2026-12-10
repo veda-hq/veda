@@ -409,7 +409,12 @@ async function reportSweep(io: ServicesIo, run: () => Promise<SweepResult>): Pro
   }
 }
 
-/** A `pull_policy` under which `up` pulls an image it already has: `always`, `daily`, `weekly` or `every_<duration>`. */
+/**
+ * A `pull_policy` under which `up` pulls an image it already has: `always`,
+ * or `daily`, `weekly` or `every_<duration>` once the interval is due.
+ * sarathi pulls these at every start, under the deadline, since `up` then
+ * gets `--pull never`.
+ */
 const REFRESHING = /^(?:always|daily|weekly|every_.+)$/;
 
 /** What a start pulls before `up`, read from `docker compose config --format json`. */
@@ -466,8 +471,8 @@ async function pullImage(image: string, root: string, io: ServicesIo): Promise<{
  * Pulls each image the project needs and lacks, side by side, before `up`:
  * `up` pulls with no deadline, and a registry that never answers then holds
  * the start until its caller kills it, saying only "Pulling". An image
- * already present costs one `docker image inspect`, unless its policy pulls
- * it at every `up` anyway. Resolves the plan, for `up`'s pull flag.
+ * already present costs one `docker image inspect`, unless its policy has
+ * Compose pull it again (`REFRESHING`). Resolves the plan, for `up`'s pull flag.
  */
 export async function pullMissing(root: string, compose: Compose, io: ServicesIo): Promise<PullPlan> {
   const { deadlineMs = PULL_SECONDS * 1000, run = runChild } = io.pull ?? {};

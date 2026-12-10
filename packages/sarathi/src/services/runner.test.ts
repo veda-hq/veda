@@ -719,7 +719,7 @@ describe('image pulls', { timeout: BOUND_MS }, () => {
 
   beforeEach(() => {
     env.STUB_CONFIG = composeConfig({ redis: { image: REDIS }, postgres: { image: POSTGRES } });
-    io = { ...io, sweep: async () => NO_SWEEP, pull: { deadlineMs: 1000 } };
+    io = { ...io, sweep: async () => NO_SWEEP, pull: { deadlineMs: 30_000 } };
   });
 
   test('the images are each service’s own, once; a service Compose builds or never pulls is left to it', () => {
@@ -764,28 +764,37 @@ describe('image pulls', { timeout: BOUND_MS }, () => {
     expect(errors).not.toContain('trying again');
   });
 
+  /**
+   * One image, and a deadline short enough to wait out but long enough for a
+   * stub that answers to start under load: only the hang is stopped.
+   */
+  const hanging = (): void => {
+    env.STUB_CONFIG = composeConfig({ redis: { image: REDIS } });
+    io = { ...io, pull: { deadlineMs: 3000 } };
+  };
+
   test('a pull that hangs past the deadline is stopped and tried again', async () => {
-    env.STUB_PRESENT = POSTGRES;
+    hanging();
     env.STUB_PULL = 'hang,ok';
     const started = Date.now();
     expect(await run('up')).toBe(0);
-    expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(3000);
     expect(await pulls()).toEqual([REDIS, REDIS]);
-    expect(errors).toContain(`sarathi services: pulling ${REDIS}, attempt 1 of 3 stalled past 1 s; trying again\n`);
+    expect(errors).toContain(`sarathi services: pulling ${REDIS}, attempt 1 of 3 stalled past 3 s; trying again\n`);
     expect(await composeVerbs()).toContain('up');
   });
 
   test('when every attempt fails, the start stops before up with an error naming the image', async () => {
-    env.STUB_PRESENT = POSTGRES;
+    hanging();
     env.STUB_PULL = 'fail,hang,fail';
     await expect(run('up')).rejects.toThrow(
-      `Could not pull ${REDIS}: attempt 1 failed (exit 1: Error response from daemon: toomanyrequests: rate limit), attempt 2 stalled past 1 s, ` +
+      `Could not pull ${REDIS}: attempt 1 failed (exit 1: Error response from daemon: toomanyrequests: rate limit), attempt 2 stalled past 3 s, ` +
         `attempt 3 failed (exit 1: Error response from daemon: toomanyrequests: rate limit). ` +
         `Run \`docker pull ${REDIS}\` yourself, then start again: an image already present is not pulled.`,
     );
     expect(await pulls()).toEqual([REDIS, REDIS, REDIS]);
     expect(errors).toContain(`sarathi services: pulling ${REDIS}, attempt 1 of 3 failed (exit 1: Error response from daemon: toomanyrequests: rate limit); trying again\n`);
-    expect(errors).toContain(`sarathi services: pulling ${REDIS}, attempt 2 of 3 stalled past 1 s; trying again\n`);
+    expect(errors).toContain(`sarathi services: pulling ${REDIS}, attempt 2 of 3 stalled past 3 s; trying again\n`);
     // The last attempt says nothing of its own: the error does.
     expect(errors).not.toContain('attempt 3 of 3');
     expect(await composeVerbs()).toEqual(['config']);
@@ -820,7 +829,7 @@ describe('image pulls', { timeout: BOUND_MS }, () => {
 
   test('one attempt allowed is one pull, and nothing said before the error', async () => {
     env.STUB_PULL = 'fail';
-    io = { ...io, pull: { deadlineMs: 1000, attempts: 1 } };
+    io = { ...io, pull: { deadlineMs: 30_000, attempts: 1 } };
     env.STUB_PRESENT = POSTGRES;
     await expect(run('up')).rejects.toThrow(`Could not pull ${REDIS}: attempt 1 failed`);
     expect(await pulls()).toEqual([REDIS]);

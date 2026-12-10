@@ -879,6 +879,17 @@ starting again. A launched command's exit code is sarathi's; any other
 failure is one line on stderr and exit 1. Starts are serialised per worktree
 by a lock in `.tmp/services/`, which a dead holder's successor takes over.
 
+`up --wait-timeout` bounds only the health wait, not the pull of a missing
+image before it, so a start pulls first, before it takes the lock. It reads
+the images from `docker compose config --format json`, leaving out a
+service with `build` or a `pull_policy` of `never` or `build`, and pulls
+each one `docker image inspect` does not find, side by side. Each
+`docker pull` attempt is stopped after 60 s, with three attempts in all; each
+failed attempt but the last says so on stderr. When all fail, the start stops
+before `up` with an error naming the image and how each attempt ended. On a
+link too slow for 60 s, run `docker pull <image>` yourself: an image already
+present is not pulled again.
+
 Everything project-specific is in the services file that
 `worktree.services` names: a path from the project root, or a package path
 such as `@acme/rules/sarathi/services.json`, found under `$SARATHI_PACKAGES`

@@ -27,6 +27,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { expand, type ServicesFile, type Values } from './file.ts';
 import { dockerCli, projectName, reapOrphanedServices, refuseEarlierData, type ReapSettings, type SweepResult } from './reaper.ts';
+import { failure, runChild, type ChildOutcome, type RunChildOptions } from './run-child.ts';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -34,6 +35,10 @@ type Env = Readonly<Record<string, string | undefined>>;
 export const PREPARED_CONTEXT = 'SARATHI_SERVICES_CONTEXT';
 /** `up --wait`'s deadline. */
 export const STARTUP_SECONDS = 240;
+/** One `docker pull` attempt's deadline: `up --wait`'s bounds only the health wait, not the pull before it. */
+export const PULL_SECONDS = 60;
+/** How many times a missing image is pulled before the start gives up. */
+export const PULL_ATTEMPTS = 3;
 
 export interface ServiceConfig {
   project: string;
@@ -51,6 +56,15 @@ export interface ServicesIo {
   readonly sweep?: () => Promise<SweepResult>;
   /** How a start waits on a setup lock another holds; the default waits out a whole start. Shortened in tests. */
   readonly lock?: LockOptions;
+  /** How a start pulls the images it lacks; the default gives each attempt a minute. Shortened in tests. */
+  readonly pull?: PullOptions;
+}
+
+/** How `pullMissing` pulls: each attempt's deadline, how many attempts, and what runs `docker`. */
+export interface PullOptions {
+  readonly deadlineMs?: number;
+  readonly attempts?: number;
+  readonly run?: (command: string, args: readonly string[], options: RunChildOptions) => Promise<ChildOutcome>;
 }
 
 /** How `withLock` waits: whether a holder lives, the pause between polls, and how many polls before it names the holder. */
@@ -395,12 +409,71 @@ async function reportSweep(io: ServicesIo, run: () => Promise<SweepResult>): Pro
   }
 }
 
+/**
+ * The images `up` would pull, from `docker compose config --format json`:
+ * each service's `image`, once. Not `config --images`, which names a service
+ * Compose builds `<project>-<service>`, an image no registry has. A service
+ * with `build`, or a `pull_policy` of `never` or `build`, is left to `up`.
+ */
+export function pulledImages(config: string): string[] {
+  const { services = {} } = JSON.parse(config) as { services?: Record<string, { image?: unknown; build?: unknown; pull_policy?: unknown }> };
+  const images = Object.values(services).flatMap(({ image, build, pull_policy: policy }) =>
+    typeof image === 'string' && build === undefined && policy !== 'never' && policy !== 'build' ? [image] : [],
+  );
+  return [...new Set(images)];
+}
+
+/** How a pull attempt that did not succeed ended, in words. */
+function pullEnding(outcome: Exclude<ChildOutcome, { kind: 'ok' }>, deadlineMs: number): string {
+  return outcome.kind === 'timeout' ? `stalled past ${deadlineMs / 1000} s` : `failed (${failure(outcome)})`;
+}
+
+/**
+ * Pulls `image`, each attempt stopped at the deadline; resolves undefined once
+ * one succeeds, else how each attempt ended.
+ */
+async function pullImage(image: string, root: string, io: ServicesIo): Promise<{ image: string; endings: string[] } | undefined> {
+  const { deadlineMs = PULL_SECONDS * 1000, attempts = PULL_ATTEMPTS, run = runChild } = io.pull ?? {};
+  const endings: string[] = [];
+  // Counted by the array, so no changed bound can pull forever.
+  for (const attempt of Array.from({ length: attempts }, (_, index) => index + 1)) {
+    const outcome = await run('docker', ['pull', image], { cwd: root, env: { ...io.env }, timeoutMs: deadlineMs });
+    if (outcome.kind === 'ok') return undefined;
+    const ending = pullEnding(outcome, deadlineMs);
+    endings.push(`attempt ${attempt} ${ending}`);
+    if (attempt < attempts) io.err(`sarathi services: pulling ${image}, attempt ${attempt} of ${attempts} ${ending}; trying again\n`);
+  }
+  return { image, endings };
+}
+
+/**
+ * Pulls each image the project needs and lacks, side by side, before `up`:
+ * `up` pulls a missing image with no deadline, and a registry that never
+ * answers then holds the start until its caller kills it, saying only
+ * "Pulling". An image already present costs one `docker image inspect`.
+ */
+export async function pullMissing(root: string, compose: Compose, io: ServicesIo): Promise<void> {
+  const { deadlineMs = PULL_SECONDS * 1000, run = runChild } = io.pull ?? {};
+  const images = pulledImages(await compose(['config', '--format', 'json']));
+  const present = async (image: string): Promise<boolean> =>
+    (await run('docker', ['image', 'inspect', '--format', '{{.Id}}', image], { cwd: root, env: { ...io.env }, timeoutMs: deadlineMs })).kind === 'ok';
+  const failed = (await Promise.all(images.map(async image => ((await present(image)) ? undefined : pullImage(image, root, io))))).flatMap(pulled =>
+    pulled === undefined ? [] : [pulled],
+  );
+  if (failed.length === 0) return;
+  const said = failed.map(({ image, endings }) => `${image}: ${endings.join(', ')}`).join('; ');
+  const commands = failed.map(({ image }) => `\`docker pull ${image}\``).join(', ');
+  throw new Error(`Could not pull ${said}. Run ${commands} yourself, then start again: an image already present is not pulled.`);
+}
+
 /** Start the project, then read the ports Docker published. */
 export async function startServices(root: string, project: Project, config: ServiceConfig, compose: Compose, io: ServicesIo): Promise<Record<string, string>> {
   const { file } = project;
   const directory = join(root, '.tmp', 'services');
   // An archived worktree's services outlive its directory.
   await reportSweep(io, io.sweep ?? (() => reapOrphanedServices(dockerCli(io.env), reapSettings(project))));
+  // Outside the lock, so a start waiting on it still waits one `up --wait`, not the pulls too.
+  await pullMissing(root, compose, io);
   await withLock(join(directory, 'lock'), () => compose(['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS)]), io.lock);
   const published: Record<string, number> = {};
   for (const [name, { service, port }] of Object.entries(file.published)) {

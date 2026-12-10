@@ -25,6 +25,10 @@ import {
   loopbackPortFree,
   PREPARED_CONTEXT,
   preparedEnvironment,
+  PULL_ATTEMPTS,
+  PULL_SECONDS,
+  pullPlan,
+  pullMissing,
   reapSettings,
   serviceConfig,
   services,
@@ -34,6 +38,7 @@ import {
   type ServiceConfig,
   type ServicesIo,
 } from './runner.ts';
+import type { ChildOutcome, RunChildOptions } from './run-child.ts';
 import { LABEL, PREFIX, sample, sampleRaw } from './sample.test.ts';
 import { parseServicesFile } from './file.ts';
 
@@ -62,6 +67,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const bin = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
+// A pull or an image inspect runs in the worktree root without Compose's variables.
+const worktree = process.env.SARATHI_WORKTREE_ROOT || (bin === 'docker' && ['pull', 'image'].includes(args[0]) ? process.cwd() : '');
 fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({
   bin, args, cwd: process.cwd(),
   project: process.env.SARATHI_SERVICES_PROJECT,
@@ -72,9 +79,7 @@ fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({
   api: process.env.API_URL,
   context: process.env.SARATHI_SERVICES_CONTEXT,
   out: fs.fstatSync(1).ino,
-  locked: process.env.SARATHI_WORKTREE_ROOT
-    ? fs.existsSync(path.join(process.env.SARATHI_WORKTREE_ROOT, '.tmp', 'services', 'lock'))
-    : undefined,
+  locked: worktree ? fs.existsSync(path.join(worktree, '.tmp', 'services', 'lock')) : undefined,
 }) + '\\n');
 // docker volume ls --quiet --filter <label>: the project's volumes, or a failure.
 if (bin === 'docker' && args.slice(0, 3).join(' ') === 'volume ls --quiet') {
@@ -86,8 +91,31 @@ if (bin === 'docker' && args.slice(0, 3).join(' ') === 'volume ls --quiet') {
   process.exit(0);
 }
 if (bin === 'pnpm') process.exit(process.env.STUB_FAIL && process.env.STUB_FAIL === args[0] ? 4: Number(process.env.STUB_EXIT || 0));
+// docker image inspect --format {{.Id}} <image>: present when STUB_PRESENT lists it.
+if (bin === 'docker' && args.slice(0, 2).join(' ') === 'image inspect') {
+  if ((process.env.STUB_PRESENT || '').split(',').includes(args[4])) {
+    process.stdout.write('sha256:0\\n');
+    process.exit(0);
+  }
+  process.stderr.write('Error response from daemon: No such image: ' + args[4] + '\\n');
+  process.exit(1);
+}
+// docker pull <image>: attempt n does the nth word of STUB_PULL (ok, fail or hang); ok past its end.
+if (bin === 'docker' && args[0] === 'pull') {
+  const attempt = fs.readFileSync(process.env.STUB_LOG, 'utf8').split('\\n').filter(Boolean)
+    .map(line => JSON.parse(line)).filter(call => call.bin === 'docker' && call.args[0] === 'pull' && call.args[1] === args[1]).length;
+  const step = (process.env.STUB_PULL || '').split(',')[attempt - 1] || 'ok';
+  if (step === 'hang') setInterval(() => undefined, 1000);
+  else if (step === 'fail') {
+    process.stderr.write('Error response from daemon: toomanyrequests: rate limit\\n');
+    process.exit(1);
+  } else process.exit(0);
+}
 // docker compose -f <file> <verb>
 switch (args[3]) {
+  case 'config':
+    process.stdout.write(process.env.STUB_CONFIG || '{"services":{}}');
+    break;
   case 'up':
     if (!process.env.STUB_FAIL_UP) break;
     process.stderr.write('pulling\\nfirst line\\napplication not healthy after 4m0s\\n');
@@ -682,6 +710,177 @@ describe('compose', { timeout: BOUND_MS }, () => {
   });
 });
 
+describe('image pulls', { timeout: BOUND_MS }, () => {
+  const REDIS = 'redis:7-alpine';
+  const POSTGRES = 'postgres:17-alpine';
+  const composeConfig = (services: Record<string, unknown>): string => JSON.stringify({ name: 'x', services });
+  const pulls = async (): Promise<string[]> => (await calls()).filter(call => call.args[0] === 'pull').map(call => call.args[1] as string);
+  const composeVerbs = async (): Promise<string[]> => (await calls()).filter(call => call.args[0] === 'compose').map(call => call.args[3] as string);
+  const upArgs = async (): Promise<string[] | undefined> => (await calls()).find(call => call.args[0] === 'compose' && call.args[3] === 'up')?.args.slice(3);
+
+  beforeEach(() => {
+    env.STUB_CONFIG = composeConfig({ redis: { image: REDIS }, postgres: { image: POSTGRES } });
+    io = { ...io, sweep: async () => NO_SWEEP, pull: { deadlineMs: 30_000 } };
+  });
+
+  test('the images are each service’s own, once; a service Compose builds or never pulls is left to it', () => {
+    expect(
+      pullPlan(
+        composeConfig({
+          redis: { image: REDIS },
+          cache: { image: REDIS, pull_policy: 'always' },
+          postgres: { image: POSTGRES, pull_policy: 'missing' },
+          store: { image: POSTGRES },
+          refreshed: { image: 'acme/refreshed:1', pull_policy: 'always' },
+          again: { image: 'acme/refreshed:1' },
+          daily: { image: 'acme/daily:1', pull_policy: 'daily' },
+          weekly: { image: 'acme/weekly:1', pull_policy: 'weekly' },
+          every: { image: 'acme/every:1', pull_policy: 'every_12h' },
+          odd: { image: 'acme/odd:1', pull_policy: 'every_' },
+          prefixed: { image: 'acme/prefixed:1', pull_policy: 'not_always' },
+          suffixed: { image: 'acme/suffixed:1', pull_policy: 'always_not' },
+          built: { build: { context: '.' } },
+          tagged: { image: 'acme/api:1', build: { context: '.' } },
+          local: { image: 'acme/local:1', pull_policy: 'never' },
+          rebuilt: { image: 'acme/rebuilt:1', pull_policy: 'build' },
+          bare: {},
+        }),
+      ),
+    ).toEqual({
+      images: [
+        { image: REDIS, always: true },
+        { image: POSTGRES, always: false },
+        { image: 'acme/refreshed:1', always: true },
+        { image: 'acme/daily:1', always: true },
+        { image: 'acme/weekly:1', always: true },
+        { image: 'acme/every:1', always: true },
+        { image: 'acme/odd:1', always: false },
+        { image: 'acme/prefixed:1', always: false },
+        { image: 'acme/suffixed:1', always: false },
+      ],
+      builds: true,
+    });
+    expect(pullPlan('{"name":"x"}')).toEqual({ images: [], builds: false });
+    // Either kind of build is a build, alone.
+    expect(pullPlan(composeConfig({ api: { build: { context: '.' } } })).builds).toBe(true);
+    expect(pullPlan(composeConfig({ api: { image: 'acme/api:1', pull_policy: 'build' } })).builds).toBe(true);
+    expect(pullPlan(composeConfig({ redis: { image: REDIS }, local: { image: 'acme/local:1', pull_policy: 'never' } })).builds).toBe(false);
+  });
+
+  test('an image already present costs no pull, and up then pulls nothing itself', async () => {
+    env.STUB_PRESENT = `${REDIS},${POSTGRES}`;
+    expect(await run('up')).toBe(0);
+    const inspected = (await calls()).filter(call => call.args[0] === 'image').map(call => call.args);
+    expect(inspected.sort()).toEqual([
+      ['image', 'inspect', '--format', '{{.Id}}', POSTGRES],
+      ['image', 'inspect', '--format', '{{.Id}}', REDIS],
+    ]);
+    expect(await pulls()).toEqual([]);
+    expect(await composeVerbs()).toEqual(['config', 'up', 'port', 'port']);
+    expect(await upArgs()).toEqual(['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS), '--pull', 'never']);
+  });
+
+  test('an image whose policy pulls it at every up is pulled under the deadline, even when present', async () => {
+    env.STUB_CONFIG = composeConfig({ redis: { image: REDIS, pull_policy: 'always' } });
+    env.STUB_PRESENT = REDIS;
+    expect(await run('up')).toBe(0);
+    expect((await calls()).filter(call => call.args[0] === 'image')).toEqual([]);
+    expect(await pulls()).toEqual([REDIS]);
+    expect(await upArgs()).toContain('never');
+  });
+
+  test('a project that builds keeps up’s own pulls, so a build policy still rebuilds', async () => {
+    env.STUB_CONFIG = composeConfig({ redis: { image: REDIS }, api: { build: { context: '.' } } });
+    env.STUB_PRESENT = REDIS;
+    expect(await run('up')).toBe(0);
+    expect(await upArgs()).toEqual(['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS)]);
+  });
+
+  test('a missing image is pulled once, before up, when the pull answers', async () => {
+    env.STUB_PRESENT = POSTGRES;
+    expect(await run('up')).toBe(0);
+    expect(await pulls()).toEqual([REDIS]);
+    const order = (await calls()).map(call => (call.args[0] === 'compose' ? call.args[3] : call.args[0]));
+    expect(order.indexOf('pull')).toBeLessThan(order.indexOf('up'));
+    // The pull runs in the worktree, and before the setup lock is taken.
+    const [pull] = (await calls()).filter(call => call.args[0] === 'pull');
+    expect(pull).toEqual(expect.objectContaining({ cwd: root, locked: false }));
+    expect(errors).not.toContain('trying again');
+  });
+
+  /**
+   * One image, and a deadline short enough to wait out but long enough for a
+   * stub that answers to start under load: only the hang is stopped.
+   */
+  const hanging = (): void => {
+    env.STUB_CONFIG = composeConfig({ redis: { image: REDIS } });
+    io = { ...io, pull: { deadlineMs: 3000 } };
+  };
+
+  test('a pull that hangs past the deadline is stopped and tried again', async () => {
+    hanging();
+    env.STUB_PULL = 'hang,ok';
+    const started = Date.now();
+    expect(await run('up')).toBe(0);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(3000);
+    expect(await pulls()).toEqual([REDIS, REDIS]);
+    expect(errors).toContain(`sarathi services: pulling ${REDIS}, attempt 1 of 3 stalled past 3 s; trying again\n`);
+    expect(await composeVerbs()).toContain('up');
+  });
+
+  test('when every attempt fails, the start stops before up with an error naming the image', async () => {
+    hanging();
+    env.STUB_PULL = 'fail,hang,fail';
+    await expect(run('up')).rejects.toThrow(
+      `Could not pull ${REDIS}: attempt 1 failed (exit 1: Error response from daemon: toomanyrequests: rate limit), attempt 2 stalled past 3 s, ` +
+        `attempt 3 failed (exit 1: Error response from daemon: toomanyrequests: rate limit). ` +
+        `Run \`docker pull ${REDIS}\` yourself, then start again: an image already present is not pulled.`,
+    );
+    expect(await pulls()).toEqual([REDIS, REDIS, REDIS]);
+    expect(errors).toContain(`sarathi services: pulling ${REDIS}, attempt 1 of 3 failed (exit 1: Error response from daemon: toomanyrequests: rate limit); trying again\n`);
+    expect(errors).toContain(`sarathi services: pulling ${REDIS}, attempt 2 of 3 stalled past 3 s; trying again\n`);
+    // The last attempt says nothing of its own: the error does.
+    expect(errors).not.toContain('attempt 3 of 3');
+    expect(await composeVerbs()).toEqual(['config']);
+    await expect(stat(join(root, '.tmp', 'services', 'lock'))).rejects.toThrow(/ENOENT/);
+  });
+
+  test('by default each attempt gets a minute, three attempts in all, and every failed image is named', async () => {
+    expect(PULL_SECONDS).toBe(60);
+    expect(PULL_ATTEMPTS).toBe(3);
+    const ran: Array<{ args: readonly string[]; cwd: string | undefined; timeoutMs: number | undefined; path: string | undefined }> = [];
+    const fake = async (command: string, args: readonly string[], options: RunChildOptions): Promise<ChildOutcome> => {
+      expect(command).toBe('docker');
+      ran.push({ args, cwd: options.cwd, timeoutMs: options.timeoutMs, path: options.env?.PATH });
+      return args[0] === 'pull'
+        ? { kind: 'timeout', timeoutMs: options.timeoutMs ?? 0, code: 124, stdout: '', stderrTail: '' }
+        : { kind: 'exit', code: 1, stdout: '', stderrTail: 'No such image\n' };
+    };
+    const compose = async (args: string[]): Promise<string> => {
+      expect(args).toEqual(['config', '--format', 'json']);
+      return composeConfig({ redis: { image: REDIS }, postgres: { image: POSTGRES } });
+    };
+    await expect(pullMissing(root, compose, { ...io, pull: { run: fake } })).rejects.toThrow(
+      `Could not pull ${REDIS}: attempt 1 stalled past 60 s, attempt 2 stalled past 60 s, attempt 3 stalled past 60 s; ` +
+        `${POSTGRES}: attempt 1 stalled past 60 s, attempt 2 stalled past 60 s, attempt 3 stalled past 60 s. ` +
+        `Run \`docker pull ${REDIS}\`, \`docker pull ${POSTGRES}\` yourself, then start again: an image already present is not pulled.`,
+    );
+    expect(ran.filter(call => call.args[0] === 'pull')).toHaveLength(6);
+    expect(new Set(ran.map(call => call.timeoutMs))).toEqual(new Set([60_000]));
+    expect(new Set(ran.map(call => call.cwd))).toEqual(new Set([root]));
+    expect(new Set(ran.map(call => call.path))).toEqual(new Set([env.PATH]));
+  });
+
+  test('one attempt allowed is one pull, and nothing said before the error', async () => {
+    env.STUB_PULL = 'fail';
+    io = { ...io, pull: { deadlineMs: 30_000, attempts: 1 } };
+    env.STUB_PRESENT = POSTGRES;
+    await expect(run('up')).rejects.toThrow(`Could not pull ${REDIS}: attempt 1 failed`);
+    expect(await pulls()).toEqual([REDIS]);
+    expect(errors).not.toContain('trying again');
+  });
+});
+
 describe('services', { timeout: BOUND_MS }, () => {
   test('up, a config upgrade and down each wait on a lock another holds through the io’s wait', async () => {
     const services = join(root, '.tmp', 'services');
@@ -727,9 +926,11 @@ describe('services', { timeout: BOUND_MS }, () => {
     expect(await run('up')).toBe(0);
     // The default sweep ran first, against the same docker, and found nothing.
     const docker = (await calls()).filter(call => call.args[0] === 'compose');
-    expect(docker.map(call => call.locked)).toEqual([true, false, false]);
+    // The images to pull are read outside the lock; this project has none.
+    expect(docker.map(call => call.locked)).toEqual([false, true, false, false]);
     expect(docker.map(call => call.args.slice(3))).toEqual([
-      ['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS)],
+      ['config', '--format', 'json'],
+      ['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS), '--pull', 'never'],
       ['port', 'postgres', '5432'],
       ['port', 'redis', '6379'],
     ]);

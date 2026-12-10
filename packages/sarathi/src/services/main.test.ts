@@ -13,10 +13,12 @@ import { servicesMain, type Io } from './main.ts';
 import { projectName, type SweepHost } from './reaper.ts';
 import { PREFIX, sampleRaw } from './sample.test.ts';
 
-// `docker compose -f <file> port <service> <port>` answers a loopback endpoint.
+// `docker compose -f <file> port <service> <port>` answers a loopback endpoint,
+// and `config` one image, which `image inspect` (exit 0) finds present.
 const STUB = `#!/bin/sh
 printf '%s %s|%s\\n' "$(basename "$0")" "$*" "$PWD" >>"$STUB_LOG"
 [ "$4" = port ] && printf '127.0.0.1:41001'
+[ "$4" = config ] && printf '{"services":{"redis":{"image":"redis:7-alpine"}}}'
 exit 0
 `;
 

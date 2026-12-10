@@ -27,6 +27,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { expand, type ServicesFile, type Values } from './file.ts';
 import { dockerCli, projectName, reapOrphanedServices, refuseEarlierData, type ReapSettings, type SweepResult } from './reaper.ts';
+import { failure, runChild, type ChildOutcome, type RunChildOptions } from './run-child.ts';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -34,6 +35,10 @@ type Env = Readonly<Record<string, string | undefined>>;
 export const PREPARED_CONTEXT = 'SARATHI_SERVICES_CONTEXT';
 /** `up --wait`'s deadline. */
 export const STARTUP_SECONDS = 240;
+/** One `docker pull` attempt's deadline: `up --wait`'s bounds only the health wait, not the pull before it. */
+export const PULL_SECONDS = 60;
+/** How many times a missing image is pulled before the start gives up. */
+export const PULL_ATTEMPTS = 3;
 
 export interface ServiceConfig {
   project: string;
@@ -51,6 +56,15 @@ export interface ServicesIo {
   readonly sweep?: () => Promise<SweepResult>;
   /** How a start waits on a setup lock another holds; the default waits out a whole start. Shortened in tests. */
   readonly lock?: LockOptions;
+  /** How a start pulls the images it lacks; the default gives each attempt a minute. Shortened in tests. */
+  readonly pull?: PullOptions;
+}
+
+/** How `pullMissing` pulls: each attempt's deadline, how many attempts, and what runs `docker`. */
+export interface PullOptions {
+  readonly deadlineMs?: number;
+  readonly attempts?: number;
+  readonly run?: (command: string, args: readonly string[], options: RunChildOptions) => Promise<ChildOutcome>;
 }
 
 /** How `withLock` waits: whether a holder lives, the pause between polls, and how many polls before it names the holder. */
@@ -395,13 +409,98 @@ async function reportSweep(io: ServicesIo, run: () => Promise<SweepResult>): Pro
   }
 }
 
+/**
+ * A `pull_policy` under which `up` pulls an image it already has: `always`,
+ * or `daily`, `weekly` or `every_<duration>` once the interval is due.
+ * sarathi pulls these at every start, under the deadline. In a project with
+ * no service Compose builds, `up` then gets `--pull never` and pulls none of
+ * them again; in one that builds, `up` keeps its own pulls and may.
+ */
+const REFRESHING = /^(?:always|daily|weekly|every_.+)$/;
+
+/** What a start pulls before `up`, read from `docker compose config --format json`. */
+export interface PullPlan {
+  /** Each image `up` would pull, once; `always` when its policy pulls it even when present. */
+  readonly images: ReadonlyArray<{ readonly image: string; readonly always: boolean }>;
+  /** A service Compose builds (`build`, or `pull_policy: build`), which `up --pull never` would change. */
+  readonly builds: boolean;
+}
+
+/**
+ * The images `up` would pull: each service's `image`. Not `config --images`,
+ * which names a service Compose builds `<project>-<service>`, an image no
+ * registry has. A service with `build`, or a `pull_policy` of `never` or
+ * `build`, is left to `up`.
+ */
+export function pullPlan(config: string): PullPlan {
+  const { services = {} } = JSON.parse(config) as { services?: Record<string, { image?: unknown; build?: unknown; pull_policy?: unknown }> };
+  const always = new Map<string, boolean>();
+  let builds = false;
+  for (const { image, build, pull_policy: policy } of Object.values(services)) {
+    const built = build !== undefined || policy === 'build';
+    builds ||= built;
+    if (typeof image !== 'string' || built || policy === 'never') continue;
+    always.set(image, always.get(image) === true || REFRESHING.test(String(policy)));
+  }
+  return { images: [...always].map(([image, refreshed]) => ({ image, always: refreshed })), builds };
+}
+
+/** How a pull attempt that did not succeed ended, in words. */
+function pullEnding(outcome: Exclude<ChildOutcome, { kind: 'ok' }>, deadlineMs: number): string {
+  return outcome.kind === 'timeout' ? `stalled past ${deadlineMs / 1000} s` : `failed (${failure(outcome)})`;
+}
+
+/**
+ * Pulls `image`, each attempt stopped at the deadline; resolves undefined once
+ * one succeeds, else how each attempt ended.
+ */
+async function pullImage(image: string, root: string, io: ServicesIo): Promise<{ image: string; endings: string[] } | undefined> {
+  const { deadlineMs = PULL_SECONDS * 1000, attempts = PULL_ATTEMPTS, run = runChild } = io.pull ?? {};
+  const endings: string[] = [];
+  // Counted by the array, so no changed bound can pull forever.
+  for (const attempt of Array.from({ length: attempts }, (_, index) => index + 1)) {
+    const outcome = await run('docker', ['pull', image], { cwd: root, env: { ...io.env }, timeoutMs: deadlineMs });
+    if (outcome.kind === 'ok') return undefined;
+    const ending = pullEnding(outcome, deadlineMs);
+    endings.push(`attempt ${attempt} ${ending}`);
+    if (attempt < attempts) io.err(`sarathi services: pulling ${image}, attempt ${attempt} of ${attempts} ${ending}; trying again\n`);
+  }
+  return { image, endings };
+}
+
+/**
+ * Pulls each image the project needs and lacks, side by side, before `up`:
+ * `up` pulls with no deadline, and a registry that never answers then holds
+ * the start until its caller kills it, saying only "Pulling". An image
+ * already present costs one `docker image inspect`, unless its policy has
+ * Compose pull it again (`REFRESHING`). Resolves the plan, for `up`'s pull flag.
+ */
+export async function pullMissing(root: string, compose: Compose, io: ServicesIo): Promise<PullPlan> {
+  const { deadlineMs = PULL_SECONDS * 1000, run = runChild } = io.pull ?? {};
+  const plan = pullPlan(await compose(['config', '--format', 'json']));
+  const present = async (image: string): Promise<boolean> =>
+    (await run('docker', ['image', 'inspect', '--format', '{{.Id}}', image], { cwd: root, env: { ...io.env }, timeoutMs: deadlineMs })).kind === 'ok';
+  const pulled = await Promise.all(plan.images.map(async ({ image, always }) => (!always && (await present(image)) ? undefined : pullImage(image, root, io))));
+  const failed = pulled.flatMap(result => (result === undefined ? [] : [result]));
+  if (failed.length === 0) return plan;
+  const said = failed.map(({ image, endings }) => `${image}: ${endings.join(', ')}`).join('; ');
+  const commands = failed.map(({ image }) => `\`docker pull ${image}\``).join(', ');
+  throw new Error(`Could not pull ${said}. Run ${commands} yourself, then start again: an image already present is not pulled.`);
+}
+
 /** Start the project, then read the ports Docker published. */
 export async function startServices(root: string, project: Project, config: ServiceConfig, compose: Compose, io: ServicesIo): Promise<Record<string, string>> {
   const { file } = project;
   const directory = join(root, '.tmp', 'services');
   // An archived worktree's services outlive its directory.
   await reportSweep(io, io.sweep ?? (() => reapOrphanedServices(dockerCli(io.env), reapSettings(project))));
-  await withLock(join(directory, 'lock'), () => compose(['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS)]), io.lock);
+  // Outside the lock, so a start waiting on it still waits one `up --wait`, not the pulls too.
+  const plan = await pullMissing(root, compose, io);
+  // Every image is here now, so `up` pulls nothing again without a deadline.
+  // A project that builds keeps Compose's own pulls: `--pull never` would
+  // also stop a `pull_policy: build` service from rebuilding.
+  const pull = plan.builds ? [] : ['--pull', 'never'];
+  await withLock(join(directory, 'lock'), () => compose(['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS), ...pull]), io.lock);
   const published: Record<string, number> = {};
   for (const [name, { service, port }] of Object.entries(file.published)) {
     const output = await compose(['port', service, String(port)]);

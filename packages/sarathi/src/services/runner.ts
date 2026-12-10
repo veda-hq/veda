@@ -412,8 +412,9 @@ async function reportSweep(io: ServicesIo, run: () => Promise<SweepResult>): Pro
 /**
  * A `pull_policy` under which `up` pulls an image it already has: `always`,
  * or `daily`, `weekly` or `every_<duration>` once the interval is due.
- * sarathi pulls these at every start, under the deadline, since `up` then
- * gets `--pull never`.
+ * sarathi pulls these at every start, under the deadline. In a project with
+ * no service Compose builds, `up` then gets `--pull never` and pulls none of
+ * them again; in one that builds, `up` keeps its own pulls and may.
  */
 const REFRESHING = /^(?:always|daily|weekly|every_.+)$/;
 

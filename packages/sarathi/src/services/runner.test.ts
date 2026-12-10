@@ -27,7 +27,7 @@ import {
   preparedEnvironment,
   PULL_ATTEMPTS,
   PULL_SECONDS,
-  pulledImages,
+  pullPlan,
   pullMissing,
   reapSettings,
   serviceConfig,
@@ -716,6 +716,7 @@ describe('image pulls', { timeout: BOUND_MS }, () => {
   const composeConfig = (services: Record<string, unknown>): string => JSON.stringify({ name: 'x', services });
   const pulls = async (): Promise<string[]> => (await calls()).filter(call => call.args[0] === 'pull').map(call => call.args[1] as string);
   const composeVerbs = async (): Promise<string[]> => (await calls()).filter(call => call.args[0] === 'compose').map(call => call.args[3] as string);
+  const upArgs = async (): Promise<string[] | undefined> => (await calls()).find(call => call.args[0] === 'compose' && call.args[3] === 'up')?.args.slice(3);
 
   beforeEach(() => {
     env.STUB_CONFIG = composeConfig({ redis: { image: REDIS }, postgres: { image: POSTGRES } });
@@ -724,11 +725,20 @@ describe('image pulls', { timeout: BOUND_MS }, () => {
 
   test('the images are each service’s own, once; a service Compose builds or never pulls is left to it', () => {
     expect(
-      pulledImages(
+      pullPlan(
         composeConfig({
           redis: { image: REDIS },
-          cache: { image: REDIS },
+          cache: { image: REDIS, pull_policy: 'always' },
           postgres: { image: POSTGRES, pull_policy: 'missing' },
+          store: { image: POSTGRES },
+          refreshed: { image: 'acme/refreshed:1', pull_policy: 'always' },
+          again: { image: 'acme/refreshed:1' },
+          daily: { image: 'acme/daily:1', pull_policy: 'daily' },
+          weekly: { image: 'acme/weekly:1', pull_policy: 'weekly' },
+          every: { image: 'acme/every:1', pull_policy: 'every_12h' },
+          odd: { image: 'acme/odd:1', pull_policy: 'every_' },
+          prefixed: { image: 'acme/prefixed:1', pull_policy: 'not_always' },
+          suffixed: { image: 'acme/suffixed:1', pull_policy: 'always_not' },
           built: { build: { context: '.' } },
           tagged: { image: 'acme/api:1', build: { context: '.' } },
           local: { image: 'acme/local:1', pull_policy: 'never' },
@@ -736,11 +746,28 @@ describe('image pulls', { timeout: BOUND_MS }, () => {
           bare: {},
         }),
       ),
-    ).toEqual([REDIS, POSTGRES]);
-    expect(pulledImages('{"name":"x"}')).toEqual([]);
+    ).toEqual({
+      images: [
+        { image: REDIS, always: true },
+        { image: POSTGRES, always: false },
+        { image: 'acme/refreshed:1', always: true },
+        { image: 'acme/daily:1', always: true },
+        { image: 'acme/weekly:1', always: true },
+        { image: 'acme/every:1', always: true },
+        { image: 'acme/odd:1', always: false },
+        { image: 'acme/prefixed:1', always: false },
+        { image: 'acme/suffixed:1', always: false },
+      ],
+      builds: true,
+    });
+    expect(pullPlan('{"name":"x"}')).toEqual({ images: [], builds: false });
+    // Either kind of build is a build, alone.
+    expect(pullPlan(composeConfig({ api: { build: { context: '.' } } })).builds).toBe(true);
+    expect(pullPlan(composeConfig({ api: { image: 'acme/api:1', pull_policy: 'build' } })).builds).toBe(true);
+    expect(pullPlan(composeConfig({ redis: { image: REDIS }, local: { image: 'acme/local:1', pull_policy: 'never' } })).builds).toBe(false);
   });
 
-  test('an image already present costs no pull', async () => {
+  test('an image already present costs no pull, and up then pulls nothing itself', async () => {
     env.STUB_PRESENT = `${REDIS},${POSTGRES}`;
     expect(await run('up')).toBe(0);
     const inspected = (await calls()).filter(call => call.args[0] === 'image').map(call => call.args);
@@ -750,6 +777,23 @@ describe('image pulls', { timeout: BOUND_MS }, () => {
     ]);
     expect(await pulls()).toEqual([]);
     expect(await composeVerbs()).toEqual(['config', 'up', 'port', 'port']);
+    expect(await upArgs()).toEqual(['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS), '--pull', 'never']);
+  });
+
+  test('an image whose policy pulls it at every up is pulled under the deadline, even when present', async () => {
+    env.STUB_CONFIG = composeConfig({ redis: { image: REDIS, pull_policy: 'always' } });
+    env.STUB_PRESENT = REDIS;
+    expect(await run('up')).toBe(0);
+    expect((await calls()).filter(call => call.args[0] === 'image')).toEqual([]);
+    expect(await pulls()).toEqual([REDIS]);
+    expect(await upArgs()).toContain('never');
+  });
+
+  test('a project that builds keeps up’s own pulls, so a build policy still rebuilds', async () => {
+    env.STUB_CONFIG = composeConfig({ redis: { image: REDIS }, api: { build: { context: '.' } } });
+    env.STUB_PRESENT = REDIS;
+    expect(await run('up')).toBe(0);
+    expect(await upArgs()).toEqual(['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS)]);
   });
 
   test('a missing image is pulled once, before up, when the pull answers', async () => {
@@ -886,7 +930,7 @@ describe('services', { timeout: BOUND_MS }, () => {
     expect(docker.map(call => call.locked)).toEqual([false, true, false, false]);
     expect(docker.map(call => call.args.slice(3))).toEqual([
       ['config', '--format', 'json'],
-      ['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS)],
+      ['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS), '--pull', 'never'],
       ['port', 'postgres', '5432'],
       ['port', 'redis', '6379'],
     ]);

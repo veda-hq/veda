@@ -409,18 +409,34 @@ async function reportSweep(io: ServicesIo, run: () => Promise<SweepResult>): Pro
   }
 }
 
+/** A `pull_policy` under which `up` pulls an image it already has: `always`, `daily`, `weekly` or `every_<duration>`. */
+const REFRESHING = /^(?:always|daily|weekly|every_.+)$/;
+
+/** What a start pulls before `up`, read from `docker compose config --format json`. */
+export interface PullPlan {
+  /** Each image `up` would pull, once; `always` when its policy pulls it even when present. */
+  readonly images: ReadonlyArray<{ readonly image: string; readonly always: boolean }>;
+  /** A service Compose builds (`build`, or `pull_policy: build`), which `up --pull never` would change. */
+  readonly builds: boolean;
+}
+
 /**
- * The images `up` would pull, from `docker compose config --format json`:
- * each service's `image`, once. Not `config --images`, which names a service
- * Compose builds `<project>-<service>`, an image no registry has. A service
- * with `build`, or a `pull_policy` of `never` or `build`, is left to `up`.
+ * The images `up` would pull: each service's `image`. Not `config --images`,
+ * which names a service Compose builds `<project>-<service>`, an image no
+ * registry has. A service with `build`, or a `pull_policy` of `never` or
+ * `build`, is left to `up`.
  */
-export function pulledImages(config: string): string[] {
+export function pullPlan(config: string): PullPlan {
   const { services = {} } = JSON.parse(config) as { services?: Record<string, { image?: unknown; build?: unknown; pull_policy?: unknown }> };
-  const images = Object.values(services).flatMap(({ image, build, pull_policy: policy }) =>
-    typeof image === 'string' && build === undefined && policy !== 'never' && policy !== 'build' ? [image] : [],
-  );
-  return [...new Set(images)];
+  const always = new Map<string, boolean>();
+  let builds = false;
+  for (const { image, build, pull_policy: policy } of Object.values(services)) {
+    const built = build !== undefined || policy === 'build';
+    builds ||= built;
+    if (typeof image !== 'string' || built || policy === 'never') continue;
+    always.set(image, always.get(image) === true || REFRESHING.test(String(policy)));
+  }
+  return { images: [...always].map(([image, refreshed]) => ({ image, always: refreshed })), builds };
 }
 
 /** How a pull attempt that did not succeed ended, in words. */
@@ -448,19 +464,19 @@ async function pullImage(image: string, root: string, io: ServicesIo): Promise<{
 
 /**
  * Pulls each image the project needs and lacks, side by side, before `up`:
- * `up` pulls a missing image with no deadline, and a registry that never
- * answers then holds the start until its caller kills it, saying only
- * "Pulling". An image already present costs one `docker image inspect`.
+ * `up` pulls with no deadline, and a registry that never answers then holds
+ * the start until its caller kills it, saying only "Pulling". An image
+ * already present costs one `docker image inspect`, unless its policy pulls
+ * it at every `up` anyway. Resolves the plan, for `up`'s pull flag.
  */
-export async function pullMissing(root: string, compose: Compose, io: ServicesIo): Promise<void> {
+export async function pullMissing(root: string, compose: Compose, io: ServicesIo): Promise<PullPlan> {
   const { deadlineMs = PULL_SECONDS * 1000, run = runChild } = io.pull ?? {};
-  const images = pulledImages(await compose(['config', '--format', 'json']));
+  const plan = pullPlan(await compose(['config', '--format', 'json']));
   const present = async (image: string): Promise<boolean> =>
     (await run('docker', ['image', 'inspect', '--format', '{{.Id}}', image], { cwd: root, env: { ...io.env }, timeoutMs: deadlineMs })).kind === 'ok';
-  const failed = (await Promise.all(images.map(async image => ((await present(image)) ? undefined : pullImage(image, root, io))))).flatMap(pulled =>
-    pulled === undefined ? [] : [pulled],
-  );
-  if (failed.length === 0) return;
+  const pulled = await Promise.all(plan.images.map(async ({ image, always }) => (!always && (await present(image)) ? undefined : pullImage(image, root, io))));
+  const failed = pulled.flatMap(result => (result === undefined ? [] : [result]));
+  if (failed.length === 0) return plan;
   const said = failed.map(({ image, endings }) => `${image}: ${endings.join(', ')}`).join('; ');
   const commands = failed.map(({ image }) => `\`docker pull ${image}\``).join(', ');
   throw new Error(`Could not pull ${said}. Run ${commands} yourself, then start again: an image already present is not pulled.`);
@@ -473,8 +489,12 @@ export async function startServices(root: string, project: Project, config: Serv
   // An archived worktree's services outlive its directory.
   await reportSweep(io, io.sweep ?? (() => reapOrphanedServices(dockerCli(io.env), reapSettings(project))));
   // Outside the lock, so a start waiting on it still waits one `up --wait`, not the pulls too.
-  await pullMissing(root, compose, io);
-  await withLock(join(directory, 'lock'), () => compose(['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS)]), io.lock);
+  const plan = await pullMissing(root, compose, io);
+  // Every image is here now, so `up` pulls nothing again without a deadline.
+  // A project that builds keeps Compose's own pulls: `--pull never` would
+  // also stop a `pull_policy: build` service from rebuilding.
+  const pull = plan.builds ? [] : ['--pull', 'never'];
+  await withLock(join(directory, 'lock'), () => compose(['up', '-d', '--wait', '--wait-timeout', String(STARTUP_SECONDS), ...pull]), io.lock);
   const published: Record<string, number> = {};
   for (const [name, { service, port }] of Object.entries(file.published)) {
     const output = await compose(['port', service, String(port)]);

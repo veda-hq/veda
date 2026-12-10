@@ -197,8 +197,8 @@ importers:
         specifier: 0.7.10
         version: 0.7.10(eslint@9.39.1(jiti@2.6.1)(supports-color@7.2.0))(typescript@5.9.3)
       '@veda-hq/sarathi':
-        specifier: 0.9.7
-        version: 0.9.7
+        specifier: 0.9.8
+        version: 0.9.8
       eslint:
         specifier: 9.39.1
         version: 9.39.1(jiti@2.6.1)(supports-color@7.2.0)
@@ -1080,8 +1080,8 @@ packages:
       typescript:
         optional: true
 
-  '@veda-hq/sarathi@0.9.7':
-    resolution: {integrity: sha512-zWaIDJ0Dilvcy5Fpt300M/IXU0C3RkwknkNT4TobdQICNnXf9kTJg0rkDcF2NXEc1ccLu2Buez3ok9wj/OrTHg==}
+  '@veda-hq/sarathi@0.9.8':
+    resolution: {integrity: sha512-5I96UiBIkazQJCoQklnrDAIEKPmfCSutCjJRR3Jdp27TOOYUyWmSRQvU2wKQ9H00Gzb1GjPdzHxOAt+P1fXC0A==}
     engines: {node: '>=24.15'}
     hasBin: true
 
@@ -2842,7 +2842,7 @@ snapshots:
       eslint: 9.39.1(jiti@2.6.1)(supports-color@7.2.0)
       typescript: 5.9.3
 
-  '@veda-hq/sarathi@0.9.7':
+  '@veda-hq/sarathi@0.9.8':
     dependencies:
       '@veda-hq/kavach': 0.9.7
 

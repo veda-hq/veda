@@ -179,6 +179,8 @@ class ShortScratchpadName(unittest.TestCase):
             ("c7be7de1-1956-47fe-8325-a6d485d76119", "578911829043"),
             # Computed with the app's own expression: needs four zeros of padding.
             ("00000000-0000-4000-8000-000000000097", "000051937361"),
+            # The slice's padding pair.
+            ("00000040-0000-0000-0000-000000000000", "002751792086"),
         ):
             with self.subTest(session=session):
                 self.assertEqual(wg.short_scratchpad_name(session), name)
@@ -241,6 +243,14 @@ class ShortScratchpad(Folder):
         ):
             with self.subTest(target=target):
                 self.assertIsNone(self.of(target))
+
+    def test_the_unpadded_name_opens_nothing(self) -> None:
+        padded = "00000040-0000-0000-0000-000000000000"
+        self.assertEqual(wg.short_scratchpad_name(padded), "002751792086")
+        own = self.make(self.root, "s", "002751792086")
+        bare = self.make(self.root, "s", "2751792086")
+        self.assertEqual(self.of(own / "f", session=padded), own)
+        self.assertIsNone(self.of(bare / "f", session=padded))
 
     def test_a_root_someone_else_owns(self) -> None:
         for uid in (os.getuid() + 1, os.getuid() - 1):

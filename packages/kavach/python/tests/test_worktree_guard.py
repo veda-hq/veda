@@ -2739,6 +2739,14 @@ class SessionFoldersTest(GuardFixture):
         self.assert_allowed(self.adapter({"file_path": str(theirs / "a.txt")}, session=OTHER_SESSION))
         # The long layout still opens beside it.
         self.assert_allowed(self.adapter({"file_path": str(self.scratchpad / "a.txt")}))
+        # No session id, up and out through `..`, or from the main checkout:
+        # the short pad opens nothing.
+        self.assert_refused(self.adapter({"file_path": str(mine / "a.txt")}, session=None))
+        self.assert_refused(
+            self.adapter({"file_path": str(mine / ".." / ".." / theirs.parent.name / "scratchpad" / "a")})
+        )
+        self.assert_refused(self.adapter({"file_path": str(mine / ".." / "a.txt")}))
+        self.assert_refused(self.adapter({"file_path": str(mine / "a.txt")}, cwd=self.main))
 
     def test_an_installed_tool_s_work_folder_in_the_short_scratchpad(self) -> None:
         # veda#960: the shape of the consumer's call kavach refused on

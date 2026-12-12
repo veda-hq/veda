@@ -156,6 +156,152 @@ class Scratchpad(Folder):
         (linked / f"claude-{os.getuid()}").symlink_to(real)
         self.assertIsNone(self.of(linked / f"claude-{os.getuid()}" / "proj" / SID / "scratchpad" / "f", base=linked))
 
+    def test_a_session_folder_either_side_of_this_one_s(self) -> None:
+        # Session ids sorting before and after this one's: only equality opens.
+        for session in (LOWER, HIGHER):
+            pad = self.make(self.root, "proj", session)
+            with self.subTest(session=session):
+                self.assertIsNone(self.of(pad / "f"))
+                self.assertEqual(self.of(pad / "f", session=session), pad)
+
+
+HIGHER = "cccccccc-0000-0000-0000-000000000000"
+
+
+class ShortScratchpadName(unittest.TestCase):
+    """The desktop app's ``s/<N>`` name, ported from its bundle (veda#960)."""
+
+    def test_the_known_pairs(self) -> None:
+        for session, name in (
+            # Measured on 2026-12-12.
+            ("b09106bd-3a04-4945-8efb-dfc235369d18", "437909717564"),
+            # The session whose write veda#960 reports refused.
+            ("c7be7de1-1956-47fe-8325-a6d485d76119", "578911829043"),
+            # Computed with the app's own expression: needs four zeros of padding.
+            ("00000000-0000-4000-8000-000000000097", "000051937361"),
+        ):
+            with self.subTest(session=session):
+                self.assertEqual(wg.short_scratchpad_name(session), name)
+
+    def test_the_id_is_hashed_lower_cased(self) -> None:
+        self.assertEqual(wg.short_scratchpad_name("C7BE7DE1-1956-47FE-8325-A6D485D76119"), "578911829043")
+
+
+class ShortScratchpad(Folder):
+    """``<root>/s/<N>/scratchpad``, the desktop app's layout: the same checks
+    as the long one, with ``N`` derived from the payload's session id only."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = self.work / f"claude-{os.getuid()}"
+        self.n = wg.short_scratchpad_name(SID)
+        self.pad = self.make(self.root, "s", self.n)
+
+    def make(self, root: Path, first: str, second: str, name: str = "scratchpad") -> Path:
+        folder = root / first / second / name
+        folder.mkdir(parents=True)
+        return folder
+
+    def of(self, target: Path, session: Any = SID, base: Any = None) -> Path | None:
+        folders = wg.SessionFolders(session, {"CLAUDE_CODE_TMPDIR": str(base or self.work)})
+        return folders.scratchpad_of(target)
+
+    def test_this_session_s_short_scratchpad_and_what_is_in_it(self) -> None:
+        self.assertEqual(self.of(self.pad / "f"), self.pad)
+        self.assertEqual(self.of(self.pad), self.pad)
+        self.assertEqual(self.of(self.pad / "deep" / "er" / "f"), self.pad)
+
+    def test_the_long_layout_still_opens_beside_it(self) -> None:
+        long = self.make(self.root, "proj", SID)
+        self.assertEqual(self.of(long / "f"), long)
+        self.assertEqual(self.of(self.pad / "f"), self.pad)
+
+    def test_another_session_s_short_scratchpad(self) -> None:
+        other = self.make(self.root, "s", wg.short_scratchpad_name(LOWER))
+        self.assertIsNone(self.of(other / "f"))
+        self.assertEqual(self.of(other / "f", session=LOWER), other)
+        # This session's own, for that one: no.
+        self.assertIsNone(self.of(self.pad / "f", session=LOWER))
+
+    def test_n_only_under_s_and_only_as_scratchpad(self) -> None:
+        for first in ("proj", "x", "a", "t"):
+            self.make(self.root, first, self.n)
+        self.make(self.root, "s", self.n, "other")
+        self.make(self.root, "s", self.n[:-1] + "x")
+        for target in (
+            self.root / "s",
+            self.root / "s" / self.n,
+            self.root / "s" / self.n / "f",
+            self.root / "s" / self.n / "other" / "f",
+            self.root / "s" / (self.n[:-1] + "x") / "scratchpad" / "f",
+            self.root / "proj" / self.n / "scratchpad" / "f",
+            self.root / "x" / self.n / "scratchpad" / "f",
+            self.root / "a" / self.n / "scratchpad" / "f",
+            self.root / "t" / self.n / "scratchpad" / "f",
+        ):
+            with self.subTest(target=target):
+                self.assertIsNone(self.of(target))
+
+    def test_a_root_someone_else_owns(self) -> None:
+        for uid in (os.getuid() + 1, os.getuid() - 1):
+            with self.subTest(uid=uid), mock.patch.object(wg.os, "getuid", lambda: uid):
+                pad = self.make(self.work / f"claude-{uid}", "s", self.n)
+                self.assertIsNone(self.of(pad / "f"))
+
+    def test_a_scratchpad_that_is_a_file_or_missing(self) -> None:
+        self.pad.rmdir()
+        self.assertIsNone(self.of(self.pad / "f"))
+        self.pad.write_text("", encoding="utf-8")
+        self.assertIsNone(self.of(self.pad))
+        self.assertIsNone(self.of(self.pad / "f"))
+
+    def test_a_symlink_at_s(self) -> None:
+        shutil.rmtree(self.root / "s")
+        for elsewhere in (self.root / "real-s", self.work / "outside-s"):
+            with self.subTest(elsewhere=elsewhere):
+                self.make(elsewhere, self.n, "")
+                link = self.root / "s"
+                link.symlink_to(elsewhere, target_is_directory=True)
+                self.assertTrue((link / self.n / "scratchpad").is_dir())
+                self.assertIsNone(self.of(link / self.n / "scratchpad" / "f"))
+                link.unlink()
+
+    def test_a_symlink_at_s_n_or_at_the_scratchpad(self) -> None:
+        shutil.rmtree(self.root / "s" / self.n)
+        real = self.root / "s" / "real"
+        (real / "scratchpad").mkdir(parents=True)
+        (self.root / "s" / self.n).symlink_to(real, target_is_directory=True)
+        self.assertIsNone(self.of(self.root / "s" / self.n / "scratchpad" / "f"))
+        (self.root / "s" / self.n).unlink()
+        (self.root / "s" / self.n).mkdir()
+        (self.root / "s" / self.n / "scratchpad").symlink_to(real / "scratchpad", target_is_directory=True)
+        self.assertIsNone(self.of(self.root / "s" / self.n / "scratchpad" / "f"))
+
+    def test_a_symlinked_temp_root(self) -> None:
+        linked = self.work / "linked"
+        linked.mkdir()
+        real = self.work / "real"
+        self.make(real, "s", self.n)
+        (linked / f"claude-{os.getuid()}").symlink_to(real)
+        self.assertIsNone(self.of(linked / f"claude-{os.getuid()}" / "s" / self.n / "scratchpad" / "f", base=linked))
+
+
+class ScratchpadHint(Folder):
+    def test_it_names_both_layouts(self) -> None:
+        temp = self.work / "claude-1"
+        for session, short, own in (
+            (SID, wg.short_scratchpad_name(SID), SID),
+            (None, "<N>", "<session id>"),
+        ):
+            folders = wg.SessionFolders(session, {})
+            with self.subTest(session=session), mock.patch.object(wg, "claude_temp_root", lambda _: temp):
+                self.assertEqual(
+                    wg.session_folder_hint(temp / "x" / "f", folders),
+                    f"; in Claude Code's temp folder only this session's own scratchpad, "
+                    f"{temp}/s/{short}/scratchpad or {temp}/<project>/{own}/scratchpad, is writable, "
+                    "and only while it and the folders above it are real directories, not symlinks",
+                )
+
 
 class Notes(Folder):
     def setUp(self) -> None:

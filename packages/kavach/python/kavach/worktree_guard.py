@@ -19,7 +19,8 @@ writes confined to it.
 
 Two more folders outside every checkout belong to one session, and from its
 owned checkout it may write them (``SessionFolders``): its scratchpad in
-Claude Code's temp folder, named by the payload's ``session_id``, and the
+Claude Code's temp folder, named by the payload's ``session_id`` (in either
+the long layout or the desktop app's short ``s/<N>`` one), and the
 side-session notes folders the desktop app granted it.
 
 A managed worktree passes the gate, but not silently when it is another live
@@ -32,6 +33,7 @@ refuse.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -295,6 +297,26 @@ def claude_temp_root(environ: Mapping[str, str]) -> Path | None:
     return Path(base).resolve() / f"claude-{os.getuid()}"
 
 
+def short_scratchpad_name(session_id: str) -> str:
+    """The desktop app's name for a session's short scratchpad folder,
+    ``<claude temp root>/s/<this>/scratchpad``.
+
+    The first 8 bytes of SHA-256 over the lower-cased session id, read as an
+    unsigned big-endian integer, modulo 10**12, zero-padded to 12 digits.
+    Ported from the desktop app's bundle (app 18.57950.2, Claude Code
+    2.1.341, ``Contents/Resources/app.asar``), read 2026-12-12: its
+    ``scratchpadCandidateRoots`` joins ``tempRoot``, ``"s"`` and
+    ``Dv(cliSessionId)``, where ``Dv`` is
+    ``String(createHash("sha256").update(e.toLowerCase()).digest()
+    .readBigUInt64BE() % 10n**12n).padStart(12, "0")``. The app sets
+    ``CLAUDE_CODE_HOST_SHORT_SCRATCHPAD=1`` for such a session, and its
+    ``cliSessionId`` is the hook payload's ``session_id``.
+    """
+
+    digest = hashlib.sha256(session_id.lower().encode()).digest()
+    return str(int.from_bytes(digest[:8], "big") % 10**12).zfill(12)
+
+
 def real_directory(path: Path) -> bool:
     """A directory that is not a symlink."""
 
@@ -308,8 +330,10 @@ def notes_root() -> Path:
 class SessionFolders:
     """The two folders outside every checkout that a session owns.
 
-    - Its scratchpad, ``<claude temp root>/<project>/<session id>/scratchpad``:
-      the payload's ``session_id`` names it.
+    - Its scratchpad, ``<claude temp root>/<project>/<session id>/scratchpad``,
+      or, as the desktop app makes it, ``<claude temp root>/s/<N>/scratchpad``
+      with ``N`` derived from the session id (``short_scratchpad_name``):
+      either way the payload's ``session_id`` names it (veda#960).
     - The side-session notes folders the desktop app granted it,
       ``side-session-notes/local_<uuid>/``. A side session's folder is named
       after the session that started it, so ``session_id`` cannot name it.
@@ -345,9 +369,11 @@ class SessionFolders:
         if not boundary.is_inside(resolved, root):
             return None
         parts = resolved.relative_to(root).parts
-        if len(parts) < 3 or not PROJECT_SLUG.fullmatch(parts[0]):
+        if len(parts) < 3 or parts[2] != "scratchpad":
             return None
-        if parts[1] != self.session_id or parts[2] != "scratchpad":
+        long = bool(PROJECT_SLUG.fullmatch(parts[0])) and parts[1] == self.session_id
+        short = parts[:2] == ("s", short_scratchpad_name(str(self.session_id)))
+        if not (long or short):
             return None
         try:
             # A symlink at the root fails real_directory below.
@@ -355,10 +381,11 @@ class SessionFolders:
                 return None
         except OSError:
             return None
-        project = root / parts[0]
-        session = project / parts[1]
-        scratchpad = session / parts[2]
-        if not all(real_directory(path) for path in (root, project, session, scratchpad)):
+        # <project>/<session id>, or s/<N>.
+        first = root / parts[0]
+        second = first / parts[1]
+        scratchpad = second / parts[2]
+        if not all(real_directory(path) for path in (root, first, second, scratchpad)):
             return None
         if lands_in_a_checkout(scratchpad):
             return None
@@ -601,10 +628,13 @@ def session_folder_hint(target: Path, folders: SessionFolders | None) -> str:
     temp = claude_temp_root(folders.environ)
     if temp is not None and boundary.is_inside(resolved, temp):
         own = folders.session_id or "<session id>"
+        short = "<N>"
+        if folders.session_id:
+            short = short_scratchpad_name(folders.session_id)
         return (
             f"; in Claude Code's temp folder only this session's own scratchpad, "
-            f"{temp}/<project>/{own}/scratchpad, is writable, and only while it and the "
-            "folders above it are real directories, not symlinks"
+            f"{temp}/s/{short}/scratchpad or {temp}/<project>/{own}/scratchpad, is writable, "
+            "and only while it and the folders above it are real directories, not symlinks"
         )
     if boundary.is_inside(resolved, notes_root()):
         granted = ", ".join(str(folder) for folder in folders.notes()) or "none found"

@@ -2722,10 +2722,83 @@ class SessionFoldersTest(GuardFixture):
         )
         self.assert_refused(mixed)
 
+    # Each session's short-scratchpad name, as the desktop app's own
+    # expression gives it, run in Node on 2026-12-12; fixed here so the
+    # fixture does not lean on the function under test.
+    SHORT_NAMES = {SESSION: "348403568522", OTHER_SESSION: "957575893218"}
+
+    def short(self, session: str) -> Path:
+        """``session``'s short scratchpad, made as the desktop app makes it."""
+
+        folder = self.temp_root / "s" / self.SHORT_NAMES[session] / "scratchpad"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def test_the_desktop_app_s_short_scratchpad_is_this_session_s(self) -> None:
+        mine, theirs = self.short(SESSION), self.short(OTHER_SESSION)
+        for tool in ("Write", "Edit"):
+            with self.subTest(tool=tool):
+                self.assert_allowed(self.adapter({"file_path": str(mine / "a.txt")}, tool))
+                self.assert_refused(self.adapter({"file_path": str(theirs / "a.txt")}, tool))
+        self.assert_allowed(self.adapter({"command": f"mkdir -p {shlex.quote(str(mine / 'b'))}"}, "Bash"))
+        self.assert_allowed(self.adapter({"file_path": str(theirs / "a.txt")}, session=OTHER_SESSION))
+        # The long layout still opens beside it.
+        self.assert_allowed(self.adapter({"file_path": str(self.scratchpad / "a.txt")}))
+        # No session id, up and out through `..`, or from the main checkout:
+        # the short pad opens nothing.
+        self.assert_refused(self.adapter({"file_path": str(mine / "a.txt")}, session=None))
+        self.assert_refused(
+            self.adapter({"file_path": str(mine / ".." / ".." / theirs.parent.name / "scratchpad" / "a")})
+        )
+        self.assert_refused(self.adapter({"file_path": str(mine / ".." / "a.txt")}))
+        self.assert_refused(self.adapter({"file_path": str(mine / "a.txt")}, cwd=self.main))
+
+    def test_an_installed_tool_s_work_folder_in_the_short_scratchpad(self) -> None:
+        # veda#960: the shape of the consumer's call kavach refused on
+        # 2026-12-12, a package bin given a --work folder in the scratchpad.
+        def readout(folder: Path) -> dict[str, str]:
+            return {
+                "command": "pnpm exec rules-tool cubic-readout --since 2026-12-11 --until 2026-12-11 "
+                f"--work {shlex.quote(str(folder / 'cubic-readout-day1'))}"
+            }
+
+        # The consumer has the bin installed, as a dependency of its package.
+        (self.claude / "package.json").write_text('{"name": "consumer"}\n', encoding="utf-8")
+        bins = self.claude / "node_modules" / ".bin"
+        bins.mkdir(parents=True)
+        (bins / "rules-tool").write_text("#!/bin/sh\n", encoding="utf-8")
+        (bins / "rules-tool").chmod(0o755)
+        mine, theirs = self.short(SESSION), self.short(OTHER_SESSION)
+        self.assert_allowed(self.adapter(readout(mine), "Bash"))
+        self.assert_refused(self.adapter(readout(theirs), "Bash"))
+        self.assert_refused(self.adapter(readout(self.temp_root / "s" / "000000000000" / "scratchpad"), "Bash"))
+
+    def test_a_short_scratchpad_through_a_symlink_or_in_a_checkout_opens_nothing(self) -> None:
+        n = self.SHORT_NAMES[SESSION]
+        elsewhere = Path(self.temporary.name).resolve() / "elsewhere"
+        (elsewhere / n / "scratchpad").mkdir(parents=True)
+        (self.temp_root / "s").symlink_to(elsewhere, target_is_directory=True)
+        self.assert_refused(self.adapter({"file_path": str(self.temp_root / "s" / n / "scratchpad" / "x")}))
+        (self.temp_root / "s").unlink()
+        (self.temp_root / "s").mkdir()
+        (self.temp_root / "s" / n).symlink_to(elsewhere / n, target_is_directory=True)
+        self.assert_refused(self.adapter({"file_path": str(self.temp_root / "s" / n / "scratchpad" / "x")}))
+        # A temp base inside the main checkout.
+        inside = self.main / "tmp"
+        (inside / f"claude-{os.getuid()}" / "s" / n / "scratchpad").mkdir(parents=True)
+        self.assert_refused(
+            self.adapter(
+                {"file_path": str(inside / f"claude-{os.getuid()}" / "s" / n / "scratchpad" / "x")},
+                CLAUDE_CODE_TMPDIR=str(inside),
+            )
+        )
+
     def test_a_near_miss_says_which_folders_are_this_sessions(self) -> None:
         scratch = self.adapter({"file_path": str(self.others / "a.txt")})
         self.assert_refused(scratch)
         self.assertIn(f"/{SESSION}/scratchpad, is writable", scratch.stderr)
+        n = self.SHORT_NAMES[SESSION]
+        self.assertIn(f"{self.temp_root}/s/{n}/scratchpad or ", scratch.stderr)
         note = self.adapter({"file_path": str(self.notes / STRANGER / "a.md")})
         self.assert_refused(note)
         self.assertIn("granted this session are writable", note.stderr)

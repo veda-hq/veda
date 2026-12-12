@@ -126,9 +126,16 @@ Besides its worktree, a session may write three places outside every
 checkout. The first is its agent memory, from any checkout. The other two
 are its own folders, from its owned worktree only:
 
-- **Its scratchpad**, `<base>/claude-<uid>/<project>/<session_id>/scratchpad`.
+- **Its scratchpad**, `<base>/claude-<uid>/<project>/<session_id>/scratchpad`,
+  or the desktop app's short form, `<base>/claude-<uid>/s/<N>/scratchpad`.
   The base is `CLAUDE_CODE_TMPDIR`, or `/tmp`, as Claude Code 2.1.325 builds
-  it, and `session_id` comes from the `PreToolUse` payload.
+  it, and `session_id` comes from the `PreToolUse` payload. `N` is derived
+  from `session_id` alone, as the desktop app derives it (app 18.57950.2,
+  Claude Code 2.1.341, read from its bundle on 2026-12-12): the first 8 bytes
+  of SHA-256 over the lower-cased id, as an unsigned big-endian integer,
+  modulo 10^12, zero-padded to 12 digits. Either form gets the same checks.
+  Should the app change how it names the folder, its scratchpad is refused
+  again until kavach follows.
 - **The side-session notes folders the desktop app granted it**,
   `~/Library/Application Support/Claude/side-session-notes/local_<uuid>/`. A
   side session's folder is named after the session that started it, so the

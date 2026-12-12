@@ -20,9 +20,16 @@ name: checks
 #       uses: veda-hq/veda/.github/workflows/checks.yml@<commit>
 #       with:
 #         require: dvara,actionlint
+#         # Self-hosted only in a private repository (README, "Shared checks").
+#         runner: ${{ vars.CI_RUNNER_LABEL || 'ubuntu-latest' }}
 #
 # The job's result is the verdict: a caller's aggregate gate needs it like
-# any other job.
+# any other job. Its name stays `Checks` whatever runner it gets, so a
+# caller's required check reads `<caller job> / Checks`.
+#
+# `runner` names the runner label the job runs on; without one, or with an
+# empty one, it runs on `ubuntu-latest`. The README's "Shared checks" says
+# what that runner needs, and when a self-hosted one is safe.
 on:
   workflow_call:
     inputs:
@@ -33,6 +40,11 @@ on:
           runs each check only where its inputs are.
         type: string
         default: ''
+      runner:
+        description: >-
+          The runner label the job runs on. Empty runs on ubuntu-latest.
+        type: string
+        default: ubuntu-latest
 
 permissions:
   contents: read
@@ -40,7 +52,7 @@ permissions:
 jobs:
   checks:
     name: Checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

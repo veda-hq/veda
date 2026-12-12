@@ -77,9 +77,34 @@ jobs:
     uses: veda-hq/veda/.github/workflows/checks.yml@<commit>
     with:
       require: dvara,actionlint
+      # Self-hosted only in a private repository: see "Choosing the runner".
+      runner: ${{ vars.CI_RUNNER_LABEL || 'ubuntu-latest' }}
 ```
 
 This repository calls it too, from source.
+
+**Choosing the runner.** The job, named `Checks` on any runner, runs on the
+label `runner` gives (`runs-on: ${{ inputs.runner || 'ubuntu-latest' }}`), so
+a caller that passes none, or an empty one, runs on `ubuntu-latest`. GitHub
+bills each job on its own runners a whole minute however short, so a private
+repository whose own CI runs elsewhere names that runner's label, here from
+the repository variable `CI_RUNNER_LABEL`. The runner needs what the job uses
+on `ubuntu-latest`: a GitHub Actions runner on x86_64 or aarch64 Linux that
+runs `actions/checkout` and `actions/setup-node`; bash 4 or later; `git`,
+`jq`, `curl`, `tar`, `grep` and GNU coreutils (`sha256sum`, `tr`, `uname`);
+network access to GitHub and the npm registry; and Node 24 with its npm, which
+`actions/setup-node` may take from the runner image's own cache, so its patch
+can differ from `ubuntu-latest`'s. A label no runner serves leaves the check
+queued, not failed, until GitHub cancels the job: after 24 hours in the
+queue, for a self-hosted runner's label
+(https://docs.github.com/en/actions/reference/limits, read 12 December 2026).
+On that runner the job installs and runs the
+`@veda-hq/dvara` release the caller's `package.json` pins (with
+`--ignore-scripts`, so no install script runs), with the caller's
+`.dvara.json`, and lints the caller's workflows. A pull request can change
+that pin and that file, so it chooses what runs there: name a self-hosted
+runner only where a fork's pull request cannot reach it, never in a public
+repository.
 
 ## Rules this repository keeps
 

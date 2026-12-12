@@ -277,6 +277,13 @@ class ShortScratchpad(Folder):
                 link.unlink()
 
     def test_a_symlink_at_s_n_or_at_the_scratchpad(self) -> None:
+        """A symlink in the layout opens nothing. Targets are compared
+        resolved, so a link at ``s``, ``s/<N>`` or ``scratchpad`` makes the
+        target name its destination, which is no ``s/<N>/scratchpad`` (a
+        link to the real pad is no link in the layout). So these refusals
+        come from the layout check; ``real_directory`` on those folders
+        holds the file-or-missing case, and the root's link
+        (``test_a_symlinked_temp_root``)."""
         shutil.rmtree(self.root / "s" / self.n)
         real = self.root / "s" / "real"
         (real / "scratchpad").mkdir(parents=True)

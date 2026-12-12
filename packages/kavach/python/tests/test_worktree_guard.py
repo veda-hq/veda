@@ -21,7 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
-from kavach import refusal_log, worktree_guard
+from kavach import refusal_log
 
 from .outside import outside
 from .test_boundary import (
@@ -2722,10 +2722,15 @@ class SessionFoldersTest(GuardFixture):
         )
         self.assert_refused(mixed)
 
+    # Each session's short-scratchpad name, as the desktop app's own
+    # expression gives it, run in Node on 2026-12-12; fixed here so the
+    # fixture does not lean on the function under test.
+    SHORT_NAMES = {SESSION: "348403568522", OTHER_SESSION: "957575893218"}
+
     def short(self, session: str) -> Path:
         """``session``'s short scratchpad, made as the desktop app makes it."""
 
-        folder = self.temp_root / "s" / worktree_guard.short_scratchpad_name(session) / "scratchpad"
+        folder = self.temp_root / "s" / self.SHORT_NAMES[session] / "scratchpad"
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
@@ -2769,7 +2774,7 @@ class SessionFoldersTest(GuardFixture):
         self.assert_refused(self.adapter(readout(self.temp_root / "s" / "000000000000" / "scratchpad"), "Bash"))
 
     def test_a_short_scratchpad_through_a_symlink_or_in_a_checkout_opens_nothing(self) -> None:
-        n = worktree_guard.short_scratchpad_name(SESSION)
+        n = self.SHORT_NAMES[SESSION]
         elsewhere = Path(self.temporary.name).resolve() / "elsewhere"
         (elsewhere / n / "scratchpad").mkdir(parents=True)
         (self.temp_root / "s").symlink_to(elsewhere, target_is_directory=True)
@@ -2792,7 +2797,7 @@ class SessionFoldersTest(GuardFixture):
         scratch = self.adapter({"file_path": str(self.others / "a.txt")})
         self.assert_refused(scratch)
         self.assertIn(f"/{SESSION}/scratchpad, is writable", scratch.stderr)
-        n = worktree_guard.short_scratchpad_name(SESSION)
+        n = self.SHORT_NAMES[SESSION]
         self.assertIn(f"{self.temp_root}/s/{n}/scratchpad or ", scratch.stderr)
         note = self.adapter({"file_path": str(self.notes / STRANGER / "a.md")})
         self.assert_refused(note)

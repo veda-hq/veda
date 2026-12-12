@@ -154,8 +154,8 @@ Node 24, bash, and `git`, since `scripts/version-rule.mjs` lists the `v*` tags
 with `git tag --list` after a checkout with full history. The major-release
 job also reaches GitHub's API with Node's `fetch` and the job's token, to read
 the deployment approval back. A caller pins a commit that has the input, with
-`veda-ref` at the same commit; this repository's own calls stay pinned to its
-last release, on `ubuntu-latest`.
+`veda-ref` at the same commit; this repository's own calls stay pinned to a
+released commit, on `ubuntu-latest`.
 
 ### Steps
 

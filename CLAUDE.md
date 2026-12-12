@@ -20,8 +20,15 @@ lists, kavach's guards among them.
 
 - **Worktree boundary.** kavach refuses a write outside this session's own
   worktree. That includes the main checkout, other worktrees, other
-  repositories and the system temp folders (`/tmp`, `$TMPDIR`, the
-  scratchpad). Keep scratch files in `.tmp/`, which git ignores. A command
+  repositories and the system temp folders (`/tmp`, `$TMPDIR`). The one
+  exception there is this session's own scratchpad in Claude Code's temp
+  folder (`s/<N>/scratchpad` or `<project>/<session id>/scratchpad`), and
+  only while it and the folders above it are real directories, not
+  symlinks; a scratchpad not named for this session is refused (two
+  session ids whose short names collide share one, as the app makes them
+  do). Keep scratch files in
+  `.tmp/`, which git ignores, since a reboot or cleanup can clear the
+  scratchpad. A command
   whose writes kavach cannot read off its command line is refused as
   "mutation targets could not be resolved": a script run as `node <file>`,
   a CLI it does not know, a heredoc. Package runners such as `pnpm` are

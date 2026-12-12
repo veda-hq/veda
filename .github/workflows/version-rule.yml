@@ -12,15 +12,22 @@ name: version-rule
 #
 #   jobs:
 #     version-rule:
-#       uses: veda-hq/veda/.github/workflows/version-rule.yml@v0.5.1
+#       uses: veda-hq/veda/.github/workflows/version-rule.yml@<commit>
 #       with:
-#         veda-ref: v0.5.1
+#         veda-ref: <commit>
 #         tag: ${{ github.ref_name }}
+#         # Self-hosted only in a private repository (README, "Shared checks").
+#         runner: ${{ vars.CI_RUNNER_LABEL || 'ubuntu-latest' }}
 #       permissions:
 #         contents: read
 #         actions: read
 #     release:
 #       needs: version-rule
+#
+# `runner` names the runner label both jobs run on; without one, or with an
+# empty one, they run on `ubuntu-latest`. Pin a commit that has the input,
+# with `veda-ref` at the same commit. The README's "The version rule" says
+# what that runner needs.
 on:
   workflow_call:
     inputs:
@@ -38,6 +45,11 @@ on:
         description: Space-separated package.json paths. Empty means packages/*/package.json, else package.json.
         type: string
         default: ''
+      runner:
+        description: >-
+          The runner label both jobs run on. Empty runs on ubuntu-latest.
+        type: string
+        default: ubuntu-latest
     outputs:
       bump:
         description: none, first, patch, minor or major.
@@ -50,7 +62,7 @@ permissions:
 jobs:
   rule:
     name: Version rule
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       bump: ${{ steps.rule.outputs.bump }}
@@ -93,7 +105,7 @@ jobs:
     name: Major release, Alok's approval
     needs: rule
     if: needs.rule.outputs.bump == 'major'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 5
     environment: major-release
     steps:

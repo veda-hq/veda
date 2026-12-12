@@ -146,6 +146,17 @@ nor the next legal one, and the release workflow refuses a tag that is not the
 next legal one. Other veda-hq repositories call the same workflow at a
 release; its header shows how.
 
+It takes `runner` as `checks.yml` does (see "Choosing the runner" in "Shared
+checks"): both its jobs, `Version rule` and `Major release, Alok's approval`,
+run on that label, and on `ubuntu-latest` when it is missing or empty. What
+they need of that runner: `actions/checkout` and `actions/setup-node` with
+Node 24, bash, and `git`, since `scripts/version-rule.mjs` lists the `v*` tags
+with `git tag --list` after a checkout with full history. The major-release
+job also reaches GitHub's API with Node's `fetch` and the job's token, to read
+the deployment approval back. A caller pins a commit that has the input, with
+`veda-ref` at the same commit; this repository's own calls stay pinned to its
+last release, on `ubuntu-latest`.
+
 ### Steps
 
 1. Set the version of each package being released to the next legal version,

@@ -20,6 +20,7 @@ name: checks
 #       uses: veda-hq/veda/.github/workflows/checks.yml@<commit>
 #       with:
 #         require: dvara,actionlint
+#         # Self-hosted only in a private repository (README, "Shared checks").
 #         runner: ${{ vars.CI_RUNNER_LABEL || 'ubuntu-latest' }}
 #
 # The job's result is the verdict: a caller's aggregate gate needs it like

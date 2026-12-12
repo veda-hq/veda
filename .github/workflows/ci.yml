@@ -90,6 +90,8 @@ jobs:
     uses: ./.github/workflows/checks.yml
     with:
       require: dvara,actionlint
+      # Named, not left to the default, so CI goes through the input.
+      runner: ubuntu-latest
     permissions:
       contents: read
 

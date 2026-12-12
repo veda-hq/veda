@@ -314,9 +314,10 @@ def short_scratchpad_name(session_id: str) -> str:
     """
 
     digest = hashlib.sha256(session_id.lower().encode()).digest()
-    # The last 12 decimal digits are the value modulo 10**12. Written so,
-    # the mutation gate's `%` to `**` and `<<` mutants cannot run away.
-    return str(int.from_bytes(digest[:8], "big"))[-12:].zfill(12)
+    # Zero-padded to at least 12 digits, its last 12 are the value modulo
+    # 10**12, padded. Written so, the mutation gate's `%` to `**` and `<<`
+    # mutants cannot run away, and no zfill pads only values below 10**11.
+    return f"{int.from_bytes(digest[:8], 'big'):012d}"[-12:]
 
 
 def real_directory(path: Path) -> bool:

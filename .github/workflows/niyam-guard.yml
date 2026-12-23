@@ -26,6 +26,6 @@ jobs:
       contents: read
       pull-requests: read
       issues: read
-    uses: veda-hq/niyam/.github/workflows/shared-guard.yml@v0.8.12
+    uses: veda-hq/niyam/.github/workflows/shared-guard.yml@v0.8.13
     with:
       runner: ${{ vars.NIYAM_RUNNER || 'ubuntu-latest' }}

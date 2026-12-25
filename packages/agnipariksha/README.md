@@ -11,9 +11,8 @@ npx @veda-hq/agnipariksha@0.8.13 [--base <ref>] [--files a,b] [--lane <name>]...
 
 Exit 0 when every judged mutant is caught, 1 on a blocking mutant, and 2 when
 it refuses or cannot judge: a bad argument, a missing or bad
-`agnipariksha.json`, a merge not yet committed, another run holding the
-machine lock, a Stryker run that
-fails or writes no report. A refusal never reads as blocking. Node 24.15 or
+`agnipariksha.json`, a merge not yet committed, a Stryker run that fails or
+writes no report. A refusal never reads as blocking. Node 24.15 or
 later, and `@stryker-mutator/core` 10.1.1 or a later 10.x as a peer: the gate
 runs the repository's own `node_modules/.bin/stryker`.
 
@@ -150,19 +149,53 @@ runs the repository's own `node_modules/.bin/stryker`.
   count. If it fails again, the lane refuses: the initial test run failed on
   both runs.
 - **Reuse.** A lane with `reuse: true` runs with `--incremental` and a reuse
-  file named by a key over the files that can change its results: the
-  lockfile and the rest of `reuseKey.always`, the lane's config, its
-  workspace's test helpers and configs, `reuseKey.helperPackages`, the shared
-  workspace, and the `.mjs` files under `reuseKey.pluginDir`. Only results
-  that cannot go stale are reused. `--no-reuse` runs in full.
+  file named by a key over the files that can change its results:
+  `reuseKey.always`, the lane's config, its workspace's test helpers and
+  configs, `reuseKey.helperPackages`, what the lane imports of the shared
+  workspace, and the `.mjs` files under `reuseKey.pluginDir`. A new key starts
+  from nothing. Only results that cannot go stale are reused. `--no-reuse`
+  runs in full.
+  - **Of the shared workspace**, the key holds the files that the lane's
+    workspace, tests included, and the helper packages import, by the
+    package's name or by a path. They are followed inside the package from
+    file to file and, through a file that only passes names on (the package's
+    index), name by name. An import of a type alone counts for nothing. The
+    package's `package.json` and `tsconfig*.json` count always. Where an
+    import cannot be followed (a file that does not parse, a name no file
+    exports, a path that leads to no file), every file of the package but its
+    tests counts, and the gate prints where and why.
+  - **Of a `pnpm-lock.yaml`** in `reuseKey.always`, the key holds what the
+    lane's workspace, the helper packages, the shared one and the root
+    declare, with everything those lead to, workspace links included. A
+    lockfile that cannot be read this way counts whole.
+  - **Test helpers of the workspace** are the files in a folder named `test`,
+    `tests`, `__tests__`, `__mocks__`, `test-utils`, `testing`, `fixture`,
+    `fixtures` or `setup`, and JavaScript or TypeScript files named as a
+    set-up file for tests: `setup.ts`, `vitest.setup.ts`, `jest-setup.js`,
+    `globalSetup.ts`, `setupTests.ts`, `setup-after-env.ts`. The word `setup`
+    in any other name counts for nothing.
+  - **What the key does not see** can leave a stale result in use: the lane's
+    own sources beside the mutated one; a shared file that changes something
+    merely by being loaded through the index; types, where a lane runs a
+    Stryker type checker; an import by an alias, or whose module is not
+    written as plain text; one that goes through a workspace package that is
+    neither the shared one nor a helper; and a package that the lane uses
+    and only another workspace declares. Name such a file in
+    `reuseKey.always`.
 - **Fallback.** A lane with `fallbackEnv` reruns once with those variables when
   its dry run fails because no related test was found or one failed, and
   reruns in it any file whose every mutant was `NoCoverage`.
 - **One run per machine.** A lock in the git common directory, which every
-  worktree shares, holds a second run until the first ends. It refuses after
-  30 minutes of its own wait, however many runs held the lock in turn, and
-  says how many did and which held it last. A lock whose process is gone is
-  taken over. The gate plans every lane before the lock. A run whose plan
+  worktree of a clone shares, holds a second run until the first ends. The
+  runs that wait are served in the order they came. None is refused for the
+  time it has waited: it says at once, whenever the holder changes, and every
+  five minutes, which process holds the lock and how many runs are ahead. A
+  waiting run that has not looked for a minute (it was stopped, or killed)
+  keeps no place, and takes it again when it looks. A lock whose process is
+  gone is taken over, as is one whose process started after the lock was
+  written: it was only given the pid of a run that is gone. A run of version
+  0.9.5 or earlier in another worktree takes a free lock out of turn.
+  The gate plans every lane before the lock. A run whose plan
   gives Stryker no file (every lane has nothing to judge, or is over its
   cut-off and left to CI) prints its lines and exits 0 without waiting. Any
   other run takes the lock and plans again under it, since the tree can
@@ -228,7 +261,7 @@ lanes with one name.
   own cut-off), `env` and `fallbackEnv`, the variables its Stryker config
   reads. In those two,
   `{suites}` becomes the suites that own the lane's files, comma-joined.
-- `reuseKey`: what goes into a reuse key, as above.
+- `reuseKey`: what goes into a reuse key, as above ("Reuse").
 
 ## Arid nodes
 

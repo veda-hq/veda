@@ -11,7 +11,7 @@
  * Exit: 0 pass, 1 a blocking mutant, 2 refused or unable to judge.
  */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 import { dirname, join, resolve } from 'node:path';
@@ -19,9 +19,9 @@ import { dirname, join, resolve } from 'node:path';
 import { lanesOf, loadConfig, type Config } from './config.ts';
 import { changedFiles, commentOnly, entries, type Git } from './changed-files.ts';
 import { judgeLane, MARKERS, overCutoff, planLane, type Lane, type LaneDeps, type LaneResult, type Plan } from './lanes.ts';
-import { acquireLock, pidAlive, type LockDeps } from './machine-lock.ts';
+import { acquireLock, writerAlive, type LockDeps } from './machine-lock.ts';
 import { checkPushedRefs, type PushCheck } from './pushed-refs.ts';
-import { incrementalKey, keyInputPaths, type KeyPolicy } from './reuse-key.ts';
+import { incrementalKey, keyInputPaths, readByLane, type KeyPolicy } from './reuse-key.ts';
 import { failedTestReader } from './failed-tests.ts';
 import { notTheOwner, ownerOf, siblingSuites, type Exists } from './suite-owner.ts';
 import { formatBlocking } from './verdict.ts';
@@ -235,8 +235,13 @@ async function judgeAll(args: Args, deps: CliDeps, planned: readonly Planned[]):
   const listTracked = (): string[] => (tracked ??= entries(deps.git(['ls-files', '-z', '--cached', '--others', '--exclude-standard'])));
   const laneDeps: LaneDeps = {
     ...deps,
-    reuseKey: (lane) =>
-      args.reuse ? incrementalKey(keyInputPaths(lane.cwd, lane.config, listTracked(), deps.keyPolicy), (path) => deps.readFile(join(deps.root, path))) : null,
+    reuseKey: (lane) => {
+      if (!args.reuse) return null;
+      const read = (path: string): string | undefined => deps.readFile(join(deps.root, path));
+      const { paths, whole } = keyInputPaths(lane.cwd, lane.config, listTracked(), deps.keyPolicy, read);
+      if (whole !== undefined) deps.log(`  ${lane.name}: its reuse key holds every file of ${deps.keyPolicy.sharedWorkspace}: ${whole}`);
+      return incrementalKey(paths, (path) => readByLane(lane.cwd, path, read(path), listTracked(), deps.keyPolicy));
+    },
   };
 
   const totals = { counted: 0, caught: 0, blocking: 0, refused: 0, lanes: 0, cutOff: 0 };
@@ -463,6 +468,7 @@ export function realDeps(root: string, children: Set<ChildProcess>, config: Conf
     readStdin: () => readFileSync(stdin, 'utf8'),
     lock: {
       create: (path, text) => {
+        mkdirSync(dirname(path), { recursive: true });
         try {
           writeFileSync(path, text, { flag: 'wx' });
           return true;
@@ -471,9 +477,11 @@ export function realDeps(root: string, children: Set<ChildProcess>, config: Conf
           throw error;
         }
       },
+      write: writeFile,
       read: readFile,
       remove: (path) => rmSync(path, { force: true }),
-      alive: (pid) => pidAlive(pid),
+      list: (folder) => (existsSync(folder) ? readdirSync(folder) : []),
+      alive: (pid, since) => writerAlive(pid, since),
       now: Date.now,
       sleep: (ms) => new Promise((wake) => setTimeout(wake, ms)),
       log: (line) => process.stderr.write(`${line}\n`),

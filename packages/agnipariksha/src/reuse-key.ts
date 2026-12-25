@@ -41,10 +41,12 @@ export function keyInputPaths(
 ): KeyInputs {
   const { sharedWorkspace: shared } = policy;
   const isHelper = (path: string): boolean => !TEST_FILE.test(path) && policy.helperPackages.some((dir) => path.startsWith(dir));
-  const inWorkspace = (path: string): boolean => path.startsWith(`${workspace}/`);
-  /** For the shared package's own lane its files are the workspace's, as any lane's. */
-  const imported = workspace === shared ? undefined : sharedFiles(shared, tracked.filter((path) => inWorkspace(path) || isHelper(path)), tracked, readFile);
-  const chosen = new Set<string>([...policy.always, `${workspace}/${configFile}`]);
+  /** Every path of the workspace starts so: any path does for a lane of the root. */
+  const inside = workspace === '' ? '' : `${workspace}/`;
+  const inWorkspace = (path: string): boolean => path.startsWith(inside);
+  /** For the shared package's own lane its files are the workspace's, as any lane's. A repository can have no such package. */
+  const imported = workspace === shared || !tracked.some((path) => path.startsWith(`${shared}/`)) ? undefined : sharedFiles(shared, tracked.filter((path) => inWorkspace(path) || isHelper(path)), tracked, readFile);
+  const chosen = new Set<string>([...policy.always, `${inside}${configFile}`]);
   for (const path of tracked) {
     if (path.startsWith(policy.pluginDir) && path.endsWith('.mjs')) {
       chosen.add(path);
@@ -62,7 +64,7 @@ export function keyInputPaths(
       continue;
     }
     if (!inWorkspace(path)) continue;
-    const inner = path.slice(workspace.length + 1);
+    const inner = path.slice(inside.length);
     if (COMPILER_CONFIG.test(inner) || TEST_CONFIG.test(inner) || HELPER_FOLDER.test(inner) || SETUP_FILE.test(inner)) chosen.add(path);
   }
   return { paths: [...chosen].sort(), whole: imported?.whole };
@@ -78,7 +80,7 @@ export function readByLane(workspace: string, path: string, text: string | undef
   if (path !== LOCKFILE || text === undefined) return text;
   const folders = tracked.filter((one) => basename(one) === 'package.json').map(dirname);
   const helpers = folders.filter((folder) => policy.helperPackages.some((dir) => `${dir}/`.startsWith(`${folder}/`)));
-  return lockedFor(text, ['.', workspace, policy.sharedWorkspace, ...helpers]) ?? text;
+  return lockedFor(text, ['.', workspace || '.', policy.sharedWorkspace, ...helpers]) ?? text;
 }
 
 /** The key, or null when an input cannot be read. */

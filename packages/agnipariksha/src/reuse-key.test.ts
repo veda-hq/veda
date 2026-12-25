@@ -83,11 +83,23 @@ test('imports that cannot be followed hold every file of shared but its tests, a
   assert.deepEqual(paths.filter((path) => path.startsWith('packages/shared/')), tracked.filter((path) => path.startsWith('packages/shared/') && !path.includes('.test.')).sort());
 });
 
+test('a lane of the root reads the whole repository: what its files import of shared counts, and its settings', () => {
+  const { paths, whole } = keyInputPaths('', 'stryker.config.mjs', ['tools/a.ts', 'test/helper.ts', 'vitest.config.ts', ...tracked.filter((path) => path.startsWith('packages/shared/'))], KEY_POLICY, (path) => (path === 'tools/a.ts' ? "import { other } from '@x/shared';" : read(path)));
+  assert.equal(whole, undefined);
+  assert.deepEqual(paths, ['node_modules/@stryker-mutator/core/package.json', 'packages/shared/package.json', 'packages/shared/src/other.ts', 'packages/shared/tsconfig.build.json', 'pnpm-lock.yaml', 'stryker.config.mjs', 'test/helper.ts', 'vitest.config.ts']);
+});
+
 test("shared's own key leaves its sources out, and follows no import", () => {
   const { paths, whole } = keyInputPaths('packages/shared', 'stryker.config.mjs', tracked, KEY_POLICY, () => 'import {');
   assert.equal(whole, undefined);
   assert.equal(paths.includes('packages/shared/src/money.ts'), false);
   assert.equal(paths.includes('packages/shared/stryker.config.mjs'), true);
+});
+
+test('a repository without the shared package has nothing of it to follow', () => {
+  const { paths, whole } = keyInputPaths('w', 'c.mjs', ['w/a.ts', 'shared-ui/a.ts', 'w/test/a.ts'], { ...KEY_POLICY, always: [], sharedWorkspace: 'shared' }, () => undefined);
+  assert.equal(whole, undefined);
+  assert.deepEqual(paths, ['w/c.mjs', 'w/test/a.ts']);
 });
 
 test('a workspace key tells test files, configs and helpers from look-alikes', () => {
@@ -203,6 +215,9 @@ snapshots:
   assert.doesNotMatch(before ?? '', /web/);
   assert.equal(by(lock('web')), before);
   for (const name of ['root', 'server', 'shared', 'helper', 'tool']) assert.notEqual(by(lock(name)), before, name);
+  const root = readByLane('', 'pnpm-lock.yaml', lock('none'), [], { ...KEY_POLICY, helperPackages: [] }) ?? '';
+  assert.match(root, /root@1\.0\.0/, 'a lane of the root');
+  assert.doesNotMatch(root, /server/);
   assert.equal(by('lockfileVersion: 6'), 'lockfileVersion: 6', 'one that cannot be read by lane counts whole');
   assert.equal(by(undefined), undefined);
   assert.equal(by(lock('web'), 'other.yaml'), lock('web'));

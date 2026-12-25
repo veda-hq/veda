@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -234,9 +234,8 @@ function fake(reports: Record<string, string>, over: Partial<CliDeps> = {}): Fak
     },
     lock: {
       create: (path, text) => (files.has(path) ? false : (files.set(path, text), true)),
-      write: (path, text) => {
-        files.set(path, text);
-      },
+      touch: () => undefined,
+      touched: () => 0,
       read: (path) => files.get(path),
       remove: (path) => {
         files.delete(path);
@@ -396,7 +395,7 @@ function lockHeld(f: Fake): string[] {
     used.push(name);
     throw new Error(`the lock's ${name} was called`);
   };
-  f.deps.lock = { create: use('create'), write: use('write'), list: use('list'), read: use('read'), remove: use('remove'), alive: use('alive'), now: use('now'), sleep: use('sleep'), log: use('log') };
+  f.deps.lock = { create: use('create'), touch: use('touch'), touched: use('touched'), list: use('list'), read: use('read'), remove: use('remove'), alive: use('alive'), now: use('now'), sleep: use('sleep'), log: use('log') };
   return used;
 }
 
@@ -1032,8 +1031,14 @@ test('realDeps reads, writes, removes and locks on the real filesystem', HANG, a
     deps.lock.remove(lock);
     assert.deepEqual(deps.lock.list(join(dir, 'line')), []);
     assert.equal(deps.lock.create(join(dir, 'line/1'), '1'), true, 'with the folder it is in');
-    deps.lock.write(join(dir, 'line/1'), '2');
-    assert.equal(deps.lock.read(join(dir, 'line/1')), '2');
+    utimesSync(join(dir, 'line/1'), 1, 1);
+    assert.equal(deps.lock.touched(join(dir, 'line/1')), 1000);
+    deps.lock.touch(join(dir, 'line/1'));
+    assert.ok(Math.abs((deps.lock.touched(join(dir, 'line/1')) as number) - Date.now()) < 60_000);
+    assert.equal(deps.lock.read(join(dir, 'line/1')), '1');
+    assert.equal(deps.lock.touched(join(dir, 'line/2')), undefined);
+    assert.doesNotThrow(() => deps.lock.touch(join(dir, 'line/2')), 'cleared meanwhile');
+    assert.throws(() => deps.lock.touch(join(dir, 'line/1/in')), /ENOTDIR/);
     assert.deepEqual(deps.lock.list(join(dir, 'line')), ['1']);
     assert.equal(deps.lock.alive(process.pid, Date.now()), true);
     assert.equal(deps.lock.alive(process.pid, 0), false, 'this process started after 1970');

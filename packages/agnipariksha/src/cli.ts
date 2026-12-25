@@ -11,7 +11,7 @@
  * Exit: 0 pass, 1 a blocking mutant, 2 refused or unable to judge.
  */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 import { dirname, join, resolve } from 'node:path';
@@ -477,8 +477,17 @@ export function realDeps(root: string, children: Set<ChildProcess>, config: Conf
           throw error;
         }
       },
-      write: writeFile,
       read: readFile,
+      touch: (path) => {
+        const now = new Date();
+        try {
+          utimesSync(path, now, now);
+        } catch (error: unknown) {
+          // fail-open: another run cleared the place meanwhile; this one takes it again when it next looks.
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      },
+      touched: (path) => statSync(path, { throwIfNoEntry: false })?.mtimeMs,
       remove: (path) => rmSync(path, { force: true }),
       list: (folder) => (existsSync(folder) ? readdirSync(folder) : []),
       alive: (pid, since) => writerAlive(pid, since),

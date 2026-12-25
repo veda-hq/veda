@@ -3,8 +3,8 @@
  * import and, through a file that only passes names on (the package's index),
  * name by name. A type is gone before a test runs, so it leads nowhere.
  *
- * What cannot be followed (the whole package taken as one value, a file that
- * does not parse, a name no file exports) is the reason to count every file.
+ * What cannot be followed (a file that cannot be read or does not parse, a name
+ * no file exports) is the reason to count every file.
  * An import whose module is not written as plain text, or that names the
  * package by an alias, is not seen.
  */
@@ -114,7 +114,9 @@ function namesMocked(factory: Node | undefined): readonly string[] | null {
     let holder = around as Place;
     if (holder.node.type === 'AwaitExpression') holder = holder.around as Place;
     if (holder.node.type === 'SpreadElement') continue;
-    const read = holder.node.type === 'VariableDeclarator' ? namesRead(nameOf(holder.node.id), factory, true) : null;
+    // Held whole under one name; a pattern (`const { money } = await load()`) counts as every name.
+    const held = holder.node.id as Node | undefined;
+    const read = held?.type === 'Identifier' ? namesRead(nameOf(held), factory, true) : null;
     if (read === null) return null;
     names.push(...read);
   }
@@ -182,47 +184,73 @@ function readModule(path: string, text: string): Module {
   return module;
 }
 
+/** Which package the shared folder holds, and which files its paths name. */
+interface Manifest {
+  name: string;
+  exports?: Record<string, unknown>;
+  types?: string;
+  main?: string;
+}
+
+function readManifest(path: string, text: string): Manifest {
+  let manifest: Partial<Manifest> | null;
+  try {
+    manifest = JSON.parse(text) as Partial<Manifest> | null;
+  } catch (error: unknown) {
+    // fail-open: with no name to look for, every file of the package counts.
+    throw new NotFollowed(`${path} does not parse: ${(error as Error).message}`);
+  }
+  if (!manifest?.name) throw new NotFollowed(`${path} names no package`);
+  return manifest as Manifest;
+}
+
 /** Every string in `value`, however deep. */
 const strings = (value: unknown): string[] => (typeof value === 'string' ? [value] : Object.values(value ?? {}).flatMap(strings));
 
-/**
- * The files of `shared` that `readers` run, of those git sees. `readers` are
- * the lane's files, tests included, and those of the packages its tests use.
- */
-export function sharedFiles(shared: string, readers: readonly string[], tracked: readonly string[], read: (path: string) => string | undefined): SharedFiles {
+/** The files of `shared` that `readers` run, and the readers that lead to them. Throws what cannot be followed. */
+function filesRun(shared: string, readers: readonly string[], tracked: readonly string[], read: (path: string) => string | undefined): Set<string> {
   const known = new Set(tracked);
   const modules = new Map<string, Module>();
   const files = new Set<string>();
   const taken = new Map<string, boolean>();
 
-  const manifest = JSON.parse(read(`${shared}/package.json`) ?? '{}') as { name?: string; exports?: Record<string, unknown>; types?: string; main?: string };
-  const packageName = manifest.name ?? shared;
+  const textOf = (path: string): string => {
+    const text = read(path);
+    if (text === undefined) throw new NotFollowed(`${path} cannot be read`);
+    return text;
+  };
+  const manifest = readManifest(`${shared}/package.json`, textOf(`${shared}/package.json`));
 
   const moduleOf = (path: string): Module => {
-    const module = modules.get(path) ?? readModule(path, read(path) ?? '');
+    const module = modules.get(path) ?? readModule(path, textOf(path));
     modules.set(path, module);
     return module;
   };
 
-  /** The file of the package that `from` names in `file`, or null when it names something else. */
-  const fileOf = (file: string, from: string): string | null => {
-    let options: string[];
-    if (from.startsWith('.')) {
-      const path = join(dirname(file), from);
-      if (!`${path}/`.startsWith(`${shared}/`)) return null;
-      options = [...ENDINGS.map((ending) => `${path}${ending}`), path.replace(/\.([cm]?)js$/, '.$1ts'), path.replace(/\.jsx?$/, '.tsx')];
-    } else if (from === packageName || from.startsWith(`${packageName}/`)) {
-      const key = `.${from.slice(packageName.length)}`;
-      options = strings(manifest.exports?.[key] ?? (key === '.' && [manifest.types, manifest.main])).map((path) => join(shared, path));
-    } else return null;
-    const found = options.find((path) => known.has(path) && !DECLARATIONS.test(path));
-    if (found === undefined) throw new NotFollowed(`${file} imports ${from}, which leads to no file git sees`);
-    return found;
+  /**
+   * The files of the package that `from` names in `file`: none when it names
+   * something else. Of a manifest's targets every one that git sees counts,
+   * since the condition that picks one of them is the lane's to set.
+   */
+  const filesOf = (file: string, from: string): string[] => {
+    const byPath = from.startsWith('.');
+    const path = join(dirname(file), from);
+    if (!(byPath ? `${path}/`.startsWith(`${shared}/`) : `${from}/`.startsWith(`${manifest.name}/`))) return [];
+    const key = `.${from.slice(manifest.name.length)}`;
+    const options = byPath
+      ? [...ENDINGS.map((ending) => `${path}${ending}`), path.replace(/\.([cm]?)js$/, '.$1ts'), path.replace(/\.jsx?$/, '.tsx')]
+      : strings(manifest.exports?.[key] ?? (key === '.' && [manifest.types, manifest.main])).map((target) => join(shared, target));
+    const found = options.filter((option) => known.has(option) && !DECLARATIONS.test(option));
+    if (found.length === 0) throw new NotFollowed(`${file} imports ${from}, which leads to no file git sees`);
+    return byPath ? found.slice(0, 1) : found;
   };
 
+  /** Count what `name` runs in each file that `from` leads to; whether each has the name. */
+  const takeFrom = (file: string, from: string, name: string | null): boolean[] => filesOf(file, from).map((target) => take(target, name));
+
   const follow = (file: string, from: string, name: string | null): void => {
-    const target = fileOf(file, from);
-    if (target !== null && !take(target, name)) throw new NotFollowed(`${file} takes ${name} from ${from}, which does not export it`);
+    const taken = takeFrom(file, from, name);
+    if (taken.length > 0 && !taken.includes(true)) throw new NotFollowed(`${file} takes ${name} from ${from}, which does not export it`);
   };
 
   const run = (file: string): void => {
@@ -262,11 +290,7 @@ export function sharedFiles(shared: string, readers: readonly string[], tracked:
     if (passed === undefined) {
       // After the values: one name can be both a constant and its type.
       if (module.types.has(name)) return found();
-      const starred = [...module.stars].some((from) => {
-        const target = fileOf(file, from);
-        return target !== null && take(target, name);
-      });
-      if (!starred) return false;
+      if (![...module.stars].flatMap((from) => takeFrom(file, from, name)).includes(true)) return false;
     }
     found();
     // `import './globals'` beside it: asked for by whoever loads this file.
@@ -279,15 +303,23 @@ export function sharedFiles(shared: string, readers: readonly string[], tracked:
     return true;
   };
 
+  for (const reader of readers.filter((path) => CODE.test(path))) {
+    const text = textOf(reader);
+    if ([manifest.name, basename(shared)].some((word) => text.includes(word))) take(reader, null);
+  }
+  return files;
+}
+
+/**
+ * The files of `shared` that `readers` run, of those git sees. `readers` are
+ * the lane's files, tests included, and those of the packages its tests use.
+ */
+export function sharedFiles(shared: string, readers: readonly string[], tracked: readonly string[], read: (path: string) => string | undefined): SharedFiles {
   try {
-    for (const reader of readers.filter((path) => CODE.test(path))) {
-      const text = read(reader);
-      if ([packageName, basename(shared)].some((word) => text?.includes(word))) take(reader, null);
-    }
+    return { files: new Set([...filesRun(shared, readers, tracked, read)].filter((path) => path.startsWith(`${shared}/`))) };
   } catch (error: unknown) {
     // fail-open: what cannot be followed counts every file of the package, as the reason says.
     if (error instanceof NotFollowed) return { files: new Set(), whole: error.message };
     throw error;
   }
-  return { files: new Set([...files].filter((path) => path.startsWith(`${shared}/`))) };
 }

@@ -159,11 +159,12 @@ runs the repository's own `node_modules/.bin/stryker`.
     workspace, tests included, and the helper packages import, by the
     package's name or by a path. They are followed inside the package from
     file to file and, through a file that only passes names on (the package's
-    index), name by name. An import of a type alone counts for nothing. The
+    index), name by name. An import of a type alone counts for nothing. Where
+    the package's `exports` name several files for one path, each counts. The
     package's `package.json` and `tsconfig*.json` count always. Where an
-    import cannot be followed (a file that does not parse, a name no file
-    exports, a path that leads to no file), every file of the package but its
-    tests counts, and the gate prints where and why.
+    import cannot be followed (a file that cannot be read or does not parse, a
+    name no file exports, a path that leads to no file), every file of the
+    package but its tests counts, and the gate prints where and why.
   - **Of a `pnpm-lock.yaml`** in `reuseKey.always`, the key holds what the
     lane's workspace, the helper packages, the shared one and the root
     declare, with everything those lead to, workspace links included. A
@@ -191,9 +192,11 @@ runs the repository's own `node_modules/.bin/stryker`.
   time it has waited: it says at once, whenever the holder changes, and every
   five minutes, which process holds the lock and how many runs are ahead. A
   waiting run that has not looked for a minute (it was stopped, or killed)
-  keeps no place, and takes it again when it looks. A lock whose process is
-  gone is taken over, as is one whose process started after the lock was
-  written: it was only given the pid of a run that is gone. A run of version
+  keeps no place. If it goes on it takes its place again, before the runs that
+  came after it, or one at the end when that place was given to another. A
+  lock whose process is gone is taken over, as is one whose process started
+  over a minute after the lock was written (the minute is for a clock that was
+  set): it was only given the pid of a run that is gone. A run of version
   0.9.5 or earlier in another worktree takes a free lock out of turn.
   The gate plans every lane before the lock. A run whose plan
   gives Stryker no file (every lane has nothing to judge, or is over its

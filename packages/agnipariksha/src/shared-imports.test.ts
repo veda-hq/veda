@@ -136,6 +136,7 @@ test('the whole package as a value counts what its index leads to', () => {
     "vi.mock('@x/shared');",
     "vi.doMock('@x/shared', async (load) => use(await load()));",
     "vi.mock('@x/shared', async (load) => { const real = await load(); return real; });",
+    "vi.mock('@x/shared', async (load) => { const { size } = await load(); return { size }; });",
   ]) {
     assert.deepEqual(from(text), EVERYTHING, text);
   }
@@ -203,14 +204,24 @@ test('a path into the package is found by its manifest', () => {
   assert.deepEqual(from("import { size } from '@x/shared';", 'app/src/a.ts', plain({ main: './src/size.ts' })), ['size.ts']);
   assert.equal(whyWhole("import { size } from '@x/shared/size';", 'app/src/a.ts', plain({ main: './src/size.ts' })), 'app/src/a.ts imports @x/shared/size, which leads to no file git sees');
   assert.deepEqual(from("import { size } from '@x/shared';", 'app/src/a.ts', plain({ exports: { '.': { browser: null, default: './src/size.ts' } } })), ['size.ts']);
-  const declared = { 'shared/a.d.ts': '', 'shared/a.d.mts': '', 'shared/a.d.ts.js': 'export const size = 1;' };
+  const declared = { 'shared/a.d.ts': 'export const size: 1;', 'shared/a.d.mts': 'export const size: 1;', 'shared/a.d.ts.js': 'export const size = 1;' };
   assert.deepEqual(from("import { size } from '@x/shared';", 'app/src/a.ts', { ...plain({ exports: { '.': ['./a.d.ts', './a.d.mts', './a.d.ts.js'] } }), ...declared }), ['shared/a.d.ts.js']);
   assert.equal(whyWhole("import { size } from '@x/shared';", 'app/src/a.ts', plain({ exports: { '.': null } })), 'app/src/a.ts imports @x/shared, which leads to no file git sees');
 });
 
-test('a package with no manifest, or no name in it, is known by its folder', () => {
-  const one = sharedFiles('shared', ['app/a.ts'], ['app/a.ts', 'shared/b.ts'], (path) => ({ 'app/a.ts': "import { b } from '../shared/b';", 'shared/b.ts': 'export const b = 1;' })[path]);
-  assert.deepEqual([...one.files], ['shared/b.ts']);
+test('a manifest that does not say which package it is counts every file', () => {
+  const why = (text: string | undefined): string => sharedFiles('shared', [], [], () => text).whole ?? '';
+  assert.equal(why(undefined), 'shared/package.json cannot be read');
+  assert.match(why('{'), /^shared\/package\.json does not parse: ./);
+  for (const text of ['{}', 'null', '{"name":""}']) assert.equal(why(text), 'shared/package.json names no package', text);
+});
+
+test('of targets that depend on a condition, each that git sees counts, and one of them must have the name', () => {
+  const manifest = JSON.stringify({ name: '@x/shared', exports: { '.': { browser: './src/browser.ts', types: './src/index.d.ts', default: './src/size.ts' } } });
+  const at = (browser: string): SharedFiles => follow({ 'app/src/a.ts': "import { size } from '@x/shared';", 'shared/package.json': manifest, 'shared/src/browser.ts': browser });
+  assert.deepEqual([...at('export const size = 2;').files].sort(), ['shared/src/browser.ts', 'shared/src/size.ts']);
+  assert.deepEqual([...at('export const other = 2;').files], ['shared/src/size.ts']);
+  assert.deepEqual(from("import { it } from '../../shared/src/it';", 'app/src/a.ts', { 'shared/src/it.ts': 'export const it = 1;', 'shared/src/it.js': 'export const it = 1;' }), ['it.ts'], 'a path leads to one file');
 });
 
 test('every way to make a name counts as made there', () => {
@@ -248,16 +259,22 @@ test('files that import each other are each counted once', () => {
   );
 });
 
-test('a file is read once, a lane file that is no code never, and one that git lists but is gone leads nowhere', () => {
-  const texts: Record<string, string> = { ...SHARED, 'app/a.ts': "import { size, money } from '@x/shared'; import '../shared/src/gone';" };
+test('a file of the package is read once, and a lane file that is no code never', () => {
+  const texts: Record<string, string> = { ...SHARED, 'app/a.ts': "import { size, money } from '@x/shared';" };
   const asked: string[] = [];
-  const { files, whole } = sharedFiles('shared', ['app/a.ts', 'app/gone.ts', 'app/picture.png'], [...Object.keys(texts), 'shared/src/gone.ts'], (path) => {
+  const { files, whole } = sharedFiles('shared', ['app/a.ts', 'app/picture.png'], Object.keys(texts), (path) => {
     asked.push(path);
     return texts[path];
   });
   assert.equal(whole, undefined);
-  assert.deepEqual([...files].sort(), ['shared/src/gone.ts', 'shared/src/math.ts', 'shared/src/money.ts', 'shared/src/size.ts']);
-  assert.deepEqual(asked.filter((path) => path === 'shared/src/index.ts' || path.startsWith('app/')), ['app/a.ts', 'app/a.ts', 'shared/src/index.ts', 'app/gone.ts']);
+  assert.deepEqual([...files].sort(), ['shared/src/math.ts', 'shared/src/money.ts', 'shared/src/size.ts']);
+  assert.deepEqual(asked.filter((path) => path === 'shared/src/index.ts' || path.startsWith('app/')), ['app/a.ts', 'app/a.ts', 'shared/src/index.ts']);
+});
+
+test('a file that git lists and that cannot be read counts every file', () => {
+  const read = (path: string): string | undefined => ({ ...SHARED, 'app/a.ts': "import '../shared/src/gone';" })[path];
+  assert.equal(sharedFiles('shared', ['app/gone.ts'], [], read).whole, 'app/gone.ts cannot be read');
+  assert.equal(sharedFiles('shared', ['app/a.ts'], ['shared/src/gone.ts'], read).whole, 'shared/src/gone.ts cannot be read');
 });
 
 test("each language is read as its own: a cast in .ts, a tag in .tsx, .jsx and .js, a decorator's parameters", () => {
@@ -278,6 +295,6 @@ test('a file that does not parse counts every file of the package, unless it nev
 
 test('a fault that is not about following an import is thrown', () => {
   assert.throws(() => sharedFiles('shared', ['app/a.ts'], [], () => { throw new Error('EIO'); }), /EIO/);
-  const read = (path: string): string | undefined => { if (path === 'shared/src/size.ts') throw new Error('EIO'); return { 'app/a.ts': "import { size } from '../shared/src/size';" }[path]; };
+  const read = (path: string): string | undefined => { if (path === 'shared/src/size.ts') throw new Error('EIO'); return { 'shared/package.json': MANIFEST, 'app/a.ts': "import { size } from '../shared/src/size';" }[path]; };
   assert.throws(() => sharedFiles('shared', ['app/a.ts'], ['shared/src/size.ts'], read), /EIO/);
 });

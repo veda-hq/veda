@@ -6,6 +6,8 @@ import { acquireLock, LOCK_POLL_MS, LOCK_SAY_MS, pidAlive, PLACE_KEPT_MS, startO
 /** One file system and one clock for the runs of a test. `onSleep` is the world going on while a run waits. */
 function fakeLock(alive: (pid: number, since: number) => boolean, initial?: string, onSleep?: (files: Map<string, string>, clock: number) => void) {
   const files = new Map<string, string>();
+  /** When each file was made or last touched. */
+  const marked = new Map<string, number>();
   if (initial !== undefined) files.set('/lock', initial);
   const logs: string[] = [];
   let clock = Date.UTC(2026, 11, 25);
@@ -20,11 +22,14 @@ function fakeLock(alive: (pid: number, since: number) => boolean, initial?: stri
       step();
       if (files.has(path)) return false;
       files.set(path, text);
+      marked.set(path, clock);
       return true;
     },
-    write: (path, text) => {
-      files.set(path, text);
+    touch: (path) => {
+      step();
+      if (files.has(path)) marked.set(path, clock);
     },
+    touched: (path) => (files.has(path) ? marked.get(path) : undefined),
     read: (path) => {
       step();
       return files.get(path);
@@ -42,7 +47,12 @@ function fakeLock(alive: (pid: number, since: number) => boolean, initial?: stri
     },
     log: (line) => logs.push(line),
   };
-  return { deps, files, logs, now: () => clock };
+  /** Another run takes a place, and is not heard of again. */
+  const leave = (path: string): void => {
+    files.set(path, 'another run');
+    marked.set(path, clock);
+  };
+  return { deps, files, logs, now: () => clock, leave };
 }
 
 test('defaults: poll every 5 seconds, say so every 5 minutes, keep a place for a minute', () => {
@@ -171,8 +181,8 @@ test('the runs that wait take the lock in the order they came, whichever looks f
 });
 
 test('a place is one past the last, and one taken meanwhile is not taken again', async () => {
-  const { deps, files } = fakeLock(() => true, undefined, (held) => held.delete('/lock'));
-  files.set('/lock.line/4', String(deps.now()));
+  const { deps, files, leave } = fakeLock(() => true, undefined, (held) => held.delete('/lock'));
+  leave('/lock.line/4');
   files.set('/lock.line/.DS_Store', '');
   const create = deps.create;
   const tried: string[] = [];
@@ -189,32 +199,78 @@ test('a place is one past the last, and one taken meanwhile is not taken again',
 
 test('a run ahead that has not looked for a minute keeps no place, and its file is cleared', async () => {
   let polls = 0;
-  const { deps, files, logs } = fakeLock(() => true, undefined, () => {
+  const { deps, files, logs, leave } = fakeLock(() => true, undefined, () => {
     polls += 1;
   });
-  files.set('/lock.line/1', String(deps.now()));
+  leave('/lock.line/1');
   await acquireLock('/lock', 42, deps);
   assert.equal(polls, 12, 'a minute of polls');
   assert.equal(files.has('/lock.line/1'), false);
   assert.deepEqual(logs, [], 'nobody holds the lock, so nobody is named');
 });
 
-test('a run that waits keeps its own place, and leaves it when the wait fails', async () => {
-  const seen: (string | undefined)[] = [];
-  const { deps, files } = fakeLock(() => true, '7 then', (held, waited) => {
-    seen.push(held.get('/lock.line/1'));
+test('a run that waits marks its own place at each look, and leaves it when the wait fails', async () => {
+  const seen: (number | undefined)[] = [];
+  const { deps, files, now } = fakeLock(() => true, '7 then', (held, waited) => {
+    assert.equal(held.get('/lock.line/1'), '42 2026-12-25T00:00:00.000Z');
+    seen.push((deps.touched('/lock.line/1') as number) - now());
     if (waited === 10_000) throw new Error('stopped');
   });
-  const start = deps.now();
   await assert.rejects(acquireLock('/lock', 42, deps), /stopped/);
-  assert.deepEqual(seen, [String(start), String(start + 5_000)]);
+  assert.deepEqual(seen, [-5_000, -5_000], 'marked just before each wait');
   assert.deepEqual([...files.keys()], ['/lock']);
+});
+
+test('a place cleared while its run was stopped is taken again, before those that came later', async () => {
+  const { deps, files, logs, leave } = fakeLock(() => true, '7 then', (held, waited) => {
+    if (waited === 5_000) held.delete('/lock.line/1');
+    if (waited === 10_000) assert.equal(held.get('/lock.line/1'), '42 2026-12-25T00:00:00.000Z');
+    if (waited === 15_000) held.delete('/lock');
+  });
+  const sleep = deps.sleep;
+  deps.sleep = async (ms) => {
+    leave('/lock.line/2');
+    await sleep(ms);
+  };
+  await acquireLock('/lock', 42, deps);
+  assert.match(files.get('/lock') ?? '', /^42 /);
+  assert.deepEqual(files.get('/lock.line/2'), 'another run');
+  assert.equal(files.has('/lock.line/1'), false);
+  assert.equal(logs.length, 1);
+});
+
+test('a place given to another run meanwhile is left to it, and the run goes to the end', async () => {
+  let looks = 0;
+  const { deps, files, logs, leave } = fakeLock(() => true, '7 then', (_held, waited) => {
+    if (waited === 5_000) leave('/lock.line/1');
+    if (waited === 6 * 60_000) throw new Error('stopped');
+  });
+  const touch = deps.touch;
+  deps.touch = (path) => {
+    if (path === '/lock.line/1') looks += 1;
+    touch(path);
+  };
+  await assert.rejects(acquireLock('/lock', 42, deps), /stopped/);
+  assert.equal(looks, 1, "never marked once it is the other run's");
+  assert.deepEqual([...files.keys()], ['/lock'], 'the other run was not heard of again, so its place was cleared');
+  assert.equal(logs.length, 2);
+  const at = fakeLock(() => true, '7 then', (_held, waited) => {
+    if (waited === 5_000) at.leave('/lock.line/1');
+    if (waited === 10_000) {
+      assert.equal(at.files.get('/lock.line/2'), '42 2026-12-25T00:00:00.000Z');
+      at.leave('/lock.line/2');
+      throw new Error('stopped');
+    }
+  });
+  await assert.rejects(acquireLock('/lock', 42, at.deps), /stopped/);
+  assert.deepEqual([...at.files.keys()], ['/lock', '/lock.line/1', '/lock.line/2'], "another run's place is not removed on leaving");
 });
 
 test('pidAlive: signal 0 succeeds or EPERM is alive, anything else is dead', () => {
   assert.equal(pidAlive(process.pid), true);
   // No such process (above every system's pid limit); signal 0 only asks, it sends nothing.
   assert.equal(pidAlive(2_147_483_647), false);
+  assert.equal(pidAlive(2_147_483_648), false);
   assert.equal(pidAlive(Number.NaN), false);
   assert.equal(pidAlive(1, () => undefined), true);
   const fail = (code: string) => () => {

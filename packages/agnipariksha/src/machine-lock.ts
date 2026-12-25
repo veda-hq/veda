@@ -10,8 +10,11 @@ export const PLACE_KEPT_MS = 60_000;
 export interface LockDeps {
   /** Create the file with the text and the folder it is in, failing (false) when it exists. */
   create: (path: string, text: string) => boolean;
-  write: (path: string, text: string) => void;
   read: (path: string) => string | undefined;
+  /** Mark the file as looked at now; nothing when it is gone. */
+  touch: (path: string) => void;
+  /** When the file was last marked, or undefined when it is gone. */
+  touched: (path: string) => number | undefined;
   remove: (path: string) => void;
   /** The names in a folder; none when there is no such folder. */
   list: (folder: string) => string[];
@@ -25,20 +28,33 @@ export interface LockDeps {
 /** The places taken in a line. */
 const places = (line: string, deps: LockDeps): number[] => deps.list(line).map(Number).filter(Boolean);
 
-/** A place in the line: a file named by its number, one past the last there, that holds when its run last looked. */
-function takePlace(line: string, deps: LockDeps): number {
+/** A place at the end of the line: a file named by its number, one past the last there, that says whose it is. */
+function takePlace(line: string, mine: string, deps: LockDeps): number {
   for (;;) {
     const place = Math.max(0, ...places(line, deps)) + 1;
-    if (deps.create(`${line}/${place}`, String(deps.now()))) return place;
+    if (deps.create(`${line}/${place}`, mine)) return place;
   }
 }
 
-/** How many runs came before `place` and still wait. A place not kept is cleared; a run that was only stopped takes it again when it next looks. */
+/**
+ * Show that the run at `place` still waits. A run that was stopped finds its
+ * place cleared and takes it again, since it came before those behind it; when
+ * another run has been given that number, it goes to the end.
+ */
+function keepPlace(line: string, place: number, mine: string, deps: LockDeps): number {
+  const file = `${line}/${place}`;
+  if (deps.read(file) !== mine && !deps.create(file, mine)) return takePlace(line, mine, deps);
+  deps.touch(file);
+  return place;
+}
+
+/** How many runs came before `place` and still wait. A place not kept is cleared. */
 function runsAhead(line: string, place: number, deps: LockDeps): number {
   let ahead = 0;
   for (const other of places(line, deps).filter((one) => one < place)) {
-    if (deps.now() - Number(deps.read(`${line}/${other}`) ?? 0) < PLACE_KEPT_MS) ahead += 1;
-    else deps.remove(`${line}/${other}`);
+    const file = `${line}/${other}`;
+    if (deps.now() - (deps.touched(file) ?? 0) < PLACE_KEPT_MS) ahead += 1;
+    else deps.remove(file);
   }
   return ahead;
 }
@@ -50,7 +66,7 @@ function runsAhead(line: string, place: number, deps: LockDeps): number {
 export async function acquireLock(path: string, pid: number, deps: LockDeps): Promise<() => void> {
   const mine = `${pid} ${new Date(deps.now()).toISOString()}`;
   const line = `${path}.line`;
-  const place = takePlace(line, deps);
+  let place = takePlace(line, mine, deps);
   const startedAt = deps.now();
   /** The holder last named, and when. */
   let named: string | undefined;
@@ -58,7 +74,7 @@ export async function acquireLock(path: string, pid: number, deps: LockDeps): Pr
   let sawEmpty = false;
   try {
     for (;;) {
-      deps.write(`${line}/${place}`, String(deps.now()));
+      place = keepPlace(line, place, mine, deps);
       const ahead = runsAhead(line, place, deps);
       if (ahead === 0 && deps.create(path, mine)) {
         return () => {
@@ -88,7 +104,7 @@ export async function acquireLock(path: string, pid: number, deps: LockDeps): Pr
       await deps.sleep(LOCK_POLL_MS);
     }
   } finally {
-    deps.remove(`${line}/${place}`);
+    if (deps.read(`${line}/${place}`) === mine) deps.remove(`${line}/${place}`);
   }
 }
 

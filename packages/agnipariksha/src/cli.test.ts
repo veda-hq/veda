@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -234,10 +234,13 @@ function fake(reports: Record<string, string>, over: Partial<CliDeps> = {}): Fak
     },
     lock: {
       create: (path, text) => (files.has(path) ? false : (files.set(path, text), true)),
+      touch: () => undefined,
+      touched: () => 0,
       read: (path) => files.get(path),
       remove: (path) => {
         files.delete(path);
       },
+      list: (folder) => [...files.keys()].filter((path) => path.startsWith(`${folder}/`)).map((path) => path.slice(folder.length + 1)),
       alive: () => true,
       now: () => 0,
       sleep: async () => undefined,
@@ -319,17 +322,38 @@ test('a reuse key that cannot be read means a full run', async () => {
   assert.equal(f.strykerRuns[0]?.includes('--incremental'), false);
 });
 
-test('a bad argument or a held lock refuses with exit 2', async () => {
+test('a reuse key holds what the lane imports of the shared package, or all of it, saying why', async () => {
+  const keyed = async (more: Record<string, string>): Promise<{ file: string | undefined; logs: string[] }> => {
+    const f = fake({ app: mutants('Killed') });
+    const files = { 'app/a.ts': "import { money } from '@x/shared';", 'packages/shared/package.json': '{"name":"@x/shared","types":"index.ts"}', 'packages/shared/index.ts': "export { money } from './money';", 'packages/shared/money.ts': 'export const money = 1;', 'packages/shared/other.ts': '1', ...more };
+    for (const [path, text] of Object.entries(files)) f.files.set(`/repo/${path}`, text);
+    f.files.set('/repo/app/app.mjs', 'config');
+    const git = f.deps.git;
+    f.deps.git = (args) => (args.join(' ') === 'ls-files -z --cached --others --exclude-standard' ? Object.keys(files).join('\0') : git(args));
+    assert.equal(await main(['--files', 'app/a.ts'], { ...f.deps, lanes: [{ ...lane('app', 'app/'), cwd: 'app' }] }), 0);
+    return { file: f.strykerRuns[0]?.[4], logs: f.logs.filter((line) => line.includes('reuse key')) };
+  };
+  const first = await keyed({});
+  assert.match(first.file ?? '', /app\.incremental-[0-9a-f]{16}\.json$/);
+  assert.deepEqual(first.logs, []);
+  assert.equal((await keyed({ 'packages/shared/other.ts': '2' })).file, first.file, 'a file the lane does not import');
+  assert.notEqual((await keyed({ 'packages/shared/money.ts': 'export const money = 2;' })).file, first.file);
+  const broken = await keyed({ 'app/b.ts': "import { none } from '@x/shared';" });
+  assert.deepEqual(broken.logs, ['  app: its reuse key holds every file of packages/shared: app/b.ts takes none from @x/shared, which does not export it']);
+  assert.notEqual((await keyed({ 'app/b.ts': "import { none } from '@x/shared';", 'packages/shared/other.ts': '2' })).file, broken.file);
+});
+
+test('a bad argument or a lock that cannot be written refuses with exit 2', async () => {
   const bad = fake({});
   assert.equal(await main(['--nope'], bad.deps), 2);
   assert.match(bad.logs[0] ?? '', /REFUSED: unsupported/);
 
-  const held = fake({});
-  held.files.set('/repo/.git/agnipariksha.lock', '7 then');
-  let clock = 0;
-  held.deps.lock.now = () => (clock += 60 * 60_000);
-  assert.equal(await main([], held.deps), 2);
-  assert.deepEqual(held.logs, ['agnipariksha REFUSED: waited over 30 min for /repo/.git/agnipariksha.lock: 1 other run(s) held it in turn, the last pid 7 then']);
+  const locked = fake({});
+  locked.deps.lock.create = (path) => {
+    throw new Error(`EACCES: ${path}`);
+  };
+  assert.equal(await main([], locked.deps), 2);
+  assert.deepEqual(locked.logs, ['agnipariksha REFUSED: EACCES: /repo/.git/agnipariksha.lock.line/1']);
 });
 
 const LOCK = '/repo/.git/agnipariksha.lock';
@@ -371,7 +395,7 @@ function lockHeld(f: Fake): string[] {
     used.push(name);
     throw new Error(`the lock's ${name} was called`);
   };
-  f.deps.lock = { create: use('create'), read: use('read'), remove: use('remove'), alive: use('alive'), now: use('now'), sleep: use('sleep'), log: use('log') };
+  f.deps.lock = { create: use('create'), touch: use('touch'), touched: use('touched'), list: use('list'), read: use('read'), remove: use('remove'), alive: use('alive'), now: use('now'), sleep: use('sleep'), log: use('log') };
   return used;
 }
 
@@ -428,7 +452,7 @@ test('a run that waits for the lock plans again under it, and judges the tree as
     diff = 'docs/x.md\0';
   };
   assert.equal(await main(['--tracked-only'], f.deps), 0);
-  assert.deepEqual(waits, ['agnipariksha: waiting for pid 7 then, which holds /repo/.git/agnipariksha.lock']);
+  assert.deepEqual(waits, ['agnipariksha: waiting for pid 7 then, which holds /repo/.git/agnipariksha.lock; 0 run(s) ahead in the line, 0 min so far']);
   assert.deepEqual(f.logs, [
     'scripts: nothing to judge - not run',
     'tools: nothing to judge - not run',
@@ -1001,10 +1025,23 @@ test('realDeps reads, writes, removes and locks on the real filesystem', HANG, a
     const lock = join(dir, 'lock');
     assert.equal(deps.lock.create(lock, '1'), true);
     assert.equal(deps.lock.create(lock, '2'), false);
-    assert.throws(() => deps.lock.create(join(dir, 'missing/lock'), '1'), /ENOENT/);
+    assert.throws(() => deps.lock.create(join(lock, 'in/a/file'), '1'), /ENOTDIR/);
+    assert.throws(() => deps.lock.create(join(dir, 'x'.repeat(300)), '1'), /ENAMETOOLONG/);
     assert.equal(deps.lock.read(lock), '1');
     deps.lock.remove(lock);
-    assert.equal(deps.lock.alive(process.pid), true);
+    assert.deepEqual(deps.lock.list(join(dir, 'line')), []);
+    assert.equal(deps.lock.create(join(dir, 'line/1'), '1'), true, 'with the folder it is in');
+    utimesSync(join(dir, 'line/1'), 1, 1);
+    assert.equal(deps.lock.touched(join(dir, 'line/1')), 1000);
+    deps.lock.touch(join(dir, 'line/1'));
+    assert.ok(Math.abs((deps.lock.touched(join(dir, 'line/1')) as number) - Date.now()) < 60_000);
+    assert.equal(deps.lock.read(join(dir, 'line/1')), '1');
+    assert.equal(deps.lock.touched(join(dir, 'line/2')), undefined);
+    assert.doesNotThrow(() => deps.lock.touch(join(dir, 'line/2')), 'cleared meanwhile');
+    assert.throws(() => deps.lock.touch(join(dir, 'line/1/in')), /ENOTDIR/);
+    assert.deepEqual(deps.lock.list(join(dir, 'line')), ['1']);
+    assert.equal(deps.lock.alive(process.pid, Date.now()), true);
+    assert.equal(deps.lock.alive(process.pid, 0), false, 'this process started after 1970');
     await deps.lock.sleep(1);
     assert.equal(typeof deps.lock.now(), 'number');
     assert.match(realDeps(process.cwd(), new Set(), config).git(['rev-parse', '--is-inside-work-tree']), /true/);

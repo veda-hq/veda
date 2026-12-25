@@ -41,6 +41,9 @@
     "check": "node ../../scripts/turn.mjs --label 'agnipariksha check' -- pnpm check:run",
     "check:run": "pnpm typecheck && pnpm test && pnpm build && pnpm smoke"
   },
+  "dependencies": {
+    "@babel/parser": "8.0.10"
+  },
   "peerDependencies": {
     "@stryker-mutator/core": ">=10.1.1 <11"
   },

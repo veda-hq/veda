@@ -210,6 +210,10 @@ importers:
         version: 8.48.0(eslint@9.39.1(jiti@2.6.1)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3)
 
   packages/agnipariksha:
+    dependencies:
+      '@babel/parser':
+        specifier: 8.0.10
+        version: 8.0.10
     devDependencies:
       '@stryker-mutator/instrumenter':
         specifier: 10.1.1

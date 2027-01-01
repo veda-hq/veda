@@ -9,8 +9,8 @@
  * - `begin --branch <provider>/<name>`: a new branch from fresh origin/main,
  *   in this worktree, refused over uncommitted work or unmerged commits.
  * - `retire --pr <n>`: after the pull request merged, the branch goes and the
- *   worktree stays, detached at the merged tip (or on a successor branch when
- *   commits came after the merge). A recovery ref keeps the tip.
+ *   worktree stays, detached on the fetched origin/main (or on a successor
+ *   branch when commits came after the merge). A recovery ref keeps the tip.
  * - `archive-check`: may this worktree be removed? Every blocker is listed.
  *
  * The receipt (`<name>-lifecycle.json` in the worktree's git dir) records the
@@ -545,6 +545,23 @@ export function mergeProof(context: Context, number: number, current: string): [
 
 const hex = (length: number): string => randomUUID().replaceAll('-', '').slice(0, length);
 
+/**
+ * Moves a retired worktree from its tip to the fetched main, and answers where
+ * it stands. After a squash merge no branch holds the tip, which the Claude
+ * desktop app calls an uncommitted change that archiving the session discards.
+ * Where git would have to overwrite a file to move, the worktree stays.
+ */
+function moveToMain(context: Context, tip: string): string {
+  const main = git(context, context.root, 'rev-parse', 'refs/remotes/origin/main');
+  try {
+    git(context, context.root, 'switch', '--no-overwrite-ignore', '--detach', main);
+  } catch {
+    // fail-open: git changed nothing; the tip has its recovery ref, and the receipt proves it merged.
+    return tip;
+  }
+  return main;
+}
+
 export function retire(context: Context, number: number, successorName?: string): Record<string, unknown> {
   const { root, gitdir, provider, settings } = context;
   const current = currentBranch(context);
@@ -590,12 +607,13 @@ export function retire(context: Context, number: number, successorName?: string)
   // Expected-old-value deletion refuses concurrent commits to the old branch;
   // the recovery ref keeps the tip apart from reflogs and app snapshots.
   git(context, root, 'update-ref', '-d', `refs/heads/${current}`, tip);
+  const retiredHead = contained ? moveToMain(context, tip) : null;
   writeReceipt(context, {
     phase: contained ? 'retired' : 'continued',
     pr: number,
     oldBranch: current,
     branch: contained ? null : successor,
-    retiredHead: contained ? tip : null,
+    retiredHead,
     mergeCommit,
     recoveryRef: recovery,
     launchBranch: launchBranch(state, current),

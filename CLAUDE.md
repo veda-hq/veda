@@ -4,6 +4,16 @@ Lessons learned with these tools (Claude Code, git and GitHub, Actions,
 review bots, Node and pnpm, testing, Stryker) are in `docs/lessons/`; read
 the matching file before working in that area.
 
+## Work
+
+A change here is planned in the owner's private repository, and the owner's
+approval there is the only one it needs: this repository asks for no issue,
+proposal, 👍 or **Guards:** section of its own. This repository is public, so
+nothing written here names the private one, its issue numbers or its pages.
+
+`.github/niyam.json` lists `identity` alone, so niyam's own checks and the
+Guard do not run here.
+
 ## The advisor
 
 Sessions here run with the advisor on, set to fable (`advisorModel` in
@@ -35,8 +45,7 @@ lists, kavach's guards among them.
   reviewed, so they run from your own worktree: use the repository's
   scripts (`pnpm check`). Give `git commit` its message with
   `-F .tmp/<file>`. The niyam lines `.claude/kavach.json` lists run from the
-  worktree root (`niyam --version`, `niyam propose <n> --page <url>`,
-  `niyam review-thread <id> --resolve`,
+  worktree root (`niyam --version`, `niyam review-thread <id> --resolve`,
   `niyam onboard <owner> <agent> --dry-run`); a
   `--reply "<text>"` with quotes does not.
 - **Command guard.** kavach refuses any bypass of git's hooks
@@ -117,22 +126,13 @@ does one with a merge conflict in such a file. Pins in
 `package.json` stay agents' work: `released-pins.mjs` holds each one to an
 exact release.
 
-## Proposing a slice
-
-Before `niyam propose` for a slice, have it read with fresh eyes, as
-`packages/sarathi/skills/slice-review/SKILL.md` says (the plugin's
-`sarathi:slice-review`): one `slice-reviewer` subagent
-(`.claude/agents/slice-reviewer.md`, no shell) gets the slice's body, the
-files it names and its contract, never the conversation or your reasons,
-and reports what is wrong, missing or unclear. Answer each finding (fix the
-slice, or say why not) on the page `--page` names, then propose.
-
 ## Merging
 
 Right after `gh pr create`, turn on auto-merge: `gh pr merge --auto --squash`
 (in the Claude app, the pull request tools' auto-merge does the same). The
-`main` ruleset holds the merge until every required check passes and every
-review thread is resolved. Nobody clicks merge.
+`main` ruleset holds the merge until every required check passes, every
+review thread is resolved and the owner has approved a change to a file that
+is the owner's (below). Nobody clicks merge.
 
 Cubic reviews pull requests again: its monthly review allowance reset, Alok
 said on 2026-11-19. `cubic.yaml` at the root lists the files it skips, so
@@ -169,30 +169,17 @@ If the allowance runs out, the check reports neutral and the pull request
 goes unreviewed: tell Alok rather than assume that is fine.
 `docs/lessons/review-bots.md` has the rest.
 
-No pull request waits for Alok's review: the ruleset requires none.
-`.github/CODEOWNERS` names him as the owner of the release, mutation and
-lint rules, for the record only: GitHub requests his review on a pull
-request that touches them, and nothing waits for it. His approval of the
-slice, state or work item is the review, and niyam's shared Guard holds a
-pull request to it. Guard
-runs on `pull_request_target`, from main's copy and with main's
-`.github/niyam.json`, so the pull request's own copy cannot weaken it. It
-passes a change to a guard file only when the approved slice names that
-file in its `**Guards:**` section; a name added after his answer counts
-for nothing. The guard files are everything under `.github/` (the
-workflows that run the required checks and the release rules among them),
-`.githooks/`, `.dvara.json`, `.gitleaks.toml`, `.trufflehog-exclude` and
-`package.json`'s scripts, and the paths
-`"guard"` in `.github/niyam.json` lists: the release rules' script and
-`README.md`, what the mutation gate judges (`agnipariksha.json`,
-`stryker/`, each package's `stryker.config.mjs`,
-`scripts/mutation-lanes.mjs`), the lint rules and their suppressions
-(`eslint.config.js`, `eslint-suppressions.json`), and the hook files
-agents leave alone (`scripts/guards.sh`, `scripts/released-pins.mjs`,
-`.veda/records-baseline.json`, `.veda/required-settings.json`). A slice
-that changes one names it before Alok approves it. The sources the gate
-mutates are not guard files; veda's lint refuses a `// Stryker disable`
-comment in them (`docs/lessons/stryker.md`).
+A pull request that changes a file `.github/CODEOWNERS` lists waits for the
+owner's approval, which GitHub cancels at the next push. Open it as a draft,
+comment `@cubic-dev-ai review` on it, since Cubic leaves drafts out, and mark
+it ready and ask once nothing in sight can still force a push. The list holds
+three kinds of file: what makes a release, what Claude's sessions may do, and
+which files Cubic leaves out. Add a line only for one of those reasons.
+
+No other file waits for anyone. The other workflows, the git hooks, what the
+mutation checks judge and the lint rules are held by the required checks and
+Cubic's review alone. veda's lint refuses a `// Stryker disable` comment in
+the sources the gate mutates (`docs/lessons/stryker.md`).
 
 Leave auto-merge off only to hold a pull request on purpose (say why in it),
 or for a change that needs Alok's yes first, such as a major release

@@ -769,8 +769,12 @@ word that the PR merged from this branch into main of the same repository
 (`gh`, or in a cloud session a REST read through the proxy), keeps a
 recovery ref first, and moves commits made after the merge to a successor
 branch. With none it leaves the worktree detached on the fetched origin/main,
-or at the merged tip where moving would overwrite a file. `archive-check` lists every blocker: changes, a git operation,
-ignored files other than rebuildable caches, work not in origin/main.
+or at the merged tip where moving would overwrite a file. While it lets go of
+the branch, the hooks that git runs read `true` from `git config
+sarathi.retiring`: a post-checkout hook that installs packages can end there,
+and the next `begin` runs it again. `archive-check` lists every blocker:
+changes, a git operation, ignored files other than rebuildable caches, work
+not in origin/main.
 
 `sarathi worktree pick` lists the worktrees whose folders still exist on
 stderr, asks for a number and prints only the chosen path, since no

@@ -546,20 +546,26 @@ export function mergeProof(context: Context, number: number, current: string): [
 const hex = (length: number): string => randomUUID().replaceAll('-', '').slice(0, length);
 
 /**
+ * Git's own setting for one command, which the hooks it starts can read. Nobody
+ * works in a worktree that is being retired, so a post-checkout hook that
+ * installs packages can leave them to the checkout of the next `begin`.
+ */
+const RETIRING = ['-c', 'sarathi.retiring=true'];
+
+/**
  * Moves a retired worktree from its tip to the fetched main, and answers where
  * it stands. After a squash merge no branch holds the tip, which the Claude
  * desktop app calls an uncommitted change that archiving the session discards.
  * Where git would have to overwrite a file to move, the worktree stays.
  */
-function moveToMain(context: Context, tip: string): string {
-  const main = git(context, context.root, 'rev-parse', 'refs/remotes/origin/main');
+function moveToMain(context: Context): string {
   try {
-    git(context, context.root, 'switch', '--no-overwrite-ignore', '--detach', main);
+    git(context, context.root, ...RETIRING, 'switch', '--no-overwrite-ignore', '--detach', 'refs/remotes/origin/main');
   } catch {
-    // fail-open: git changed nothing; the tip has its recovery ref, and the receipt proves it merged.
-    return tip;
+    // fail-open: the tip has its recovery ref, and the receipt proves it merged. HEAD is read below, for git also
+    // fails after it has moved: with its post-checkout hook's status, or when that hook outruns the time limit.
   }
-  return main;
+  return git(context, context.root, 'rev-parse', 'HEAD');
 }
 
 export function retire(context: Context, number: number, successorName?: string): Record<string, unknown> {
@@ -598,7 +604,7 @@ export function retire(context: Context, number: number, successorName?: string)
   const recovery = `refs/${settings.name}/lifecycle/${hex(32)}`;
   // An empty old value: update-ref creates the ref only if it does not exist yet.
   git(context, root, 'update-ref', recovery, tip, '');
-  if (contained) git(context, root, 'switch', '--no-overwrite-ignore', '--detach', tip);
+  if (contained) git(context, root, ...RETIRING, 'switch', '--no-overwrite-ignore', '--detach', tip);
   // Not contained, the successor was named or made above.
   else git(context, root, 'switch', '--no-overwrite-ignore', '--no-track', '-c', String(successor), tip);
   if (git(context, root, 'worktree', 'list', '--porcelain', '-z').includes(`branch refs/heads/${current}\0`)) {
@@ -607,7 +613,7 @@ export function retire(context: Context, number: number, successorName?: string)
   // Expected-old-value deletion refuses concurrent commits to the old branch;
   // the recovery ref keeps the tip apart from reflogs and app snapshots.
   git(context, root, 'update-ref', '-d', `refs/heads/${current}`, tip);
-  const retiredHead = contained ? moveToMain(context, tip) : null;
+  const retiredHead = contained ? moveToMain(context) : null;
   writeReceipt(context, {
     phase: contained ? 'retired' : 'continued',
     pr: number,

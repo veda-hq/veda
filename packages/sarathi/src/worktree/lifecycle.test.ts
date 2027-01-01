@@ -1,7 +1,7 @@
 // Real git repositories; only GitHub's answer is stood in.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
@@ -509,6 +509,22 @@ describe('the worktree lifecycle against real git repositories', () => {
     assert.equal(f.git(f.worktree, 'rev-parse', String(result.recoveryRef)), f.head);
     assert.equal(readReceipt(f.context()).retiredHead, f.merged);
     assert.equal(f.retire().alreadyRetired, true);
+  });
+
+  it('tells hooks that it retires, and records where the worktree stands when one fails', () => {
+    f.merge(true);
+    const seen = join(f.home, 'seen');
+    // Git reports a post-checkout hook's failure as its own, after it has moved.
+    const hook = `#!/bin/sh\necho "$(git config sarathi.retiring)" >>'${seen}'\n[ "$1" = "$2" ]\n`;
+    f.write(join(f.main, '.git', 'hooks', 'post-checkout'), hook);
+    chmodSync(join(f.main, '.git', 'hooks', 'post-checkout'), 0o755);
+    assert.equal(f.retire().phase, 'retired');
+    assert.equal(f.git(f.worktree, 'rev-parse', 'HEAD'), f.merged);
+    assert.equal(readReceipt(f.context()).retiredHead, f.merged);
+    assert.equal(f.retire().alreadyRetired, true);
+    assert.equal(readFileSync(seen, 'utf8'), 'true\ntrue\n');
+    begin(f.context(), 'codex/next');
+    assert.equal(readFileSync(seen, 'utf8'), 'true\ntrue\n\n');
   });
 
   it('stays at the merged tip where moving to main would overwrite a file', () => {
@@ -1521,7 +1537,7 @@ describe('the lifecycle against real git, case by case', () => {
       fx.merge();
       const host = fx.host({
         after: args => {
-          if (args[0] === 'switch') fx.git(fx.main, 'worktree', 'add', '-q', join(fx.home, 'taker'), 'codex/task');
+          if (args.includes('switch')) fx.git(fx.main, 'worktree', 'add', '-q', join(fx.home, 'taker'), 'codex/task');
         },
       });
       assert.throws(() => retire(fx.context(host), 7), isBlocked('another worktree owns the old branch; keep its ref'));

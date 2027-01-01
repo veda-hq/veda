@@ -2,29 +2,7 @@
   "owner": "AlokBansal8",
   "agent": "AthyaBot",
   "features": [
-    "identity",
-    "pr-identity",
-    "board",
-    "work-rules",
-    "figma",
-    "decisions",
-    "review"
-  ],
-  "guard": [
-    "agnipariksha.json",
-    "stryker/",
-    "packages/*/stryker.config.mjs",
-    "scripts/mutation-lanes.mjs",
-    "scripts/version-rule.mjs",
-    "README.md",
-    "eslint.config.js",
-    "eslint-suppressions.json",
-    "scripts/guards.sh",
-    "scripts/released-pins.mjs",
-    ".veda/records-baseline.json",
-    ".veda/required-settings.json",
-    "packages/kavach/python/mutation-equivalents.tsv",
-    "scripts/kavach_mutation/"
+    "identity"
   ],
   "cloudSigningKeys": {
     "AthyaBot": [

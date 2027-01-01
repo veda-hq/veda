@@ -1,25 +1,30 @@
-# Who owns these files, for the record. Nothing here holds a merge: main's
-# ruleset does not require review from code owners, so GitHub only requests
-# the owner's review, and nothing waits for it (#572). niyam's shared Guard
-# holds each path instead, through .github/niyam.json's "guard" and the
-# .github/ floor: a change passes only when its approved slice names the
-# file under **Guards:**.
-/.github/CODEOWNERS                 @AlokBansal8
+# The few files where an agent could take for itself what is the owner's alone:
+# to change what makes a release, to loosen what holds Claude's sessions, or to
+# merge without Cubic's review. A pull request that changes one needs the
+# owner's approval; any other file needs none. GitHub enforces this only while
+# `main`'s ruleset requires review from Code Owners.
+#
+# Keep it short: every line is a wait for the owner. Add one only for those
+# three reasons.
+/.github/CODEOWNERS @AlokBansal8
 
-# The release rules (README.md, "Releasing").
-/.github/workflows/release.yml      @AlokBansal8
+# What makes a release: the workflow that publishes a v* tag to npm, and the
+# rule that a major version carries the owner's own approval. release.yml pins
+# that rule to a commit, so a pull request that moves the pin shows its hash
+# alone: the rule's own two files wait for the owner too.
+/.github/workflows/release.yml @AlokBansal8
 /.github/workflows/version-rule.yml @AlokBansal8
-/scripts/version-rule.mjs           @AlokBansal8
-/README.md                          @AlokBansal8
+/scripts/version-rule.mjs @AlokBansal8
 
-# What the mutation gate judges: its lanes, their Stryker configs, and the
-# script that plans the lanes with work.
-/agnipariksha.json                  @AlokBansal8
-/stryker/                           @AlokBansal8
-/packages/*/stryker.config.mjs      @AlokBansal8
-/scripts/mutation-lanes.mjs         @AlokBansal8
+# What Claude's sessions may do, and the agent account's login.
+/.claude/settings.json @AlokBansal8
+/.claude/settings.local.json @AlokBansal8
+/.claude/sarathi.json @AlokBansal8
+/.claude/kavach.json @AlokBansal8
+/.claude/hooks/ @AlokBansal8
+/.github/niyam.json @AlokBansal8
+/.github/niyam/ @AlokBansal8
 
-# What veda's lint enforces and what it forgives: the rules, and the findings
-# suppressed when they were turned on.
-/eslint.config.js                   @AlokBansal8
-/eslint-suppressions.json           @AlokBansal8
+# Which files Cubic leaves out. The ruleset requires its check, and this file
+# says where that check passes with no review.
+/cubic.yaml @AlokBansal8

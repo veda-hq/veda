@@ -1,6 +1,6 @@
 #!/bin/bash
 # niyam 0.8.14 for Claude cloud sessions: Node 24.21.0 and the CLI, as niyam on PATH.
-# niyam onboard writes this file at the version .github/workflows/niyam.yml pins, and writes it again on every run.
+# niyam onboard writes this file at its own release, and writes it again on every run.
 # The SessionStart hook runs it when a session has no niyam, session-start when it has another release,
 # and the Setup script when it holds what niyam cloud-setup prints. Change it by running onboard, not by hand.
 set -euo pipefail

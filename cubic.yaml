@@ -26,7 +26,6 @@ reviews:
       # Wildcards skip dot-named folders, so these name `.github` outright.
       - .github/niyam/
       - .github/niyam.json
-      - .github/workflows/niyam.yml
       # Lessons for agents, in prose.
       - docs/lessons/
       # TypeScript and JavaScript test files (#274). agnipariksha's mutation

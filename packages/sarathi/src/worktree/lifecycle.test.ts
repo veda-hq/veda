@@ -511,20 +511,58 @@ describe('the worktree lifecycle against real git repositories', () => {
     assert.equal(f.retire().alreadyRetired, true);
   });
 
-  it('tells hooks that it retires, and records where the worktree stands when one fails', () => {
-    f.merge(true);
+  /** A post-checkout hook that notes what it reads and fails; git has moved by then, and ends with the hook's status. */
+  const failingHook = (): (() => string) => {
     const seen = join(f.home, 'seen');
-    // Git reports a post-checkout hook's failure as its own, after it has moved.
-    const hook = `#!/bin/sh\necho "$(git config sarathi.retiring)" >>'${seen}'\n[ "$1" = "$2" ]\n`;
-    f.write(join(f.main, '.git', 'hooks', 'post-checkout'), hook);
-    chmodSync(join(f.main, '.git', 'hooks', 'post-checkout'), 0o755);
-    assert.equal(f.retire().phase, 'retired');
+    const hook = join(f.main, '.git', 'hooks', 'post-checkout');
+    f.write(hook, `#!/bin/sh\necho "$(git config sarathi.retiring)" >>'${seen}'\nexit 1\n`);
+    chmodSync(hook, 0o755);
+    return () => readFileSync(seen, 'utf8');
+  };
+  const HOOK_FAILED = 'failed or ran out of time after the switch; do what it does by hand';
+
+  it('retires to the end where a checkout hook fails, and tells hooks that it retires', () => {
+    f.merge(true);
+    const seen = failingHook();
+    const result = f.retire();
+    assert.equal(result.phase, 'retired');
+    assert.equal('postCheckout' in result, false);
+    assert.equal(f.git(f.main, 'branch', '--list', 'codex/task'), '');
     assert.equal(f.git(f.worktree, 'rev-parse', 'HEAD'), f.merged);
     assert.equal(readReceipt(f.context()).retiredHead, f.merged);
     assert.equal(f.retire().alreadyRetired, true);
-    assert.equal(readFileSync(seen, 'utf8'), 'true\ntrue\n');
-    begin(f.context(), 'codex/next');
-    assert.equal(readFileSync(seen, 'utf8'), 'true\ntrue\n\n');
+    assert.equal(seen(), 'true\ntrue\n');
+    // The next branch is worked in: its hook does all it does, and what it left undone is said.
+    assert.deepEqual(begin(f.context(), 'codex/next'), { branch: 'codex/next', worktree: f.worktree, phase: 'active', postCheckout: HOOK_FAILED });
+    assert.equal(readReceipt(f.context()).branch, 'codex/next');
+    assert.equal(seen(), 'true\ntrue\n\n');
+  });
+
+  it('moves later work to a successor where a checkout hook fails, and says so', () => {
+    f.merge();
+    f.commitLater();
+    const seen = failingHook();
+    const result = retire(f.context(), 7, 'codex/after');
+    assert.equal(result.phase, 'continued');
+    assert.equal(result.postCheckout, HOOK_FAILED);
+    assert.equal(f.branch(), 'codex/after');
+    assert.equal(f.git(f.main, 'branch', '--list', 'codex/task'), '');
+    assert.equal(seen(), '\n');
+  });
+
+  it('keeps the old branch where git itself cannot let go of it', () => {
+    f.merge(true);
+    const host = f.host();
+    const stuck: Host = {
+      ...host,
+      run: (cwd, file, args) => {
+        if (args.includes('switch')) throw new Blocked('git failed');
+        return host.run(cwd, file, args);
+      },
+    };
+    assert.throws(() => retire(f.context(stuck), 7), (error: Error) => error instanceof Blocked && error.message === 'git failed');
+    assert.equal(f.branch(), 'codex/task');
+    assert.deepEqual(readReceipt(f.context()), {});
   });
 
   it('stays at the merged tip where moving to main would overwrite a file', () => {

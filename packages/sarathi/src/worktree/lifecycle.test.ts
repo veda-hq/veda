@@ -1,7 +1,7 @@
 // Real git repositories; only GitHub's answer is stood in.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
@@ -509,6 +509,60 @@ describe('the worktree lifecycle against real git repositories', () => {
     assert.equal(f.git(f.worktree, 'rev-parse', String(result.recoveryRef)), f.head);
     assert.equal(readReceipt(f.context()).retiredHead, f.merged);
     assert.equal(f.retire().alreadyRetired, true);
+  });
+
+  /** A post-checkout hook that notes what it reads and fails; git has moved by then, and ends with the hook's status. */
+  const failingHook = (): (() => string) => {
+    const seen = join(f.home, 'seen');
+    const hook = join(f.main, '.git', 'hooks', 'post-checkout');
+    f.write(hook, `#!/bin/sh\necho "$(git config sarathi.retiring)" >>'${seen}'\nexit 1\n`);
+    chmodSync(hook, 0o755);
+    return () => readFileSync(seen, 'utf8');
+  };
+  const HOOK_FAILED = 'failed or ran out of time after the switch; do what it does by hand';
+
+  it('retires to the end where a checkout hook fails, and tells hooks that it retires', () => {
+    f.merge(true);
+    const seen = failingHook();
+    const result = f.retire();
+    assert.equal(result.phase, 'retired');
+    assert.equal('postCheckout' in result, false);
+    assert.equal(f.git(f.main, 'branch', '--list', 'codex/task'), '');
+    assert.equal(f.git(f.worktree, 'rev-parse', 'HEAD'), f.merged);
+    assert.equal(readReceipt(f.context()).retiredHead, f.merged);
+    assert.equal(f.retire().alreadyRetired, true);
+    assert.equal(seen(), 'true\ntrue\n');
+    // The next branch is worked in: its hook does all it does, and what it left undone is said.
+    assert.deepEqual(begin(f.context(), 'codex/next'), { branch: 'codex/next', worktree: f.worktree, phase: 'active', postCheckout: HOOK_FAILED });
+    assert.equal(readReceipt(f.context()).branch, 'codex/next');
+    assert.equal(seen(), 'true\ntrue\n\n');
+  });
+
+  it('moves later work to a successor where a checkout hook fails, and says so', () => {
+    f.merge();
+    f.commitLater();
+    const seen = failingHook();
+    const result = retire(f.context(), 7, 'codex/after');
+    assert.equal(result.phase, 'continued');
+    assert.equal(result.postCheckout, HOOK_FAILED);
+    assert.equal(f.branch(), 'codex/after');
+    assert.equal(f.git(f.main, 'branch', '--list', 'codex/task'), '');
+    assert.equal(seen(), '\n');
+  });
+
+  it('keeps the old branch where git itself cannot let go of it', () => {
+    f.merge(true);
+    const host = f.host();
+    const stuck: Host = {
+      ...host,
+      run: (cwd, file, args) => {
+        if (args.includes('switch')) throw new Blocked('git failed');
+        return host.run(cwd, file, args);
+      },
+    };
+    assert.throws(() => retire(f.context(stuck), 7), (error: Error) => error instanceof Blocked && error.message === 'git failed');
+    assert.equal(f.branch(), 'codex/task');
+    assert.deepEqual(readReceipt(f.context()), {});
   });
 
   it('stays at the merged tip where moving to main would overwrite a file', () => {
@@ -1521,7 +1575,7 @@ describe('the lifecycle against real git, case by case', () => {
       fx.merge();
       const host = fx.host({
         after: args => {
-          if (args[0] === 'switch') fx.git(fx.main, 'worktree', 'add', '-q', join(fx.home, 'taker'), 'codex/task');
+          if (args.includes('switch')) fx.git(fx.main, 'worktree', 'add', '-q', join(fx.home, 'taker'), 'codex/task');
         },
       });
       assert.throws(() => retire(fx.context(host), 7), isBlocked('another worktree owns the old branch; keep its ref'));

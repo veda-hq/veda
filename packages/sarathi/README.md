@@ -764,13 +764,21 @@ sarathi worktree status                       # the same report, exit 0
 ```
 
 Each prints JSON and exits 2 when blocked, naming why. `begin` refuses
-uncommitted work and commits not in origin/main. `retire` needs GitHub's
-word that the PR merged from this branch into main of the same repository
-(`gh`, or in a cloud session a REST read through the proxy), keeps a
-recovery ref first, and moves commits made after the merge to a successor
-branch. With none it leaves the worktree detached on the fetched origin/main,
-or at the merged tip where moving would overwrite a file. `archive-check` lists every blocker: changes, a git operation,
-ignored files other than rebuildable caches, work not in origin/main.
+uncommitted work and commits not in origin/main. `retire` needs GitHub's word
+that the PR merged from this branch into main of the same repository (`gh`, or
+in a cloud session a REST read through the proxy), keeps a recovery ref first,
+and moves commits made after the merge to a successor branch. With none it
+leaves the worktree detached on the fetched origin/main, or at the merged tip
+where moving would overwrite a file. `archive-check` lists every blocker:
+changes, a git operation, ignored files other than rebuildable caches, work
+not in origin/main.
+
+In the checkouts that leave it detached, the hooks that git runs read `true`
+from `git config sarathi.retiring`: a post-checkout hook that installs
+packages can end there, and the next `begin` runs it again. A post-checkout
+hook that fails, or outruns the 60 seconds each git call has, stops neither
+command, for git has moved by then: where the worktree is worked in next, on
+the branch of `begin` or a successor, the answer says so as `postCheckout`.
 
 `sarathi worktree pick` lists the worktrees whose folders still exist on
 stderr, asks for a number and prints only the chosen path, since no

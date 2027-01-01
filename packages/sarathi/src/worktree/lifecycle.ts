@@ -448,6 +448,27 @@ export function exclusive<T>(gitdir: string, name: string, body: () => T, alive:
   }
 }
 
+/** What `begin` and `retire` answer beside the branch they made when its checkout's hook failed. */
+const HOOK_FAILED = { postCheckout: 'failed or ran out of time after the switch; do what it does by hand' };
+
+/**
+ * `git switch`, after which the worktree stands on `place`: a branch, or `HEAD`
+ * for none. Git runs the post-checkout hook after it has moved and ends with
+ * that hook's status, or is stopped when the hook outruns the time limit. So a
+ * failure counts only where the worktree did not get there. Answers whether
+ * git, its hook included, went well.
+ */
+function switchTo(context: Context, place: string, ...args: string[]): boolean {
+  try {
+    git(context, context.root, ...args);
+    return true;
+  } catch (error) {
+    // fail-open: git has moved, and only its hook failed.
+    if (currentBranch(context) === place) return false;
+    throw error;
+  }
+}
+
 /** A new branch name: the provider's prefix, a legal ref, not yet a branch. */
 export function validBranch(context: Context, name: string): void {
   if (!name.startsWith(`${context.provider}/`)) throw new Blocked(`new branch must use the ${context.provider}/ prefix`);
@@ -471,9 +492,9 @@ export function begin(context: Context, name: string): Record<string, unknown> {
   if (blockers.includes(UNMERGED)) blockers.push(BEGIN_RECOVERY);
   if (blockers.length > 0) throw new Blocked(blockers.join('; '));
   const launch = launchBranch(readReceipt(context), status.branch);
-  git(context, context.root, 'switch', '--no-overwrite-ignore', '--no-track', '-c', name, 'refs/remotes/origin/main');
+  const hooked = switchTo(context, name, 'switch', '--no-overwrite-ignore', '--no-track', '-c', name, 'refs/remotes/origin/main');
   writeReceipt(context, { phase: 'active', branch: name, base: git(context, context.root, 'rev-parse', 'HEAD'), launchBranch: launch });
-  return { branch: name, worktree: context.root, phase: 'active' };
+  return { branch: name, worktree: context.root, phase: 'active', ...(hooked ? {} : HOOK_FAILED) };
 }
 
 /**
@@ -546,20 +567,23 @@ export function mergeProof(context: Context, number: number, current: string): [
 const hex = (length: number): string => randomUUID().replaceAll('-', '').slice(0, length);
 
 /**
+ * Git's own setting for one command, which the hooks it starts can read. Nobody
+ * works in a worktree that is being retired, so a post-checkout hook that
+ * installs packages can leave them to the checkout of the next `begin`.
+ */
+const RETIRING = ['-c', 'sarathi.retiring=true'];
+
+/**
  * Moves a retired worktree from its tip to the fetched main, and answers where
  * it stands. After a squash merge no branch holds the tip, which the Claude
  * desktop app calls an uncommitted change that archiving the session discards.
  * Where git would have to overwrite a file to move, the worktree stays.
  */
-function moveToMain(context: Context, tip: string): string {
-  const main = git(context, context.root, 'rev-parse', 'refs/remotes/origin/main');
-  try {
-    git(context, context.root, 'switch', '--no-overwrite-ignore', '--detach', main);
-  } catch {
-    // fail-open: git changed nothing; the tip has its recovery ref, and the receipt proves it merged.
-    return tip;
-  }
-  return main;
+function moveToMain(context: Context): string {
+  // No failure stops here, for it stands on no branch before the move too: the tip has its recovery ref, and the
+  // receipt proves it merged. HEAD says whether git moved.
+  switchTo(context, 'HEAD', ...RETIRING, 'switch', '--no-overwrite-ignore', '--detach', 'refs/remotes/origin/main');
+  return git(context, context.root, 'rev-parse', 'HEAD');
 }
 
 export function retire(context: Context, number: number, successorName?: string): Record<string, unknown> {
@@ -598,16 +622,17 @@ export function retire(context: Context, number: number, successorName?: string)
   const recovery = `refs/${settings.name}/lifecycle/${hex(32)}`;
   // An empty old value: update-ref creates the ref only if it does not exist yet.
   git(context, root, 'update-ref', recovery, tip, '');
-  if (contained) git(context, root, 'switch', '--no-overwrite-ignore', '--detach', tip);
+  let hooked = true;
+  if (contained) switchTo(context, 'HEAD', ...RETIRING, 'switch', '--no-overwrite-ignore', '--detach', tip);
   // Not contained, the successor was named or made above.
-  else git(context, root, 'switch', '--no-overwrite-ignore', '--no-track', '-c', String(successor), tip);
+  else hooked = switchTo(context, String(successor), 'switch', '--no-overwrite-ignore', '--no-track', '-c', String(successor), tip);
   if (git(context, root, 'worktree', 'list', '--porcelain', '-z').includes(`branch refs/heads/${current}\0`)) {
     throw new Blocked('another worktree owns the old branch; keep its ref');
   }
   // Expected-old-value deletion refuses concurrent commits to the old branch;
   // the recovery ref keeps the tip apart from reflogs and app snapshots.
   git(context, root, 'update-ref', '-d', `refs/heads/${current}`, tip);
-  const retiredHead = contained ? moveToMain(context, tip) : null;
+  const retiredHead = contained ? moveToMain(context) : null;
   writeReceipt(context, {
     phase: contained ? 'retired' : 'continued',
     pr: number,
@@ -626,6 +651,7 @@ export function retire(context: Context, number: number, successorName?: string)
     successor: contained ? null : successor,
     next: contained ? 'retain worktree until explicit archive' : 'preserved post-merge work; reconcile successor with latest main before further edits',
     remote: 'use GitHub automatic head-branch deletion; no remote mutation performed',
+    ...(hooked ? {} : HOOK_FAILED),
   };
 }
 

@@ -499,6 +499,34 @@ describe('the worktree lifecycle against real git repositories', () => {
     assert.equal(f.status().archiveReady, false);
   });
 
+  it('leaves a retired worktree on the fetched main, where no commit is without a branch', () => {
+    f.merge(true);
+    const result = f.retire();
+    assert.equal(f.branch(), 'HEAD');
+    assert.equal(f.git(f.worktree, 'rev-parse', 'HEAD'), f.merged);
+    assert.equal(f.git(f.worktree, 'rev-list', '--count', 'HEAD', '--not', '--branches', '--remotes'), '0');
+    assert.equal(f.git(f.worktree, 'status', '--porcelain'), '');
+    assert.equal(f.git(f.worktree, 'rev-parse', String(result.recoveryRef)), f.head);
+    assert.equal(readReceipt(f.context()).retiredHead, f.merged);
+    assert.equal(f.retire().alreadyRetired, true);
+  });
+
+  it('stays at the merged tip where moving to main would overwrite a file', () => {
+    f.merge(true);
+    f.write(join(f.main, 'notes'), 'from main');
+    f.git(f.main, 'add', 'notes');
+    f.git(f.main, 'commit', '-qm', 'notes');
+    // Ignored, so git would overwrite it without asking but for --no-overwrite-ignore.
+    f.write(join(f.main, '.git', 'info', 'exclude'), 'notes\n');
+    f.write(join(f.worktree, 'notes'), 'mine');
+    assert.equal(f.retire().phase, 'retired');
+    assert.equal(readFileSync(join(f.worktree, 'notes'), 'utf8'), 'mine');
+    assert.equal(f.branch(), 'HEAD');
+    assert.equal(f.git(f.worktree, 'rev-parse', 'HEAD'), f.head);
+    assert.equal(readReceipt(f.context()).retiredHead, f.head);
+    assert.equal(f.retire().alreadyRetired, true);
+  });
+
   it("fetches a merge queue's head from the PR ref when it is missing here", () => {
     f.merge();
     const remote = join(f.home, 'remote.git');
@@ -1283,7 +1311,10 @@ describe('the lifecycle against real git, case by case', () => {
     withFixture(fx => {
       fx.merge(true);
       fx.retire();
-      const receipt = readReceipt(fx.context());
+      // At the tip, as where retire could not move to main: only the receipt proves the merge.
+      fx.git(fx.worktree, 'switch', '-q', '--detach', fx.head);
+      const receipt: ReturnType<typeof readReceipt> = { ...readReceipt(fx.context()), retiredHead: fx.head };
+      writeReceipt(fx.context(), receipt);
       assert.equal(inspect(fx.context()).archiveReady, true);
       writeReceipt(fx.context(), { ...receipt, mergeCommit: [receipt.mergeCommit] });
       assert.deepEqual(inspect(fx.context()).blockers, [UNMERGED]);

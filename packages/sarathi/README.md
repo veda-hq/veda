@@ -1075,9 +1075,8 @@ project's `CLAUDE.md`) gets the slice's body, the files it names and its contrac
 author's reasons, with an adversarial brief: at most five findings, each
 quoting the words it attacks, or "Nothing found" and what it checked. The
 proposing agent answers each finding on the proposal's page, then proposes.
-One pass. veda's `CLAUDE.md` points its agents to the file, and veda carries
-the agent as `.claude/agents/slice-reviewer.md`, the same file, since its
-sessions do not enable the plugin.
+One pass. A project whose sessions do not enable the plugin carries the agent
+as `.claude/agents/slice-reviewer.md`, the same file.
 
 ## The plugin
 

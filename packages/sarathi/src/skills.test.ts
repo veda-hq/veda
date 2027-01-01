@@ -158,12 +158,6 @@ describe('skills/slice-review/SKILL.md', () => {
     assert.match(flat, /the page says "not run", never "Nothing found"/);
     assert.match(flat, /one pass is the step/);
   });
-
-  it('is the file veda tells its agents to use before proposing', () => {
-    const claude = readFileSync(new URL('../../../CLAUDE.md', import.meta.url), 'utf8').replace(/\s+/g, ' ');
-    assert.match(claude, /Before `niyam propose` for a slice, have it read with fresh eyes, as `packages\/sarathi\/skills\/slice-review\/SKILL\.md` says/);
-    assert.match(claude, /one `slice-reviewer` subagent \(`\.claude\/agents\/slice-reviewer\.md`, no shell\)/);
-  });
 });
 
 describe('agents/slice-reviewer.md', () => {
@@ -183,12 +177,6 @@ describe('agents/slice-reviewer.md', () => {
     assert.equal(fields.get('omitClaudeMd'), 'true');
     assert.equal(fields.get('model'), 'sonnet');
     assert.ok(!fields.has('disallowedTools'), 'an allow list, not a deny list, so no new tool slips in');
-  });
-
-  it('is the file veda carries as its project agent, byte for byte', () => {
-    // veda's sessions do not enable the sarathi plugin, so veda keeps its own copy.
-    const project = readFileSync(new URL('../../../.claude/agents/slice-reviewer.md', import.meta.url), 'utf8');
-    assert.equal(project, text);
   });
 });
 

@@ -11,8 +11,9 @@ approval there is the only one it needs: this repository asks for no issue,
 proposal, 👍 or **Guards:** section of its own. This repository is public, so
 nothing written here names the private one, its issue numbers or its pages.
 
-`.github/niyam.json` lists `identity` alone, so niyam's own checks and the
-Guard do not run here.
+`.github/niyam.json` lists `identity` alone, so niyam's checks on a pull
+request and its shared Guard do not run here. Its hooks in a session still do:
+the agent's login at the start, and the guard on `gh` and `git` commands.
 
 ## The advisor
 
@@ -170,11 +171,12 @@ goes unreviewed: tell Alok rather than assume that is fine.
 `docs/lessons/review-bots.md` has the rest.
 
 A pull request that changes a file `.github/CODEOWNERS` lists waits for the
-owner's approval, which GitHub cancels at the next push. Open it as a draft,
-comment `@cubic-dev-ai review` on it, since Cubic leaves drafts out, and mark
-it ready and ask once nothing in sight can still force a push. The list holds
-three kinds of file: what makes a release, what Claude's sessions may do, and
-which files Cubic leaves out. Add a line only for one of those reasons.
+owner's approval, which the ruleset cancels at the next push. Open it as a
+draft, comment `@cubic-dev-ai review` on it, since Cubic leaves drafts out,
+and mark it ready and ask once nothing in sight can still force a push. Beside
+itself, the list holds three kinds of file: what makes a release, what
+Claude's sessions may do, and which files Cubic leaves out. Add a line only
+for one of those reasons.
 
 No other file waits for anyone. The other workflows, the git hooks, what the
 mutation checks judge and the lint rules are held by the required checks and

@@ -7,11 +7,6 @@
         "reason": "it prints niyam's version and writes nothing (niyam 0.6.14 audited)"
       },
       {
-        "pattern": "niyam propose [1-9][0-9]*(?: [1-9][0-9]*)*(?: --page(?: |=)https://claude\\.ai/(?:code/)?artifact/[A-Za-z0-9_-]+)?",
-        "env": { "CLAUDECODE": ["1"] },
-        "reason": "it writes nothing locally (niyam 0.6.14 audited); it posts the owner ask and its label to GitHub"
-      },
-      {
         "pattern": "niyam review-thread PRRT_[A-Za-z0-9_-]+ --resolve",
         "env": { "CLAUDECODE": ["1"] },
         "reason": "it writes nothing locally (niyam 0.6.14 audited); it resolves the thread on GitHub"
@@ -20,20 +15,6 @@
         "pattern": "niyam onboard(?: [A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?){0,2} --dry-run",
         "env": { "CLAUDECODE": ["1"] },
         "reason": "a dry run holds its changes in memory and writes nothing (niyam 0.6.14 audited); it reads GitHub, the owner and agent logins included, and the keychain"
-      },
-      {
-        "pattern": "niyam reviews-due",
-        "env": { "CLAUDECODE": ["1"] },
-        "reason": "it writes nothing locally (niyam 0.7.1 audited); it reads open decisions and their comments from GitHub's REST API, for the weekly review routine"
-      }
-    ],
-    "reviewedCLIs": [
-      {
-        "program": "niyam",
-        "subcommands": {
-          "state": {}
-        },
-        "reason": "state takes one slice and one --title, reads no path and writes nothing locally (niyam 0.7.20 audited); it files a State issue on GitHub and attaches it under the slice (veda-hq/niyam#654)"
       }
     ],
     "ownCheckout": {
